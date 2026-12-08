@@ -6,10 +6,24 @@ use crate::ids::{TaskId, WorkerId};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Actor {
-    Human { id: String },
-    Agent { worker: WorkerId, version: String },
-    Connector { name: String },
-    Pipeline { task: TaskId },
+    /// A person. `worker` is the human or copilot worker record they act
+    /// through, when the request came with that worker's token; week 1
+    /// events have none, and read back with `None` (schema 1 still).
+    Human {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker: Option<WorkerId>,
+    },
+    Agent {
+        worker: WorkerId,
+        version: String,
+    },
+    Connector {
+        name: String,
+    },
+    Pipeline {
+        task: TaskId,
+    },
     System,
 }
 
@@ -38,6 +52,14 @@ impl ActorKind {
 }
 
 impl Actor {
+    /// A person acting with no worker record behind them.
+    pub fn human(id: impl Into<String>) -> Self {
+        Actor::Human {
+            id: id.into(),
+            worker: None,
+        }
+    }
+
     pub fn kind(&self) -> ActorKind {
         match self {
             Actor::Human { .. } => ActorKind::Human,
@@ -48,10 +70,12 @@ impl Actor {
         }
     }
 
-    /// The worker behind an agent actor; `None` for every other kind.
+    /// The worker record behind the actor: an agent's own, or the human or
+    /// copilot worker a person acts through. `None` for every other actor.
     pub fn worker(&self) -> Option<&WorkerId> {
         match self {
             Actor::Agent { worker, .. } => Some(worker),
+            Actor::Human { worker, .. } => worker.as_ref(),
             _ => None,
         }
     }

@@ -8,11 +8,13 @@ use std::fmt::Debug;
 use common::*;
 use magent_core::{
     Actor, ActorKind, Autonomy, ClaimTarget, Command, EVENT_SCHEMA_VERSION, Event, EventKind,
-    LeaseId, Rejection, Source, Task, TaskId, TaskPatch, TaskState, WorkerId,
+    LeaseId, NewWorker, Rejection, Source, Task, TaskId, TaskPatch, TaskState, TokenId, Worker,
+    WorkerId, WorkerKind, WorkerStatus,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use time::Duration;
+use ulid::Ulid;
 
 fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) {
     let text = serde_json::to_string(value).unwrap();
@@ -23,6 +25,10 @@ fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) {
 fn actors() -> Vec<Actor> {
     vec![
         human(),
+        Actor::Human {
+            id: "gautier".into(),
+            worker: Some(WorkerId::from("gautier-cli")),
+        },
         agent(WORKER),
         Actor::Connector {
             name: "github".into(),
@@ -127,6 +133,7 @@ fn event(n: u64, kind: EventKind) -> Event {
         seq: n as i64,
         id: ulid(10_000 + n as u128),
         task_id: Some(task_id(1)),
+        worker_id: None,
         version: if rejected { None } else { Some(n) },
         at: T0,
         actor: human(),
@@ -295,4 +302,93 @@ fn event_json_is_frozen() {
 #[test]
 fn command_json_is_frozen() {
     insta::assert_json_snapshot!("commands", commands());
+}
+
+fn new_worker() -> NewWorker {
+    NewWorker {
+        id: WorkerId::from(WORKER),
+        kind: WorkerKind::Agent,
+        owner: "gautier".into(),
+        capabilities: vec!["release-notes.draft".into()],
+        version: "0.1.0".into(),
+    }
+}
+
+/// One worker event of every kind.
+fn worker_event_kinds() -> Vec<EventKind> {
+    vec![
+        EventKind::WorkerRegistered {
+            worker: new_worker(),
+        },
+        EventKind::WorkerCapabilitiesChanged {
+            capabilities: vec!["release-notes.draft".into(), "changelog.draft".into()],
+        },
+        EventKind::WorkerDisabled {
+            reason: Some("key leaked".into()),
+        },
+        EventKind::WorkerEnabled,
+        EventKind::WorkerVersionChanged {
+            from: "0.1.0".into(),
+            to: "0.2.0".into(),
+        },
+        EventKind::WorkerTokenRotated {
+            token: TokenId(Ulid::from_parts(1_796_720_400_000, 77)),
+        },
+    ]
+}
+
+fn worker_event(n: u64, kind: EventKind) -> Event {
+    let mut event = event(n, kind);
+    event.task_id = None;
+    event.worker_id = Some(WorkerId::from(WORKER));
+    event.actor = Actor::System;
+    event
+}
+
+#[test]
+fn worker_events_round_trip_and_are_frozen() {
+    let kinds = worker_event_kinds();
+    assert_eq!(kinds.len(), 6, "one snapshot per worker event kind");
+    for (n, kind) in kinds.into_iter().enumerate() {
+        let event = worker_event(n as u64 + 1, kind);
+        round_trip(&event);
+        insta::assert_json_snapshot!(event.kind.name(), event);
+    }
+}
+
+#[test]
+fn workers_round_trip() {
+    for kind in WorkerKind::ALL {
+        round_trip(&kind);
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(kind.as_str()));
+    }
+    round_trip(&new_worker());
+    round_trip(&Worker {
+        id: WorkerId::from(WORKER),
+        kind: WorkerKind::Copilot,
+        owner: "gautier".into(),
+        capabilities: vec![],
+        version: "1".into(),
+        status: WorkerStatus::Disabled,
+        revision: 4,
+    });
+}
+
+#[test]
+fn actor_json_is_frozen() {
+    insta::assert_json_snapshot!("actors", actors());
+}
+
+/// Schema 1 still: a week 1 event, with no `worker_id` and a human with no
+/// `worker`, reads back unchanged, and writes back the same JSON.
+#[test]
+fn week_1_events_still_read() {
+    let text = r#"{"seq":6,"id":"01M9BJPQ5Z0000000000000000","task_id":"01M9BJPPYZTW1ZWFMWRTNX5MCZ","version":2,"at":"2026-12-08T19:39:49Z","actor":{"kind":"human","id":"gautier"},"schema":1,"kind":{"type":"comment_added","body":"first comment"}}"#;
+    let event: Event = serde_json::from_str(text).unwrap();
+    assert_eq!(event.worker_id, None);
+    assert_eq!(event.actor, Actor::human("gautier"));
+    assert_eq!(event.schema, EVENT_SCHEMA_VERSION);
+    let again: serde_json::Value = serde_json::to_value(&event).unwrap();
+    let original: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(again, original);
 }

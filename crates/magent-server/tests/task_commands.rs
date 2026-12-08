@@ -31,14 +31,13 @@ async fn app() -> (App, TempDir) {
         database: dir.path().join("board.sqlite"),
         policies: repo("policies"),
         workers: Some(repo("fixtures/workers.dev.yaml")),
+        tokens: Some(repo("fixtures/tokens.dev.yaml")),
     };
     (App::open(&config, clock).await.unwrap(), dir)
 }
 
 fn human() -> Actor {
-    Actor::Human {
-        id: "gautier".to_owned(),
-    }
+    Actor::human("gautier")
 }
 
 fn agent() -> Actor {

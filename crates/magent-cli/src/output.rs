@@ -36,7 +36,7 @@ pub fn time(at: OffsetDateTime) -> String {
 
 pub fn actor(actor: &Actor) -> String {
     match actor {
-        Actor::Human { id } => format!("human:{id}"),
+        Actor::Human { id, .. } => format!("human:{id}"),
         Actor::Agent { worker, version } => format!("agent:{worker}@{version}"),
         Actor::Connector { name } => format!("connector:{name}"),
         Actor::Pipeline { task } => format!("pipeline:{task}"),
@@ -123,6 +123,22 @@ pub fn event_line(event: &Event) -> String {
         | EventKind::LeaseReleased { lease }
         | EventKind::LeaseExpired { lease, .. } => format!("lease {lease}"),
         EventKind::ResultSubmitted { autonomy, .. } => format!("at {autonomy:?}"),
+        // Day 2's `board worker show` prints worker streams; these lines
+        // are ready for it.
+        EventKind::WorkerRegistered { worker } => format!(
+            "{} {} for {}, can {}",
+            worker.kind.as_str(),
+            worker.id,
+            worker.owner,
+            worker.capabilities.join(", ")
+        ),
+        EventKind::WorkerCapabilitiesChanged { capabilities } => {
+            format!("can {}", capabilities.join(", "))
+        }
+        EventKind::WorkerDisabled { reason } => opt(reason.clone()),
+        EventKind::WorkerEnabled => String::new(),
+        EventKind::WorkerVersionChanged { from, to } => format!("{from} -> {to}"),
+        EventKind::WorkerTokenRotated { token } => format!("token {token}"),
         EventKind::CommandRejected { rule, reason, .. } => format!("{rule}: {reason}"),
     };
     format!(

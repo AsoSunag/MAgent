@@ -7,7 +7,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
-use magent_server::{App, Config, FakeClock, Tokens, router};
+use magent_server::{App, Config, FakeClock, router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use time::{Duration, OffsetDateTime};
@@ -55,11 +55,11 @@ async fn api(autonomy: Option<&str>) -> Api {
         database: dir.path().join("board.sqlite"),
         policies,
         workers: Some(repo("fixtures/workers.dev.yaml")),
+        tokens: Some(repo("fixtures/tokens.dev.yaml")),
     };
     let app = App::open(&config, clock.clone()).await.unwrap();
-    let tokens = Tokens::load(repo("fixtures/tokens.dev.yaml")).unwrap();
     Api {
-        router: router(app.clone(), tokens),
+        router: router(app.clone()),
         app,
         clock,
         _dir: dir,

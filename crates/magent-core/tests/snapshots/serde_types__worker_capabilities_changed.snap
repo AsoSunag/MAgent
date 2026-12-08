@@ -1,0 +1,23 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: event
+---
+{
+  "seq": 2,
+  "id": "01M9AE35M000000000000009RJ",
+  "task_id": null,
+  "worker_id": "release-notes-agent",
+  "version": 2,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "system"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "worker_capabilities_changed",
+    "capabilities": [
+      "release-notes.draft",
+      "changelog.draft"
+    ]
+  }
+}

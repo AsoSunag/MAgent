@@ -2,17 +2,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use magent_core::{
-    Actor, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, NewTask, Rejection, Task, TaskId,
-    TaskState, decide,
+    Actor, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, NewTask, NewWorker, Rejection,
+    Task, TaskId, TaskState, TokenId, WorkerKind, decide,
 };
 use magent_policy::{
-    Decision, Denial, LoadError, Policy, PolicySet, WorkersError, authorize, load_workers,
+    Decision, Denial, LoadError, Policy, PolicySet, Scope, WorkersError, authorize, check_scope,
+    load_workers,
 };
-use magent_store::{Appended, NewEvent, Store, StoreError};
+use magent_store::{Appended, NewEvent, Store, StoreError, TokenOwner};
 use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
 
 use crate::clock::Clock;
+use crate::tokens::{DevToken, NewToken, TokensError, hash_token, load_dev_tokens};
 
 /// How many times [`App::handle`] runs a command that keeps losing races to
 /// other writers on the same task. A lost race is decided again against the
@@ -27,8 +29,12 @@ pub struct Config {
     pub database: PathBuf,
     /// The directory of policy files, one per task type.
     pub policies: PathBuf,
-    /// The dev workers fixture that seeds the workers table, if any.
+    /// The dev workers fixture: each worker it lists is registered at
+    /// startup if it is not yet.
     pub workers: Option<PathBuf>,
+    /// The dev tokens fixture: each token it lists is issued to its worker
+    /// at startup if it is not yet.
+    pub tokens: Option<PathBuf>,
 }
 
 /// Why the server could not start.
@@ -38,6 +44,10 @@ pub enum StartError {
     Policies(#[from] LoadError),
     #[error("workers fixture: {0}")]
     Workers(#[from] WorkersError),
+    #[error("tokens fixture: {0}")]
+    Tokens(#[from] TokensError),
+    #[error("dev fixtures: {0}")]
+    Seed(String),
     #[error("database: {0}")]
     Store(#[from] StoreError),
 }
@@ -106,6 +116,18 @@ pub enum Outcome {
     Existing { task: Task },
 }
 
+/// The id of the human an admin token acts as. Its commands are recorded
+/// under this actor; its rights come from the admin scope, not the id.
+pub const ADMIN_ACTOR_ID: &str = "admin";
+
+/// Who a request speaks for: the actor its token acts as, and what the
+/// token may do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    pub actor: Actor,
+    pub scope: Scope,
+}
+
 /// The command handler, with the store, the policies and the clock it uses.
 #[derive(Clone)]
 pub struct App {
@@ -124,17 +146,121 @@ impl std::fmt::Debug for App {
 }
 
 impl App {
-    /// Start up: load and check every policy (failing fast, before the
-    /// database is touched), read the workers fixture, open the database and
-    /// seed the workers from the fixture.
+    /// Start up: load and check every policy and fixture (failing fast,
+    /// before the database is touched), open the database, then register
+    /// the dev workers and issue the dev tokens that are not there yet.
     pub async fn open(config: &Config, clock: Arc<dyn Clock>) -> Result<App, StartError> {
         let policies = PolicySet::load_dir(&config.policies)?;
         let workers = config.workers.as_ref().map(load_workers).transpose()?;
+        let tokens = config.tokens.as_ref().map(load_dev_tokens).transpose()?;
         let store = Store::open(&config.database).await?;
-        if let Some(workers) = workers {
-            store.upsert_workers(&workers).await?;
+        let app = App::new(store, policies, clock);
+        app.seed_workers(&workers.unwrap_or_default()).await?;
+        app.seed_tokens(&tokens.unwrap_or_default()).await?;
+        Ok(app)
+    }
+
+    /// Register each worker that is not registered yet, as System: the dev
+    /// fixture at startup, and tests. A worker already registered is left as
+    /// it is, so a restart never undoes a change made since (a disable, new
+    /// capabilities). Day 2's registry commands are the real way in.
+    pub async fn seed_workers(&self, workers: &[NewWorker]) -> Result<(), StoreError> {
+        for new in workers {
+            if self.store.worker(&new.id).await?.is_some() {
+                continue;
+            }
+            let event = self.system_event(EventKind::WorkerRegistered {
+                worker: new.clone(),
+            });
+            match self
+                .store
+                .append_worker(&new.id, None, vec![event], None)
+                .await
+            {
+                // Another server on the same database registered it first.
+                Ok(_)
+                | Err(StoreError::WorkerExists { .. } | StoreError::WorkerConflict { .. }) => {}
+                Err(err) => return Err(err),
+            }
         }
-        Ok(App::new(store, policies, clock))
+        Ok(())
+    }
+
+    /// Issue each dev token that is not issued yet to its worker, as System,
+    /// through a `worker_token_rotated` event.
+    async fn seed_tokens(&self, tokens: &[DevToken]) -> Result<(), StartError> {
+        for dev in tokens {
+            let hash = hash_token(&dev.token);
+            match self.store.token(&hash).await? {
+                Some(stored) if stored.owner == TokenOwner::Worker(dev.worker.clone()) => continue,
+                Some(_) => {
+                    return Err(StartError::Seed(format!(
+                        "the token for {} is already issued to someone else",
+                        dev.worker
+                    )));
+                }
+                None => {}
+            }
+            let Some(worker) = self.store.worker(&dev.worker).await? else {
+                return Err(StartError::Seed(format!(
+                    "a token is listed for {}, which is not registered",
+                    dev.worker
+                )));
+            };
+            let event = self.system_event(EventKind::WorkerTokenRotated {
+                token: TokenId(Ulid::generate()),
+            });
+            self.store
+                .append_worker(&worker.id, Some(&worker), vec![event], Some(&hash))
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn system_event(&self, kind: EventKind) -> NewEvent {
+        NewEvent {
+            id: Ulid::generate(),
+            at: self.clock.now(),
+            actor: Actor::System,
+            kind,
+        }
+    }
+
+    /// Issue the bootstrap admin token if the board has no admin token yet.
+    /// Returns the token, to show once; `None` if an admin token exists.
+    pub async fn bootstrap_admin(&self) -> Result<Option<String>, StoreError> {
+        let token = NewToken::generate();
+        let stored = self
+            .store
+            .bootstrap_admin_token(TokenId(Ulid::generate()), &token.hash, self.clock.now())
+            .await?;
+        Ok(stored.then_some(token.secret))
+    }
+
+    /// Who a bearer token speaks for: `None` if the board never issued it,
+    /// or revoked it.
+    ///
+    /// An admin token acts as the human [`ADMIN_ACTOR_ID`] with the admin
+    /// scope. A worker token acts as its worker record says (see
+    /// [`magent_core::Worker::actor`]), with the connector scope for a
+    /// connector and the worker scope for the rest.
+    pub async fn authenticate(&self, token: &str) -> Result<Option<Principal>, StoreError> {
+        let Some(stored) = self.store.token(&hash_token(token)).await? else {
+            return Ok(None);
+        };
+        Ok(match stored.owner {
+            TokenOwner::Admin => Some(Principal {
+                actor: Actor::human(ADMIN_ACTOR_ID),
+                scope: Scope::Admin,
+            }),
+            TokenOwner::Worker(id) => self.store.worker(&id).await?.map(|worker| Principal {
+                actor: worker.actor(),
+                scope: match worker.kind {
+                    WorkerKind::Connector => Scope::Connector,
+                    WorkerKind::Agent | WorkerKind::Human | WorkerKind::Copilot => Scope::Worker,
+                },
+            }),
+        })
     }
 
     pub fn new(store: Store, policies: PolicySet, clock: Arc<dyn Clock>) -> App {
@@ -165,10 +291,32 @@ impl App {
     /// it is decided against the task as it now is. Of 20 agents claiming one
     /// task at once, one claim lands and the other 19 are refused as
     /// `invalid_state` (the task is already claimed) instead of failing.
+    ///
+    /// The command runs with the scope a token of this actor's kind would
+    /// carry: connector for a connector, worker for the rest. Use
+    /// [`App::handle_as`] to run it with a token's own scope.
     pub async fn handle(&self, actor: Actor, command: Command) -> Result<Outcome, HandleError> {
+        let scope = match actor {
+            Actor::Connector { .. } => Scope::Connector,
+            _ => Scope::Worker,
+        };
+        self.handle_as(Principal { actor, scope }, command).await
+    }
+
+    /// [`App::handle`] for the holder of a token: the scope is checked
+    /// first, then the policy and the state machine as for any command.
+    pub async fn handle_as(
+        &self,
+        principal: Principal,
+        command: Command,
+    ) -> Result<Outcome, HandleError> {
+        let Principal { actor, scope } = principal;
         let mut attempt = 1;
         loop {
-            match self.handle_once(actor.clone(), command.clone()).await {
+            match self
+                .handle_once(scope, actor.clone(), command.clone())
+                .await
+            {
                 Err(HandleError::Store(
                     StoreError::VersionConflict { .. } | StoreError::LeaseTaken { .. },
                 )) if attempt < MAX_ATTEMPTS => attempt += 1,
@@ -177,8 +325,23 @@ impl App {
         }
     }
 
-    async fn handle_once(&self, actor: Actor, command: Command) -> Result<Outcome, HandleError> {
+    async fn handle_once(
+        &self,
+        scope: Scope,
+        actor: Actor,
+        command: Command,
+    ) -> Result<Outcome, HandleError> {
         let now = self.clock.now();
+
+        // 0. The token's scope, before anything is read: a command outside
+        // it is refused whatever the task or the queue holds. The refusal
+        // names the task the command names, if any.
+        if let Err(denial) = check_scope(scope, &command) {
+            let refusal = Refusal::Policy(denial);
+            return self
+                .refuse(command.task_id(), None, &actor, &command, refusal, now)
+                .await;
+        }
 
         // 1. The task the command acts on.
         let (task_id, task_type, task) = match self.load_task(&command).await? {

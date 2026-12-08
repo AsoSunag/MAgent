@@ -5,7 +5,8 @@
 //! `check_projection` compare rows as stored.
 
 use magent_core::{
-    Event, LeaseId, LiveLease, Task, TaskId, TaskState, Worker, WorkerId, WorkerStatus,
+    Event, LeaseId, LiveLease, Stream, Task, TaskId, TaskState, Worker, WorkerId, WorkerKind,
+    WorkerStatus,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -37,7 +38,8 @@ pub(crate) struct TaskRow {
 pub(crate) struct EventRow {
     pub seq: i64,
     pub id: String,
-    pub task_id: Option<String>,
+    pub stream: String,
+    pub stream_id: Option<String>,
     pub version: Option<i64>,
     pub kind: String,
     pub schema: i64,
@@ -70,7 +72,10 @@ fn from_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(text).map_err(|e| StoreError::corrupt(table, format!("{column}: {e}")))
 }
 
-fn parse_id<T: std::str::FromStr>(table: &'static str, text: &str) -> Result<T, StoreError>
+pub(crate) fn parse_id<T: std::str::FromStr>(
+    table: &'static str,
+    text: &str,
+) -> Result<T, StoreError>
 where
     T::Err: std::fmt::Display,
 {
@@ -159,7 +164,8 @@ impl TryFrom<TaskRow> for Task {
 /// The columns of a new `events` row; `seq` comes from SQLite.
 pub(crate) struct EventInsert {
     pub id: String,
-    pub task_id: Option<String>,
+    pub stream: Stream,
+    pub stream_id: Option<String>,
     pub version: Option<i64>,
     pub kind: &'static str,
     pub schema: i64,
@@ -170,9 +176,23 @@ pub(crate) struct EventInsert {
 
 impl EventInsert {
     pub fn new(event: &Event) -> Result<Self, StoreError> {
+        if event.task_id.is_some() && event.worker_id.is_some() {
+            return Err(StoreError::InvalidAppend(
+                "an event names a task or a worker, not both",
+            ));
+        }
+        if event.kind.stream().is_some_and(|s| s != event.stream()) {
+            return Err(StoreError::InvalidAppend(
+                "the event does not belong in the stream it names",
+            ));
+        }
         Ok(EventInsert {
             id: event.id.to_string(),
-            task_id: event.task_id.map(|t| t.to_string()),
+            stream: event.stream(),
+            stream_id: match event.stream() {
+                Stream::Task => event.task_id.map(|t| t.to_string()),
+                Stream::Worker => event.worker_id.as_ref().map(ToString::to_string),
+            },
             version: event.version.map(version_to_db),
             kind: event.kind.name(),
             schema: i64::from(event.schema),
@@ -200,14 +220,24 @@ impl TryFrom<EventRow> for Event {
                 ),
             ));
         }
+        let (task_id, worker_id) = match (row.stream.as_str(), row.stream_id.as_deref()) {
+            ("task", id) => (id.map(|t| parse_id::<TaskId>(T, t)).transpose()?, None),
+            ("worker", Some(id)) => (None, Some(WorkerId(id.to_owned()))),
+            (stream, _) => {
+                return Err(StoreError::corrupt(
+                    T,
+                    format!(
+                        "seq {}: stream {stream:?} with id {:?}",
+                        row.seq, row.stream_id
+                    ),
+                ));
+            }
+        };
         Ok(Event {
             seq: row.seq,
             id: parse_id::<Ulid>(T, &row.id)?,
-            task_id: row
-                .task_id
-                .as_deref()
-                .map(|t| parse_id::<TaskId>(T, t))
-                .transpose()?,
+            task_id,
+            worker_id,
             version: row.version.map(|v| version_from_db(T, v)).transpose()?,
             at: OffsetDateTime::parse(&row.at, &Rfc3339)
                 .map_err(|e| StoreError::corrupt(T, format!("at {:?}: {e}", row.at)))?,
@@ -234,8 +264,8 @@ impl LeaseRow {
     }
 }
 
-/// One row of `workers`.
-#[derive(Debug, Clone, sqlx::FromRow)]
+/// One row of `workers`, column for column.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub(crate) struct WorkerRow {
     pub id: String,
     pub kind: String,
@@ -243,17 +273,19 @@ pub(crate) struct WorkerRow {
     pub capabilities: String,
     pub version: String,
     pub status: String,
+    pub revision: i64,
 }
 
 impl From<&Worker> for WorkerRow {
     fn from(worker: &Worker) -> Self {
         WorkerRow {
             id: worker.id.to_string(),
-            kind: worker.kind.clone(),
+            kind: worker.kind.as_str().to_owned(),
             owner: worker.owner.clone(),
             capabilities: json(&worker.capabilities),
             version: worker.version.clone(),
             status: worker.status.as_str().to_owned(),
+            revision: version_to_db(worker.revision),
         }
     }
 }
@@ -262,23 +294,32 @@ impl TryFrom<WorkerRow> for Worker {
     type Error = StoreError;
 
     fn try_from(row: WorkerRow) -> Result<Self, StoreError> {
+        const T: &str = "workers";
         let status = match row.status.as_str() {
             "active" => WorkerStatus::Active,
             "disabled" => WorkerStatus::Disabled,
-            other => {
-                return Err(StoreError::corrupt(
-                    "workers",
-                    format!("status: unknown value {other:?}"),
-                ));
-            }
+            other => return Err(StoreError::corrupt(T, format!("status {other:?}"))),
         };
+        let kind = WorkerKind::ALL
+            .into_iter()
+            .find(|k| k.as_str() == row.kind)
+            .ok_or_else(|| StoreError::corrupt(T, format!("kind {:?}", row.kind)))?;
         Ok(Worker {
-            capabilities: from_json("workers", "capabilities", &row.capabilities)?,
+            capabilities: from_json(T, "capabilities", &row.capabilities)?,
             id: WorkerId(row.id),
-            kind: row.kind,
+            kind,
             owner: row.owner,
             version: row.version,
             status,
+            revision: version_from_db(T, row.revision)?,
         })
     }
+}
+
+/// One live row of `tokens`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct TokenRow {
+    pub id: String,
+    pub role: String,
+    pub worker_id: Option<String>,
 }

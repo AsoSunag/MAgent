@@ -13,8 +13,12 @@ mod http;
 mod sweeper;
 mod tokens;
 
-pub use app::{App, Config, HandleError, MAX_ATTEMPTS, Outcome, Refusal, StartError};
+pub use app::{
+    ADMIN_ACTOR_ID, App, Config, HandleError, MAX_ATTEMPTS, Outcome, Principal, Refusal, StartError,
+};
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use http::{ApiError, refusal_status, router};
 pub use sweeper::{Sweep, spawn_sweeper};
-pub use tokens::{Tokens, TokensError};
+pub use tokens::{
+    DevToken, NewToken, TOKEN_PREFIX, TokensError, hash_token, load_dev_tokens, parse_dev_tokens,
+};

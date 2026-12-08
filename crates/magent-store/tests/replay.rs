@@ -1,11 +1,12 @@
 //! T2.3: replaying the log rebuilds the tasks table exactly, and every task
-//! event bumps its task's version by one.
+//! event bumps its task's version by one. Week 2: the same for the workers
+//! table and the worker streams.
 
 mod common;
 
 use std::collections::BTreeMap;
 
-use common::{Harness, agent, busy_board, human, new_task};
+use common::{Harness, agent, busy_board, busy_registry, human, new_task};
 use magent_core::{Actor, Autonomy, ClaimTarget, Command, LeaseId, TaskId, TaskPatch};
 use magent_store::{ProjectionDiff, Store, StoreError};
 use proptest::prelude::*;
@@ -51,7 +52,7 @@ async fn assert_replay_is_exact(h: &Harness) {
     assert_eq!(h.store.replay().await.unwrap(), live);
 
     let written = h.store.rebuild_projection().await.unwrap();
-    assert_eq!(written, live.len());
+    assert_eq!(written.tasks, live.len());
     assert_eq!(raw_rows(&h.dir).await, rows_before, "rebuilt rows differ");
     assert_eq!(h.store.tasks().await.unwrap(), live);
 }
@@ -156,11 +157,12 @@ async fn check_projection_finds_each_kind_of_drift_and_rebuild_repairs_it() {
             missing: vec![b],
             extra: vec![ghost_id],
             changed: vec![a],
+            ..ProjectionDiff::default()
         }
     );
     assert!(!diff.is_empty());
 
-    assert_eq!(h.store.rebuild_projection().await.unwrap(), 3);
+    assert_eq!(h.store.rebuild_projection().await.unwrap().tasks, 3);
     assert!(h.store.check_projection().await.unwrap().is_empty());
     assert_eq!(h.store.tasks().await.unwrap(), tasks);
 }
@@ -448,4 +450,79 @@ proptest! {
             session.h.store.close().await;
         });
     }
+}
+
+/// Every row of `workers`, every column as SQLite stores it.
+async fn raw_worker_rows(store_dir: &tempfile::TempDir) -> Vec<Vec<String>> {
+    let url = format!("sqlite://{}", store_dir.path().join("board.db").display());
+    let mut conn = SqliteConnection::connect(&url).await.unwrap();
+    let rows = sqlx::query(
+        "SELECT id, kind, owner, capabilities, version, status, CAST(revision AS TEXT) \
+         FROM workers ORDER BY id",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    rows.iter()
+        .map(|row| (0..7).map(|i| row.get::<String, _>(i)).collect())
+        .collect()
+}
+
+/// T1.1 (D1 and D5): the workers table is exactly the fold of the worker
+/// streams, rebuilt with the tasks table, and a damaged row is found.
+#[tokio::test]
+async fn replay_rebuilds_workers_exactly() {
+    let mut h = busy_board().await;
+    busy_registry(&mut h).await;
+    // Task streams and worker streams share the log but not their folds.
+    assert_replay_is_exact(&h).await;
+
+    let live = h.store.workers().await.unwrap();
+    assert_eq!(live.len(), 3);
+    let agent = &live[2];
+    assert_eq!(agent.id.as_str(), "release-notes-agent");
+    assert_eq!(agent.version, "0.2.0");
+    assert_eq!(
+        agent.capabilities,
+        ["release-notes.draft", "changelog.draft"]
+    );
+    assert_eq!(agent.status, magent_core::WorkerStatus::Active);
+    assert_eq!(agent.revision, 7, "one revision per worker event");
+    assert_eq!(h.store.replay_workers().await.unwrap(), live);
+
+    let rows_before = raw_worker_rows(&h.dir).await;
+    let rebuilt = h.store.rebuild_projection().await.unwrap();
+    assert_eq!(rebuilt.workers, 3);
+    assert_eq!(
+        raw_worker_rows(&h.dir).await,
+        rows_before,
+        "rebuilt rows differ"
+    );
+
+    // Damage the table three ways; the check names each worker.
+    tamper(
+        &h.dir,
+        "UPDATE workers SET status = 'active' WHERE id = 'gautier'",
+    )
+    .await;
+    tamper(&h.dir, "DELETE FROM workers WHERE id = 'github'").await;
+    tamper(
+        &h.dir,
+        "INSERT INTO workers SELECT 'ghost', kind, owner, capabilities, version, status, \
+         revision FROM workers WHERE id = 'gautier'",
+    )
+    .await;
+    let diff = h.store.check_projection().await.unwrap();
+    assert_eq!(
+        diff,
+        ProjectionDiff {
+            missing_workers: vec!["github".into()],
+            extra_workers: vec!["ghost".into()],
+            changed_workers: vec!["gautier".into()],
+            ..ProjectionDiff::default()
+        }
+    );
+    h.store.rebuild_projection().await.unwrap();
+    assert!(h.store.check_projection().await.unwrap().is_empty());
+    assert_eq!(raw_worker_rows(&h.dir).await, rows_before);
 }

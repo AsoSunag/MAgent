@@ -3,9 +3,9 @@
 
 use magent_core::{
     Actor, ClaimTarget, Command, EventKind, LeaseId, NewTask, Source, Task, TaskId, TaskPatch,
-    TaskState, Worker, WorkerId, WorkerStatus,
+    TaskState, Worker, WorkerId, WorkerKind, WorkerStatus,
 };
-use magent_policy::{Decision, Denial, DenyRule, Policy, authorize};
+use magent_policy::{Decision, Denial, DenyRule, Policy, Scope, authorize, check_scope};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
@@ -35,11 +35,12 @@ fn policy() -> Policy {
 fn worker(id: &str, capabilities: &[&str]) -> Worker {
     Worker {
         id: WorkerId::from(id),
-        kind: "agent".to_owned(),
+        kind: WorkerKind::Agent,
         owner: "test".to_owned(),
         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
         version: "1".to_owned(),
         status: WorkerStatus::Active,
+        revision: 1,
     }
 }
 
@@ -51,9 +52,7 @@ fn agent(worker: &Worker) -> Actor {
 }
 
 fn human() -> Actor {
-    Actor::Human {
-        id: "gautier".to_owned(),
-    }
+    Actor::human("gautier")
 }
 
 fn task(state: TaskState) -> Task {
@@ -424,4 +423,102 @@ fn a_denial_records_as_command_rejected() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// Week 2 T1.3: a connector token may only create, change, cancel and
+/// comment; the admin and worker scopes cover every task command.
+#[test]
+fn the_scope_comes_before_the_policy() {
+    let task = task(TaskState::Queued);
+    let task_commands = [
+        create(json!({"range": "v1..v2"})),
+        Command::Update {
+            id: task.id,
+            expected_version: 1,
+            patch: TaskPatch {
+                priority: Some(1),
+                ..TaskPatch::default()
+            },
+        },
+        Command::Cancel {
+            id: task.id,
+            reason: None,
+        },
+        Command::Comment {
+            id: task.id,
+            body: "hi".to_owned(),
+        },
+    ];
+    let lease_commands = [
+        claim(&task),
+        Command::Claim {
+            target: ClaimTarget::Next {
+                task_type: "notes".to_owned(),
+            },
+        },
+        Command::Heartbeat { lease: lease() },
+        Command::Release { lease: lease() },
+        Command::Submit {
+            lease: lease(),
+            result: json!({}),
+        },
+        Command::ExpireLease { lease: lease() },
+    ];
+    for command in task_commands.iter().chain(&lease_commands) {
+        assert_eq!(check_scope(Scope::Admin, command), Ok(()));
+        assert_eq!(check_scope(Scope::Worker, command), Ok(()));
+    }
+    for command in &task_commands {
+        assert_eq!(check_scope(Scope::Connector, command), Ok(()));
+    }
+    for command in &lease_commands {
+        let denial = check_scope(Scope::Connector, command).unwrap_err();
+        assert_eq!(denial.rule, DenyRule::Scope);
+        assert_eq!(denial.rule.as_str(), "policy.scope");
+        assert!(!denial.rule.is_invalid_input(), "a 403, not a 400");
+        assert!(
+            denial.reason.contains("connector token"),
+            "{}",
+            denial.reason
+        );
+    }
+}
+
+/// Week 2 T1.3: a person acting through a worker record is held to it like
+/// an agent: the record must exist, be theirs, and be active.
+#[test]
+fn a_human_with_a_worker_needs_it_registered_and_active() {
+    let policy = policy();
+    let task = task(TaskState::Queued);
+    let comment = Command::Comment {
+        id: task.id,
+        body: "hi".to_owned(),
+    };
+    let record = Worker {
+        kind: WorkerKind::Human,
+        ..worker("gautier-cli", &[])
+    };
+    let bound = record.actor();
+    assert_eq!(
+        bound,
+        Actor::Human {
+            id: "test".to_owned(),
+            worker: Some(WorkerId::from("gautier-cli")),
+        }
+    );
+    assert!(authorize(&comment, &bound, Some(&task), &policy, Some(&record)).is_allowed());
+    denied(
+        authorize(&comment, &bound, Some(&task), &policy, None),
+        DenyRule::UnknownWorker,
+    );
+    let disabled = Worker {
+        status: WorkerStatus::Disabled,
+        ..record.clone()
+    };
+    denied(
+        authorize(&comment, &bound, Some(&task), &policy, Some(&disabled)),
+        DenyRule::WorkerDisabled,
+    );
+    // A person with no worker record behind them is not checked for one.
+    assert!(authorize(&comment, &human(), Some(&task), &policy, None).is_allowed());
 }

@@ -42,6 +42,8 @@ pub enum DenyRule {
     InputSchema,
     /// A submitted result that fails the type's `output_schema`.
     OutputSchema,
+    /// The token's scope does not cover the command.
+    Scope,
 }
 
 impl DenyRule {
@@ -56,6 +58,7 @@ impl DenyRule {
             DenyRule::WorkerLacksCapability => "policy.worker_capabilities",
             DenyRule::InputSchema => "policy.input_schema",
             DenyRule::OutputSchema => "policy.output_schema",
+            DenyRule::Scope => "policy.scope",
         }
     }
 
@@ -95,18 +98,71 @@ impl Denial {
     }
 }
 
+/// What a bearer token may do, whichever actor it acts as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Scope {
+    /// The admin role: every command. Day 2 adds the registry commands,
+    /// which need it.
+    Admin,
+    /// A worker's token (agent, human or copilot): task commands as its
+    /// actor kind, and claims and lease commands as its own worker. Its
+    /// actor is built from its worker record, so it cannot name another.
+    Worker,
+    /// A connector's token: create, update, cancel and comment only.
+    Connector,
+}
+
+impl Scope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Admin => "admin",
+            Scope::Worker => "worker",
+            Scope::Connector => "connector",
+        }
+    }
+}
+
+/// Does the token's `scope` cover `command`? The first check on every
+/// command, before its task is read: a command outside the scope is
+/// refused the same way whatever the task, or the queue, holds.
+///
+/// Scope is about the token; [`authorize`] then checks the actor against
+/// the task type's policy. Both must allow a command.
+pub fn check_scope(scope: Scope, command: &Command) -> Result<(), Denial> {
+    let allowed = match scope {
+        Scope::Admin | Scope::Worker => true,
+        Scope::Connector => matches!(
+            command,
+            Command::Create(_)
+                | Command::Update { .. }
+                | Command::Cancel { .. }
+                | Command::Comment { .. }
+        ),
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(Denial::new(
+            DenyRule::Scope,
+            format!("a {} token cannot {}", scope.as_str(), command.name()),
+        ))
+    }
+}
+
 /// May `actor` issue `command` under the task type's `policy`?
 ///
 /// `task` is the task the command acts on (`None` for a create), and
-/// `worker` is the registered worker behind an agent actor, as the handler
-/// read it (`None` if there is none). This checks only who may do what;
+/// `worker` is the registered worker behind the actor ([`Actor::worker`]),
+/// as the handler read it (`None` if there is none). This checks only who may do what;
 /// whether the task's state allows it, and whether a lease command comes
 /// from the lease holder, is `magent_core::decide`'s job.
 ///
 /// The checks run in a fixed order so a refusal names a predictable rule:
-/// the policy fits the task, then the worker behind an agent is known and
-/// active, then the actor kind, then (for a claim) the worker both ways, then
-/// the inputs or the result against their schema.
+/// the policy fits the task, then the worker behind the actor (an agent, or
+/// a person acting through a worker record) is known and active, then the
+/// actor kind, then (for a claim) the worker both ways, then the inputs or
+/// the result against their schema. The token's scope ([`check_scope`]) is
+/// checked before all of these.
 pub fn authorize(
     command: &Command,
     actor: &Actor,
@@ -200,8 +256,8 @@ fn check(
     }
 }
 
-/// An agent acts only through a registered, active worker. Other actors
-/// have no worker.
+/// An agent, or a person acting through a worker record, acts only through a
+/// registered, active worker. Other actors have no worker.
 ///
 /// This holds for every command, lease commands included: a disabled worker
 /// cannot heartbeat, release or submit, so its lease runs out and the

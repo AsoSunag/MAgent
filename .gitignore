@@ -6,3 +6,6 @@
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+
+# The week 1 database the 0002 migration test upgrades.
+!crates/magent-store/tests/fixtures/*.sqlite

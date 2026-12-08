@@ -10,9 +10,10 @@ use time::{Duration, OffsetDateTime};
 
 use crate::actor::{Actor, ActorKind};
 use crate::command::{ClaimTarget, Command};
-use crate::event::{Event, EventKind};
+use crate::event::{Event, EventKind, Stream};
 use crate::ids::{LeaseId, TaskId, WorkerId};
 use crate::task::{Autonomy, NewTask, Task, TaskPatch, TaskState};
+use crate::worker::{Worker, WorkerStatus};
 
 /// The live lease on a task, read from the leases table by the handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +274,25 @@ pub enum ApplyError {
         event: &'static str,
         state: TaskState,
     },
+    #[error("{event} event for a worker that does not exist")]
+    NoWorker { event: &'static str },
+    #[error("worker_registered for a worker that already exists")]
+    WorkerExists,
+    #[error("event is for worker {event_worker:?}, applied to worker {worker}")]
+    WrongWorker {
+        worker: WorkerId,
+        event_worker: Option<WorkerId>,
+    },
+    #[error("{event} event cannot apply to this worker: {reason}")]
+    InvalidWorkerEvent {
+        event: &'static str,
+        reason: &'static str,
+    },
+    #[error("{event} event does not belong in a {stream} stream")]
+    WrongStream {
+        event: &'static str,
+        stream: &'static str,
+    },
 }
 
 /// Fold one event into a task. Used live after each append and by replay,
@@ -284,6 +304,12 @@ pub enum ApplyError {
 /// corrupt log fails instead of folding into a wrong projection.
 pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyError> {
     let name = event.kind.name();
+    if event.stream() != Stream::Task || event.kind.stream() == Some(Stream::Worker) {
+        return Err(ApplyError::WrongStream {
+            event: name,
+            stream: "task",
+        });
+    }
     let mut task = match (&event.kind, task) {
         (EventKind::TaskCreated { task: new, state }, None) => {
             let id = event
@@ -359,13 +385,130 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
             };
             task.holder = None;
         }
+        EventKind::WorkerRegistered { .. }
+        | EventKind::WorkerCapabilitiesChanged { .. }
+        | EventKind::WorkerDisabled { .. }
+        | EventKind::WorkerEnabled
+        | EventKind::WorkerVersionChanged { .. }
+        | EventKind::WorkerTokenRotated { .. }
         // Both handled before the version check.
-        EventKind::TaskCreated { .. } | EventKind::CommandRejected { .. } => {
-            unreachable!("handled above")
-        }
+        | EventKind::TaskCreated { .. }
+        | EventKind::CommandRejected { .. } => unreachable!("handled above")
     }
     task.version = expected;
     Ok(Some(task))
+}
+
+/// Fold one event into a worker: the worker stream's [`apply`]. Used after
+/// each worker append and by replay, so the workers table is always exactly
+/// the fold of the log.
+///
+/// Checks the worker id, the version and that the event fits the worker
+/// (no second registration, no disable of a disabled worker, a version
+/// change from the version on record), so a corrupt log fails here.
+pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Worker>, ApplyError> {
+    let name = event.kind.name();
+    if event.stream() != Stream::Worker || event.kind.stream() == Some(Stream::Task) {
+        return Err(ApplyError::WrongStream {
+            event: name,
+            stream: "worker",
+        });
+    }
+    let mut worker = match (&event.kind, worker) {
+        (EventKind::WorkerRegistered { worker: new }, None) => {
+            if event.worker_id.as_ref() != Some(&new.id) {
+                return Err(ApplyError::WrongWorker {
+                    worker: new.id.clone(),
+                    event_worker: event.worker_id.clone(),
+                });
+            }
+            check_version(event, 1)?;
+            return Ok(Some(Worker {
+                id: new.id.clone(),
+                kind: new.kind,
+                owner: new.owner.clone(),
+                capabilities: new.capabilities.clone(),
+                version: new.version.clone(),
+                status: WorkerStatus::Active,
+                revision: 1,
+            }));
+        }
+        (EventKind::WorkerRegistered { .. }, Some(_)) => return Err(ApplyError::WorkerExists),
+        (EventKind::CommandRejected { .. }, worker) => {
+            if event.version.is_some() {
+                return Err(ApplyError::VersionGap {
+                    expected: None,
+                    found: event.version,
+                });
+            }
+            if let Some(worker) = &worker {
+                check_worker_id(worker, event)?;
+            }
+            return Ok(worker);
+        }
+        (_, None) => return Err(ApplyError::NoWorker { event: name }),
+        (_, Some(worker)) => worker,
+    };
+
+    check_worker_id(&worker, event)?;
+    let expected = worker.revision + 1;
+    check_version(event, expected)?;
+    let bad = |reason| ApplyError::InvalidWorkerEvent {
+        event: name,
+        reason,
+    };
+
+    match &event.kind {
+        EventKind::WorkerCapabilitiesChanged { capabilities } => {
+            worker.capabilities = capabilities.clone();
+        }
+        EventKind::WorkerDisabled { .. } => {
+            if worker.status == WorkerStatus::Disabled {
+                return Err(bad("the worker is already disabled"));
+            }
+            worker.status = WorkerStatus::Disabled;
+        }
+        EventKind::WorkerEnabled => {
+            if worker.status == WorkerStatus::Active {
+                return Err(bad("the worker is already active"));
+            }
+            worker.status = WorkerStatus::Active;
+        }
+        EventKind::WorkerVersionChanged { from, to } => {
+            if *from != worker.version {
+                return Err(bad("from is not the version on record"));
+            }
+            worker.version = to.clone();
+        }
+        // The token table follows this event; the worker itself does not
+        // change beyond its revision.
+        EventKind::WorkerTokenRotated { .. } => {}
+        EventKind::TaskCreated { .. }
+        | EventKind::TaskUpdated { .. }
+        | EventKind::TaskCancelled { .. }
+        | EventKind::CommentAdded { .. }
+        | EventKind::TaskClaimed { .. }
+        | EventKind::TaskStarted { .. }
+        | EventKind::LeaseReleased { .. }
+        | EventKind::LeaseExpired { .. }
+        | EventKind::ResultSubmitted { .. }
+        // Handled before the version check.
+        | EventKind::WorkerRegistered { .. }
+        | EventKind::CommandRejected { .. } => unreachable!("handled above"),
+    }
+    worker.revision = expected;
+    Ok(Some(worker))
+}
+
+fn check_worker_id(worker: &Worker, event: &Event) -> Result<(), ApplyError> {
+    if event.worker_id.as_ref() == Some(&worker.id) {
+        Ok(())
+    } else {
+        Err(ApplyError::WrongWorker {
+            worker: worker.id.clone(),
+            event_worker: event.worker_id.clone(),
+        })
+    }
 }
 
 fn check_task_id(task: &Task, event: &Event) -> Result<(), ApplyError> {

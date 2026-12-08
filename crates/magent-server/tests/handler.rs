@@ -40,6 +40,7 @@ async fn harness() -> Harness {
         database: dir.path().join("board.sqlite"),
         policies: repo("policies"),
         workers: Some(repo("fixtures/workers.dev.yaml")),
+        tokens: Some(repo("fixtures/tokens.dev.yaml")),
     };
     let app = App::open(&config, clock.clone()).await.expect("app starts");
     Harness {
@@ -50,9 +51,7 @@ async fn harness() -> Harness {
 }
 
 fn human() -> Actor {
-    Actor::Human {
-        id: "gautier".to_owned(),
-    }
+    Actor::human("gautier")
 }
 
 fn agent(worker: &str) -> Actor {
@@ -426,6 +425,7 @@ async fn a_task_with_done_deps_is_queued() {
         database: dir.path().join("board.sqlite"),
         policies,
         workers: Some(workers),
+        tokens: None,
     };
     let app = App::open(&config, Arc::new(FakeClock::new(start())))
         .await
@@ -475,6 +475,7 @@ async fn startup_fails_fast_on_a_broken_policy() {
         database: database.clone(),
         policies,
         workers: None,
+        tokens: None,
     };
     let err = App::open(&config, Arc::new(FakeClock::new(start())))
         .await

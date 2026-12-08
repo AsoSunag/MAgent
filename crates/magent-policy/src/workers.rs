@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use magent_core::Worker;
+use magent_core::NewWorker;
 use serde::Deserialize;
 
 /// Why the workers fixture failed to load.
@@ -15,12 +15,14 @@ pub struct WorkersError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkersFile {
-    workers: Vec<Worker>,
+    workers: Vec<NewWorker>,
 }
 
-/// Read the dev workers fixture (`fixtures/workers.dev.yaml`) that seeds the
-/// workers table until D5 adds the registry.
-pub fn load_workers(file: impl AsRef<Path>) -> Result<Vec<Worker>, WorkersError> {
+/// Read the dev workers fixture (`fixtures/workers.dev.yaml`). The server
+/// registers each worker it lists that is not registered yet, through the
+/// log like any registration, until Day 2 retires the fixture for the
+/// registry routes.
+pub fn load_workers(file: impl AsRef<Path>) -> Result<Vec<NewWorker>, WorkersError> {
     let file = file.as_ref();
     let fail = |reason: String| WorkersError {
         file: file.to_owned(),
@@ -31,7 +33,7 @@ pub fn load_workers(file: impl AsRef<Path>) -> Result<Vec<Worker>, WorkersError>
 }
 
 /// Parse and check the workers fixture's text: ids unique and not empty.
-pub fn parse_workers(text: &str) -> Result<Vec<Worker>, String> {
+pub fn parse_workers(text: &str) -> Result<Vec<NewWorker>, String> {
     let parsed: WorkersFile = serde_saphyr::from_str(text).map_err(|e| e.to_string())?;
     let mut seen = HashSet::new();
     for worker in &parsed.workers {

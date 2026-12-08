@@ -5,10 +5,10 @@
 #![allow(dead_code)]
 
 use magent_core::{
-    Actor, Autonomy, ClaimTarget, Command, Ctx, LeaseId, NewTask, Rejection, Source, Task, TaskId,
-    TaskState, TypePolicy, WorkerId, decide,
+    Actor, Autonomy, ClaimTarget, Command, Ctx, EventKind, LeaseId, NewTask, NewWorker, Rejection,
+    Source, Task, TaskId, TaskState, TokenId, TypePolicy, Worker, WorkerId, WorkerKind, decide,
 };
-use magent_store::{Appended, NewEvent, Store, StoreError};
+use magent_store::{Appended, AppendedWorker, NewEvent, Store, StoreError};
 use serde_json::json;
 use tempfile::TempDir;
 use time::{Duration, OffsetDateTime, macros::datetime};
@@ -22,9 +22,7 @@ pub const POLICY: TypePolicy = TypePolicy {
 };
 
 pub fn human() -> Actor {
-    Actor::Human {
-        id: "gautier".into(),
-    }
+    Actor::human("gautier")
 }
 
 pub fn agent(worker: &str) -> Actor {
@@ -339,4 +337,111 @@ pub async fn busy_board() -> Harness {
         assert!(kinds.contains(kind), "busy board has no {kind}");
     }
     h
+}
+
+pub fn new_worker(id: &str, kind: WorkerKind, capabilities: &[&str]) -> NewWorker {
+    NewWorker {
+        id: WorkerId::from(id),
+        kind,
+        owner: "gautier".into(),
+        capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+        version: "0.1.0".into(),
+    }
+}
+
+impl Harness {
+    /// Append worker events, as System, to the worker as the store has it.
+    pub async fn worker_events(
+        &mut self,
+        id: &str,
+        kinds: Vec<EventKind>,
+        token_hash: Option<&str>,
+    ) -> Result<AppendedWorker, StoreError> {
+        let id = WorkerId::from(id);
+        let current = self.store.worker(&id).await?;
+        let events = kinds
+            .into_iter()
+            .map(|kind| NewEvent {
+                id: self.mint(),
+                at: self.now,
+                actor: Actor::System,
+                kind,
+            })
+            .collect();
+        self.store
+            .append_worker(&id, current.as_ref(), events, token_hash)
+            .await
+    }
+
+    pub async fn register(&mut self, new: NewWorker) -> Worker {
+        let id = new.id.clone();
+        let kinds = vec![EventKind::WorkerRegistered { worker: new }];
+        self.worker_events(id.as_str(), kinds, None)
+            .await
+            .unwrap()
+            .worker
+            .unwrap()
+    }
+
+    /// Issue a token to a worker; returns its id.
+    pub async fn rotate(&mut self, worker: &str, hash: &str) -> TokenId {
+        let token = TokenId(self.mint());
+        let kinds = vec![EventKind::WorkerTokenRotated { token }];
+        self.worker_events(worker, kinds, Some(hash)).await.unwrap();
+        token
+    }
+}
+
+/// Every worker event kind, written through the store: three workers, one
+/// that changed in every way a worker can, one disabled, one untouched.
+pub async fn busy_registry(h: &mut Harness) {
+    h.register(new_worker(
+        "release-notes-agent",
+        WorkerKind::Agent,
+        &["release-notes.draft"],
+    ))
+    .await;
+    h.rotate("release-notes-agent", &"a".repeat(64)).await;
+    h.advance(10);
+    h.worker_events(
+        "release-notes-agent",
+        vec![
+            EventKind::WorkerVersionChanged {
+                from: "0.1.0".into(),
+                to: "0.2.0".into(),
+            },
+            EventKind::WorkerCapabilitiesChanged {
+                capabilities: vec!["release-notes.draft".into(), "changelog.draft".into()],
+            },
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+    h.rotate("release-notes-agent", &"b".repeat(64)).await;
+    h.worker_events(
+        "release-notes-agent",
+        vec![
+            EventKind::WorkerDisabled {
+                reason: Some("rotating keys".into()),
+            },
+            EventKind::WorkerEnabled,
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+
+    h.register(new_worker("gautier", WorkerKind::Human, &[]))
+        .await;
+    h.worker_events(
+        "gautier",
+        vec![EventKind::WorkerDisabled { reason: None }],
+        None,
+    )
+    .await
+    .unwrap();
+
+    h.register(new_worker("github", WorkerKind::Connector, &[]))
+        .await;
 }

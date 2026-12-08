@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use magent_core::{ActorKind, Autonomy, TypePolicy, WorkerId};
+use magent_core::{ActorKind, Autonomy, TypePolicy, WorkerId, WorkerKind};
 use magent_policy::{MAX_LEASE_SECONDS, Policy, PolicySet, load_workers, parse_workers};
 use serde_json::json;
 
@@ -182,11 +182,16 @@ fn a_schema_must_be_a_mapping() {
 #[test]
 fn dev_workers_fixture_loads() {
     let workers = load_workers(repo("fixtures/workers.dev.yaml")).expect("fixture loads");
-    assert_eq!(workers.len(), 1);
-    let worker = &workers[0];
-    assert_eq!(worker.id, WorkerId::from("release-notes-agent"));
-    assert!(worker.can_do("release-notes.draft"));
-    assert!(!worker.can_do("something-else"));
+    let kinds: Vec<_> = workers.iter().map(|w| (w.id.as_str(), w.kind)).collect();
+    assert_eq!(
+        kinds,
+        [
+            ("release-notes-agent", WorkerKind::Agent),
+            ("gautier", WorkerKind::Human),
+            ("github", WorkerKind::Connector),
+        ]
+    );
+    assert_eq!(workers[0].capabilities, ["release-notes.draft"]);
 }
 
 #[test]
