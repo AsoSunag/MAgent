@@ -46,6 +46,7 @@ async fn api(autonomy: Option<&str>) -> Api {
     let clock = Arc::new(FakeClock::new(start()));
     let config = Config {
         database: dir.path().join("board.sqlite"),
+        data_dir: dir.path().join("board.data"),
         policies,
     };
     let app = App::open(&config, clock.clone()).await.unwrap();

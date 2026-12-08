@@ -25,6 +25,10 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
     let config = Config {
         database: args.db.clone(),
         policies: args.policies.clone(),
+        data_dir: args
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| args.db.with_extension("data")),
     };
     let app = App::open(&config, Arc::new(SystemClock))
         .await

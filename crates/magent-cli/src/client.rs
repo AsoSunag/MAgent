@@ -16,7 +16,10 @@ use crate::args::{
     ApproveArgs, ClaimArgs, CreateArgs, HeartbeatArgs, Inputs, LeaseArgs, RegisterArgs, RejectArgs,
     Remote, SubmitArgs, TaskArgs, TaskCommand, UpdateArgs, WorkerArgs, WorkerCommand,
 };
-use crate::output::{self, CommandReply, InboxView, Lease, WorkerReply, WorkerView};
+use crate::claim::{self, ClaimFile};
+use crate::output::{
+    self, CommandReply, InboxView, Lease, TranscriptView, WorkerReply, WorkerView,
+};
 
 /// An error answer from the API: `{"error": {"rule", "reason", "event"}}`.
 #[derive(Debug)]
@@ -41,7 +44,7 @@ impl fmt::Display for ApiFailure {
 impl std::error::Error for ApiFailure {}
 
 impl ApiFailure {
-    fn from_body(status: StatusCode, body: &[u8]) -> Self {
+    pub fn from_body(status: StatusCode, body: &[u8]) -> Self {
         let parsed: Option<Value> = serde_json::from_slice(body).ok();
         let error = parsed.as_ref().and_then(|v| v.get("error"));
         let text = |key: &str| {
@@ -325,9 +328,10 @@ pub async fn claim(args: ClaimArgs) -> anyhow::Result<ExitCode> {
         Some(lease) => output::lease_line(lease),
         None => "claimed".to_owned(),
     })?;
+    let parsed: CommandReply =
+        serde_json::from_value(reply).context("unexpected answer from the board")?;
+    write_claim_context(&client, &parsed)?;
     if args.hold {
-        let parsed: CommandReply =
-            serde_json::from_value(reply).context("unexpected answer from the board")?;
         let lease = parsed
             .lease
             .ok_or_else(|| anyhow!("the claim answered with no lease"))?;
@@ -339,6 +343,36 @@ pub async fn claim(args: ClaimArgs) -> anyhow::Result<ExitCode> {
         hold(&client, lease, claimed_at, version.as_deref()).await?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// A person's claim comes with an upload token: leave the claim context in
+/// `.magent/claim.json` here, for the SessionEnd hook (D8).
+fn write_claim_context(client: &Client, reply: &CommandReply) -> anyhow::Result<()> {
+    let (Some(upload), Some(lease)) = (&reply.upload, &reply.lease) else {
+        return Ok(());
+    };
+    let context = ClaimFile {
+        board: client.base.clone(),
+        task: lease.task,
+        lease: lease.id,
+        upload_token: upload.token.clone(),
+        expires_at: upload.expires_at,
+    };
+    let path = claim::write(&std::env::current_dir()?, &context)?;
+    eprintln!(
+        "board: claim context in {}; Claude Code sessions here upload their transcripts to it",
+        path.display()
+    );
+    Ok(())
+}
+
+/// The claim ended: remove its context, if it is the one found from here.
+fn forget_claim_context(lease: magent_core::LeaseId) {
+    if let Ok(here) = std::env::current_dir()
+        && let Some(path) = claim::forget(&here, lease)
+    {
+        eprintln!("board: removed {}", path.display());
+    }
 }
 
 /// How long to wait before the next heartbeat: a third of the lease's
@@ -385,6 +419,7 @@ async fn hold(
                     .await
                     .context("release failed")?;
                 eprintln!("released lease {}", lease.id);
+                forget_claim_context(lease.id);
                 return Ok(());
             }
         }
@@ -417,12 +452,13 @@ pub async fn release(args: LeaseArgs) -> anyhow::Result<ExitCode> {
     let path = lease_path(args.lease, "release");
     let reply = client.fetch(Method::POST, &path, &[], None).await?;
     client.print(&reply, command_summary("released"))?;
+    forget_claim_context(args.lease);
     Ok(ExitCode::SUCCESS)
 }
 
 pub async fn submit(args: SubmitArgs) -> anyhow::Result<ExitCode> {
     let client = Client::new(&args.remote)?;
-    let result = match (args.result, &args.result_file) {
+    let result = match (args.result.clone(), &args.result_file) {
         (Some(result), _) => result,
         (None, Some(file)) => {
             let text = std::fs::read_to_string(file)
@@ -432,12 +468,70 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<ExitCode> {
         }
         (None, None) => unreachable!("clap requires --result or --result-file"),
     };
+    let transcripts = confirm_transcripts(&client, &args).await?;
     let path = lease_path(args.lease, "submit");
-    let reply = client
-        .fetch(Method::POST, &path, &[], Some(json!({ "result": result })))
-        .await?;
+    let body = json!({ "result": result, "transcripts": transcripts });
+    let reply = client.fetch(Method::POST, &path, &[], Some(body)).await?;
     client.print(&reply, command_summary("submitted"))?;
+    forget_claim_context(args.lease);
     Ok(ExitCode::SUCCESS)
+}
+
+/// T6.3: the transcripts uploaded on this claim, and which of them the
+/// person confirms: all with `--yes`, none with `--no-transcripts`, else
+/// asked one by one on stderr, an answer read from stdin. No answer (end of
+/// input) is a no: an unconfirmed transcript is deleted, never attached.
+async fn confirm_transcripts(
+    client: &Client,
+    args: &SubmitArgs,
+) -> anyhow::Result<Vec<magent_core::TranscriptId>> {
+    let path = lease_path(args.lease, "transcripts");
+    let listed = client.fetch(Method::GET, &path, &[], None).await?;
+    let waiting: Vec<TranscriptView> = serde_json::from_value::<Vec<TranscriptView>>(listed)
+        .context("unexpected answer from the board")?
+        .into_iter()
+        .filter(|t| t.attached_at.is_none())
+        .collect();
+    if waiting.is_empty() {
+        return Ok(Vec::new());
+    }
+    eprintln!(
+        "board: {} session transcript(s) uploaded on this claim:",
+        waiting.len()
+    );
+    let mut lines = std::io::stdin().lines();
+    let mut confirmed = Vec::new();
+    for t in &waiting {
+        let about = format!(
+            "  {} session {} ({} bytes, {} redacted)",
+            t.id, t.session, t.bytes, t.redactions
+        );
+        let yes = if args.yes {
+            eprintln!("{about}: attached (--yes)");
+            true
+        } else if args.no_transcripts {
+            eprintln!("{about}: dropped (--no-transcripts)");
+            false
+        } else {
+            eprint!(
+                "{about}
+  attach it to the result? [y/N] "
+            );
+            let answer = lines.next().transpose()?.unwrap_or_default();
+            let yes = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+            eprintln!("{}", if yes { "  attached" } else { "  dropped" });
+            yes
+        };
+        if yes {
+            confirmed.push(t.id);
+        }
+    }
+    eprintln!(
+        "board: attaching {} of {}; the board deletes the rest",
+        confirmed.len(),
+        waiting.len()
+    );
+    Ok(confirmed)
 }
 
 // ---- board inbox | approve | reject --------------------------------------------

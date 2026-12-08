@@ -39,6 +39,7 @@ async fn open(dir: TempDir, policies: PathBuf) -> Harness {
     let clock = Arc::new(FakeClock::new(start()));
     let config = Config {
         database: dir.path().join("board.sqlite"),
+        data_dir: dir.path().join("board.data"),
         policies,
     };
     let app = App::open(&config, clock.clone()).await.expect("app starts");
@@ -542,6 +543,7 @@ async fn cancelling_claimed_task_ends_lease() {
         Command::Submit {
             lease,
             result: json!({"markdown": "# v1.3"}),
+            transcripts: Vec::new(),
         },
     ] {
         let (refusal, event) = refused(h.app.handle(agent(AGENT), command.clone()).await.unwrap());

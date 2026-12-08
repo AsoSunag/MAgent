@@ -268,6 +268,7 @@ fn an_agent_needs_a_registered_active_worker() {
         Command::Submit {
             lease: lease(),
             result: json!({"markdown": "x"}),
+            transcripts: Vec::new(),
         },
     ] {
         denied(
@@ -448,6 +449,7 @@ fn submit_checks_the_output_schema() {
     let submit = |result: Value| Command::Submit {
         lease: lease(),
         result,
+        transcripts: Vec::new(),
     };
     assert_eq!(
         authorize(
@@ -555,6 +557,7 @@ fn the_scope_comes_before_the_policy() {
         Command::Submit {
             lease: lease(),
             result: json!({}),
+            transcripts: Vec::new(),
         },
         Command::ExpireLease { lease: lease() },
     ];

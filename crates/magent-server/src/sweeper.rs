@@ -56,6 +56,8 @@ impl App {
                 }
             }
         }
+        // Upload tokens outlive their claims until they expire (D8).
+        self.store().purge_upload_tokens(now).await?;
         Ok(sweep)
     }
 }

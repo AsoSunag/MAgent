@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use magent_core::{
@@ -28,6 +28,10 @@ pub struct Config {
     pub database: PathBuf,
     /// The directory of policy files, one per task type.
     pub policies: PathBuf,
+    /// Where uploaded session transcripts are kept (D8), created on the
+    /// first upload. `board serve` defaults it to the database's name with
+    /// a `.data` extension.
+    pub data_dir: PathBuf,
 }
 
 /// Why the server could not start.
@@ -55,6 +59,9 @@ pub enum HandleError {
     /// on a lease that is no longer live.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// A transcript file could not be written or read (D8).
+    #[error("data dir: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// Why a command was refused.
@@ -142,6 +149,7 @@ pub struct App {
     store: Store,
     policies: Arc<PolicySet>,
     clock: Arc<dyn Clock>,
+    data_dir: Arc<PathBuf>,
 }
 
 impl std::fmt::Debug for App {
@@ -160,7 +168,7 @@ impl App {
     pub async fn open(config: &Config, clock: Arc<dyn Clock>) -> Result<App, StartError> {
         let policies = PolicySet::load_dir(&config.policies)?;
         let store = Store::open(&config.database).await?;
-        Ok(App::new(store, policies, clock))
+        Ok(App::new(store, policies, clock, config.data_dir.clone()))
     }
 
     /// Issue the bootstrap admin token if the board has no admin token yet.
@@ -197,12 +205,18 @@ impl App {
         })
     }
 
-    pub fn new(store: Store, policies: PolicySet, clock: Arc<dyn Clock>) -> App {
+    pub fn new(store: Store, policies: PolicySet, clock: Arc<dyn Clock>, data_dir: PathBuf) -> App {
         App {
             store,
             policies: Arc::new(policies),
             clock,
+            data_dir: Arc::new(data_dir),
         }
+    }
+
+    /// Where uploaded transcripts are kept.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub fn store(&self) -> &Store {
@@ -214,7 +228,7 @@ impl App {
     }
 
     /// The time on the handler's clock.
-    pub(crate) fn now(&self) -> OffsetDateTime {
+    pub fn now(&self) -> OffsetDateTime {
         self.clock.now()
     }
 
@@ -432,7 +446,10 @@ impl App {
                 .append(Some(task_id), task.as_ref(), events)
                 .await
             {
-                Ok(Appended { events, task }) => Outcome::Accepted { events, task },
+                Ok(Appended { events, task }) => {
+                    self.lease_ended(&events).await;
+                    Outcome::Accepted { events, task }
+                }
                 // Another create with the same key won the race since the
                 // lookup above: answer with its task.
                 Err(StoreError::IdempotencyKeyTaken { key }) => {
@@ -524,6 +541,22 @@ impl App {
         }
         if let Some(task) = task {
             ctx.lease = self.store.task_lease(task.id).await?;
+        }
+        // D8: the transcripts a submit may attach are those still waiting
+        // on its lease.
+        if let Command::Submit {
+            lease, transcripts, ..
+        } = command
+            && !transcripts.is_empty()
+        {
+            ctx.transcripts = self
+                .store
+                .lease_transcripts(*lease)
+                .await?
+                .iter()
+                .filter(|t| t.attached_at.is_none())
+                .map(|t| t.uploaded())
+                .collect();
         }
         Ok(ctx)
     }
@@ -624,6 +657,7 @@ impl App {
             .store
             .append_worker(&id, current.as_ref(), events, hash, Ulid::generate)
             .await?;
+        self.lease_ended(&released).await;
         Ok(Outcome::WorkerAccepted {
             events,
             worker: worker.expect("an accepted registry command leaves a worker"),

@@ -114,7 +114,7 @@ pub(crate) fn time_to_ns(at: OffsetDateTime) -> Result<i64, StoreError> {
         .map_err(|_| StoreError::InvalidAppend("lease time outside the years 1678 to 2261"))
 }
 
-fn time_from_ns(ns: i64) -> Result<OffsetDateTime, StoreError> {
+pub(crate) fn time_from_ns(ns: i64) -> Result<OffsetDateTime, StoreError> {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns))
         .map_err(|e| StoreError::corrupt("leases", e))
 }

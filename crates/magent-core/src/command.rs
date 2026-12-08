@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{LeaseId, TaskId, WorkerId};
+use crate::ids::{LeaseId, TaskId, TranscriptId, WorkerId};
 use crate::task::{NewTask, TaskPatch};
 use crate::worker::NewWorker;
 
@@ -39,9 +39,15 @@ pub enum Command {
     Release {
         lease: LeaseId,
     },
+    /// Submit the result. `transcripts` are the session transcripts the
+    /// holder confirmed, out of those uploaded on this lease (D8): each
+    /// writes `transcript_attached` before `result_submitted`, and the
+    /// rest are dropped. Absent from week 1 commands.
     Submit {
         lease: LeaseId,
         result: Value,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        transcripts: Vec<TranscriptId>,
     },
     /// Issued only by the lease sweeper, as the `System` actor.
     ExpireLease {

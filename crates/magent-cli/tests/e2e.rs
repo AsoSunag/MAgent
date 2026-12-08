@@ -44,6 +44,11 @@ impl Board {
     /// Serve the repo's policy, with its lease shortened to `lease_seconds`
     /// if given, and a sweeper that runs every 100 ms.
     fn start(lease_seconds: Option<u32>) -> Board {
+        Board::start_with(lease_seconds, |policy| policy)
+    }
+
+    /// [`Board::start`] with the policy changed by `edit` first.
+    fn start_with(lease_seconds: Option<u32>, edit: impl FnOnce(String) -> String) -> Board {
         let dir = tempfile::tempdir().unwrap();
         let policies = dir.path().join("policies");
         std::fs::create_dir(&policies).unwrap();
@@ -57,6 +62,7 @@ impl Board {
             );
             assert!(policy.contains(&format!("lease_seconds: {seconds}\n")));
         }
+        let policy = edit(policy);
         std::fs::write(policies.join(file), policy).unwrap();
         let mut board = Board::serve(dir, &policies);
         board.agent = board.register(&[
@@ -970,6 +976,173 @@ fn human_rejects_with_feedback_then_approves_through_the_binary() {
             "result_submitted",
             "result_approved"
         ]
+    );
+    board.replay_check().success();
+}
+
+/// Week 2, T6.1 to T6.3 through the binary: a person claims from a working
+/// directory, which leaves the claim context there; Claude Code's
+/// SessionEnd hook (here, `board transcript hook` fed the hook's JSON)
+/// redacts and uploads one session, `board transcript attach` another;
+/// `board submit` asks about each, and only the confirmed one writes
+/// `transcript_attached`. The other is deleted from the board.
+#[test]
+fn submit_confirms_attached_sessions() {
+    let board = Board::start_with(None, |policy| {
+        policy
+            .replacen("kinds: [agent] ", "kinds: [agent, human] ", 1)
+            .replacen(
+                "workers: [release-notes-agent]",
+                "workers: [release-notes-agent, gautier-desk]",
+                1,
+            )
+    });
+    let desk = board.register(&["--id", "gautier-desk", "--kind", "human", "--can", TYPE]);
+    let id = create(&board, "v1.2..v1.3");
+
+    // The claim, from the person's working directory.
+    let work = tempfile::tempdir().unwrap();
+    let out = board
+        .cli(&desk, &["claim", &id, "--json"])
+        .current_dir(work.path())
+        .assert()
+        .success();
+    let lease = stdout_json(&out)["lease"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        stderr(&out).contains("claim context in"),
+        "{}",
+        stderr(&out)
+    );
+    let context: Value = serde_json::from_str(
+        &std::fs::read_to_string(work.path().join(".magent/claim.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(context["lease"], lease.as_str());
+    assert_eq!(context["task"], id.as_str());
+    assert!(
+        context["upload_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("mgu_")
+    );
+
+    // Two sessions' transcripts; the first holds a planted secret, built
+    // from pieces so no scanner flags this file.
+    let secret = ["gh", "p_", "R4nd0mT0k3nF0rT3st1ngPurp0s3sOnly42"].concat();
+    let sessions = tempfile::tempdir().unwrap();
+    let first = sessions.path().join("one.jsonl");
+    let line = json!({ "type": "user", "message": format!("token {secret}") });
+    std::fs::write(&first, format!("{line}\n")).unwrap();
+    let second = sessions.path().join("two.jsonl");
+    let line = json!({ "type": "user", "message": "hello" });
+    std::fs::write(&second, format!("{line}\n")).unwrap();
+
+    // SessionEnd, from a directory below the claim: found by looking up.
+    let below = work.path().join("src");
+    std::fs::create_dir(&below).unwrap();
+    let hook_input = json!({
+        "session_id": "session-one",
+        "transcript_path": first,
+        "cwd": below,
+        "hook_event_name": "SessionEnd",
+        "reason": "exit",
+    });
+    let out = board
+        .cli("", &["transcript", "hook"])
+        .write_stdin(hook_input.to_string())
+        .assert()
+        .success();
+    assert!(
+        stderr(&out).contains("uploaded session session-one"),
+        "{}",
+        stderr(&out)
+    );
+    // A session elsewhere has no claim: nothing happens, and that is fine.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let hook_input = json!({
+        "session_id": "x",
+        "transcript_path": second,
+        "cwd": elsewhere.path(),
+    });
+    let out = board
+        .cli("", &["transcript", "hook"])
+        .write_stdin(hook_input.to_string())
+        .assert()
+        .success();
+    assert!(stderr(&out).contains("no claim"), "{}", stderr(&out));
+    // The manual fallback.
+    board
+        .cli("", &["transcript", "attach"])
+        .arg(&second)
+        .args(["--session", "session-two"])
+        .current_dir(work.path())
+        .assert()
+        .success();
+
+    // Submit: yes to the first, no to the second.
+    let out = board
+        .cli(
+            &desk,
+            &[
+                "submit",
+                &lease,
+                "--result",
+                r##"{"markdown":"# 1.3"}"##,
+                "--json",
+            ],
+        )
+        .current_dir(work.path())
+        .write_stdin("y\nn\n")
+        .assert()
+        .success();
+    let text = stderr(&out);
+    assert!(text.contains("session session-one"), "{text}");
+    assert!(text.contains("session session-two"), "{text}");
+    assert!(text.contains("attaching 1 of 2"), "{text}");
+    let reply = stdout_json(&out);
+    assert_eq!(
+        event_types(reply["events"].as_array().unwrap()),
+        ["transcript_attached", "result_submitted"]
+    );
+    assert_eq!(reply["events"][0]["kind"]["session"], "session-one");
+    assert_eq!(reply["events"][0]["kind"]["redactions"], 1);
+    assert_eq!(reply["task"]["state"], "awaiting_approval");
+    // The claim ended, so its context is gone.
+    assert!(!work.path().join(".magent/claim.json").exists());
+
+    // On the board: one transcript, redacted; the unconfirmed one deleted.
+    let path = format!("/tasks/{id}/transcripts");
+    let (status, listed) = board.http("GET", &path, Some(&board.human), None);
+    assert_eq!(status, 200);
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    let mut files = Vec::new();
+    let mut dirs = vec![board.db.with_extension("data")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            if entry.path().is_dir() {
+                dirs.push(entry.path());
+            } else {
+                files.push(entry.path());
+            }
+        }
+    }
+    assert_eq!(files.len(), 1, "{files:?}");
+    let stored = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(!stored.contains(&secret), "{stored}");
+    assert!(stored.contains("[REDACTED:github]"), "{stored}");
+
+    // The task's history shows it; the projection matches the log.
+    let out = board
+        .cli(&board.human, &["task", "events", &id])
+        .assert()
+        .success();
+    let history = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(
+        history.contains("transcript_attached  session session-one"),
+        "{history}"
     );
     board.replay_check().success();
 }

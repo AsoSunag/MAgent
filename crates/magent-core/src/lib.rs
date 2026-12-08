@@ -17,9 +17,10 @@ mod worker;
 pub use actor::{ADMIN_ID, Actor, ActorKind};
 pub use command::{ClaimTarget, Command};
 pub use event::{EVENT_SCHEMA_VERSION, Event, EventKind, Stream};
-pub use ids::{LeaseId, TaskId, TokenId, WorkerId};
+pub use ids::{LeaseId, TaskId, TokenId, TranscriptId, WorkerId};
 pub use machine::{
-    ApplyError, Ctx, LiveLease, Rejection, TypePolicy, apply, apply_worker, decide, decide_worker,
+    ApplyError, Ctx, LiveLease, Rejection, TypePolicy, UploadedTranscript, apply, apply_worker,
+    decide, decide_worker,
 };
 pub use task::{Autonomy, NewTask, Source, Submission, Task, TaskPatch, TaskState};
 pub use worker::{NewWorker, Worker, WorkerKind, WorkerStatus};

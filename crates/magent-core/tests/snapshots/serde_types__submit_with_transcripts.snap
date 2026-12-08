@@ -1,0 +1,14 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: "Command::Submit\n{\n    lease: lease_id(1), result: json!({ \"markdown\": \"# v1.3\" }), transcripts:\n    vec![TranscriptId(ulid(500))],\n}"
+---
+{
+  "type": "submit",
+  "lease": "01M9AE35M000000000000000Z9",
+  "result": {
+    "markdown": "# v1.3"
+  },
+  "transcripts": [
+    "01M9AE35M000000000000000FM"
+  ]
+}

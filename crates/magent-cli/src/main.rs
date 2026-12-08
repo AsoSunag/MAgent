@@ -7,10 +7,13 @@
 //! CLI can do nothing a `curl` could not.
 
 mod args;
+mod claim;
 mod client;
 mod output;
+mod redact;
 mod replay;
 mod serve;
+mod transcript;
 
 use std::process::ExitCode;
 
@@ -51,6 +54,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Top::Submit(args) => client::submit(args).await,
         Top::Approve(args) => client::approve(args).await,
         Top::Reject(args) => client::reject(args).await,
+        Top::Transcript(args) => transcript::transcript(args).await,
         Top::Worker(args) => client::worker(args).await,
     }
 }

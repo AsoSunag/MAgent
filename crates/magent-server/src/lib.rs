@@ -13,6 +13,7 @@ mod http;
 mod inbox;
 mod sweeper;
 mod tokens;
+mod transcripts;
 
 pub use app::{
     ADMIN_ACTOR_ID, App, Config, HandleError, MAX_ATTEMPTS, Outcome, Principal, Refusal, StartError,
@@ -22,3 +23,6 @@ pub use http::{ApiError, refusal_status, router};
 pub use inbox::Inbox;
 pub use sweeper::{Sweep, spawn_sweeper};
 pub use tokens::{NewToken, TOKEN_PREFIX, hash_token};
+pub use transcripts::{
+    MAX_TRANSCRIPT_BYTES, UPLOAD_TOKEN_HOURS, UPLOAD_TOKEN_PREFIX, UploadRefusal, UploadToken,
+};

@@ -35,6 +35,8 @@ pub enum Top {
     Approve(ApproveArgs),
     /// Send a result awaiting approval back to the queue, with feedback.
     Reject(RejectArgs),
+    /// Redact and upload Claude Code session transcripts to a claim.
+    Transcript(TranscriptArgs),
     /// Register workers and change them: the admin token's commands.
     Worker(WorkerArgs),
     /// Check the tasks and workers tables against the event log, or rebuild
@@ -70,6 +72,10 @@ pub struct ServeArgs {
     /// The directory of task type policies.
     #[arg(long, default_value = "policies")]
     pub policies: PathBuf,
+    /// Where uploaded session transcripts are kept. Defaults to the
+    /// database's name with a .data extension, such as board.data.
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
     /// Address to listen on; port 0 picks a free one.
     #[arg(long, default_value = "127.0.0.1:7700")]
     pub addr: SocketAddr,
@@ -298,6 +304,48 @@ pub struct SubmitArgs {
     /// Or read the result's JSON from a file.
     #[arg(long, visible_alias = "file")]
     pub result_file: Option<PathBuf>,
+    /// Attach every transcript uploaded on this claim without asking.
+    #[arg(long, conflicts_with = "no_transcripts")]
+    pub yes: bool,
+    /// Attach none of them: they are deleted from the board.
+    #[arg(long)]
+    pub no_transcripts: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TranscriptArgs {
+    #[command(subcommand)]
+    pub command: TranscriptCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TranscriptCommand {
+    /// For Claude Code's SessionEnd hook: read the hook JSON on stdin,
+    /// redact the session's transcript and upload it to the claim found
+    /// from the session's directory. No claim there: does nothing.
+    Hook,
+    /// Redact and upload a transcript file to the claim found from here.
+    Attach(AttachArgs),
+    /// Print a transcript as it would be uploaded, redacted; the counts go
+    /// to stderr.
+    Redact(RedactArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    /// The transcript, JSON lines as Claude Code writes them.
+    pub file: PathBuf,
+    /// The session's name; defaults to the file name without extension.
+    #[arg(long)]
+    pub session: Option<String>,
+    /// The claim context to use instead of the nearest .magent/claim.json.
+    #[arg(long)]
+    pub claim: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct RedactArgs {
+    pub file: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -407,6 +455,24 @@ mod tests {
             panic!("not a submit")
         };
         assert_eq!(submit.result_file, Some(PathBuf::from("r.json")));
+    }
+
+    #[test]
+    fn transcript_commands_parse() {
+        assert!(Cli::try_parse_from(["board", "transcript", "hook"]).is_ok());
+        assert!(Cli::try_parse_from(["board", "transcript", "attach", "s.jsonl"]).is_ok());
+        assert!(Cli::try_parse_from(["board", "transcript", "redact", "s.jsonl"]).is_ok());
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let both = [
+            "board",
+            "submit",
+            id,
+            "--result",
+            "{}",
+            "--yes",
+            "--no-transcripts",
+        ];
+        assert!(Cli::try_parse_from(both).is_err());
     }
 
     #[test]

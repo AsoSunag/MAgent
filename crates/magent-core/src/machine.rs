@@ -11,7 +11,7 @@ use time::{Duration, OffsetDateTime};
 use crate::actor::{ADMIN_ID, Actor, ActorKind};
 use crate::command::{ClaimTarget, Command};
 use crate::event::{Event, EventKind, Stream};
-use crate::ids::{LeaseId, TaskId, TokenId, WorkerId};
+use crate::ids::{LeaseId, TaskId, TokenId, TranscriptId, WorkerId};
 use crate::task::{Autonomy, NewTask, Submission, Task, TaskPatch, TaskState};
 use crate::worker::{NewWorker, Worker, WorkerKind, WorkerStatus};
 
@@ -22,6 +22,17 @@ pub struct LiveLease {
     pub worker: WorkerId,
     pub expires_at: OffsetDateTime,
     pub last_heartbeat: Option<OffsetDateTime>,
+}
+
+/// A session transcript uploaded on a lease and not yet attached, as the
+/// handler reads it for a submit (D8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadedTranscript {
+    pub id: TranscriptId,
+    pub session: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub redactions: u64,
 }
 
 /// The values `decide` takes from the task type's policy file. Core has no
@@ -54,6 +65,9 @@ pub struct Ctx {
     /// The acting worker's version on record, written into `task_claimed`
     /// and `result_submitted`. `None` for an actor with no worker.
     pub worker_version: Option<String>,
+    /// For a submit: the transcripts uploaded on its lease and not yet
+    /// attached, which the command may attach.
+    pub transcripts: Vec<UploadedTranscript>,
 }
 
 impl Ctx {
@@ -64,8 +78,9 @@ impl Ctx {
     /// The remaining fields start at their safe values: `deps_met` is
     /// `false`, so a create with deps is `blocked` unless the caller checked
     /// them and set it, `lease` is `None` until the caller reads the task's
-    /// live lease, and `worker_version` is `None` until the caller reads the
-    /// worker.
+    /// live lease, `worker_version` is `None` until the caller reads the
+    /// worker, and `transcripts` is empty until the caller reads the lease's
+    /// uploads.
     pub fn new(actor: Actor, now: OffsetDateTime, new_lease: LeaseId, policy: TypePolicy) -> Self {
         Self {
             actor,
@@ -75,6 +90,7 @@ impl Ctx {
             new_lease,
             lease: None,
             worker_version: None,
+            transcripts: Vec::new(),
         }
     }
 }
@@ -281,15 +297,21 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
                 reason: None,
             }])
         }
-        Command::Submit { lease, result } => {
+        Command::Submit {
+            lease,
+            result,
+            transcripts,
+        } => {
             require_state(cmd, task, &[TaskState::Claimed, TaskState::InProgress])?;
             check_holder(cmd, *lease, task, ctx)?;
-            Ok(vec![EventKind::ResultSubmitted {
+            let mut events = attach(transcripts, *lease, ctx)?;
+            events.push(EventKind::ResultSubmitted {
                 lease: *lease,
                 result: result.clone(),
                 autonomy: ctx.policy.autonomy,
                 worker_version: ctx.worker_version.clone(),
-            }])
+            });
+            Ok(events)
         }
         Command::ExpireLease { lease } => {
             if ctx.actor != Actor::System {
@@ -311,6 +333,35 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         | Command::EnableWorker { .. }
         | Command::RotateToken { .. } => unreachable!("refused above"),
     }
+}
+
+/// The `transcript_attached` events for the transcripts a submit confirms:
+/// each must be one uploaded on this lease and not yet attached, listed once.
+fn attach(ids: &[TranscriptId], lease: LeaseId, ctx: &Ctx) -> Result<Vec<EventKind>, Rejection> {
+    let mut events = Vec::with_capacity(ids.len());
+    for (n, id) in ids.iter().enumerate() {
+        if ids[..n].contains(id) {
+            return Err(Rejection::InvalidInput {
+                reason: format!("transcript {id} is listed twice"),
+            });
+        }
+        let uploaded = ctx
+            .transcripts
+            .iter()
+            .find(|t| t.id == *id)
+            .ok_or_else(|| Rejection::InvalidInput {
+                reason: format!("transcript {id} was not uploaded on this lease"),
+            })?;
+        events.push(EventKind::TranscriptAttached {
+            transcript: uploaded.id,
+            lease,
+            session: uploaded.session.clone(),
+            bytes: uploaded.bytes,
+            sha256: uploaded.sha256.clone(),
+            redactions: uploaded.redactions,
+        });
+    }
+    Ok(events)
 }
 
 /// The version of the worker whose result awaits approval.
@@ -557,6 +608,9 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
             task.state = Queued;
             task.holder = None;
         }
+        // A transcript rides along with the claim: the task is unchanged
+        // beyond its version.
+        EventKind::TranscriptAttached { .. } => from(&[Claimed, InProgress])?,
         EventKind::ResultSubmitted {
             autonomy,
             worker_version,
@@ -696,6 +750,7 @@ pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Work
         | EventKind::TaskStarted { .. }
         | EventKind::LeaseReleased { .. }
         | EventKind::LeaseExpired { .. }
+        | EventKind::TranscriptAttached { .. }
         | EventKind::ResultSubmitted { .. }
         | EventKind::ResultApproved { .. }
         | EventKind::ResultRejected { .. }

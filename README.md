@@ -66,6 +66,30 @@ A person whose worker record may claim the type works a task the same way an age
 
 The end-to-end tests (`crates/magent-cli/tests/e2e.rs`) start a real `board serve` on a temp database and drive it with the CLI and raw HTTP, including a worker killed mid-task whose lease expires and whose task returns to the queue.
 
+## Session transcripts
+
+A person who works a task with Claude Code can attach the session's transcript to the result, so the reviewer sees how the result was made. Nothing leaves the machine unredacted and nothing is attached without the person saying so.
+
+1. **Claim.** A person's claim (`board claim <task>` with a `human` or `copilot` worker's token) also returns an upload token scoped to that one claim. The CLI writes it, with the board's URL and the task and lease ids, to `.magent/claim.json` in the directory you claimed from, next to a `.gitignore` that keeps it out of git. Agents' claims get no upload token.
+2. **Upload.** Add the SessionEnd hook to Claude Code's settings (`~/.claude/settings.json`, or the project's `.claude/settings.json`):
+
+   ```json
+   {
+     "hooks": {
+       "SessionEnd": [
+         { "hooks": [ { "type": "command", "command": "board transcript hook" } ] }
+       ]
+     }
+   }
+   ```
+
+   When a session ends, `board transcript hook` reads the hook's JSON on stdin, looks for `.magent/claim.json` from the session's directory upward, redacts the transcript and uploads it with the claim's token. A session with no claim above it is left alone. `board transcript attach <file> [--session NAME]` uploads a file by hand, and `board transcript redact <file>` prints what would be uploaded without sending anything.
+3. **Confirm.** `board submit <lease> ...` lists the sessions uploaded on the claim and asks, one by one, whether to attach each (`--yes` attaches all, `--no-transcripts` none; no answer is a no). Each confirmed session writes `transcript_attached` (session, size, SHA-256, number of redactions) just before `result_submitted`; the board deletes the rest. A claim that ends any other way (release, expiry, cancel, a disabled worker) deletes all of its waiting uploads. The claim context is removed when the claim ends from the CLI.
+
+Redaction runs in the CLI, before upload, and fails closed (a transcript that is not UTF-8 text is not sent). It replaces with `[REDACTED:<kind>]`, keeping the JSON lines valid: the values of this shell's environment variables whose names look secret (`*_TOKEN`, `*_API_KEY`, `*PASSWORD*`, `*SECRET*`...); Anthropic, GitHub, AWS access key, Slack and the board's own `mgt_`/`mgu_` tokens; bearer headers, private key blocks and passwords in URLs; assignments to secret-looking names (`DB_PASSWORD=...`, `"client_secret": "..."`); and strings of 32 characters or more with high entropy. Plain hex (commit ids, hashes) is kept.
+
+The board keeps the redacted files under its data dir (`board serve --data-dir`, by default the database's name with `.data`, such as `board.data/transcripts/<task>/<lease>/<id>.jsonl`). Routes: `POST /leases/{id}/transcripts?session=...&redactions=N` (the body is the transcript; only that claim's upload token, while the claim is live: 401 for no or an unknown token, 403 `upload_scope` for a board token or another claim's, 409 once the claim ended, 410 if its task was cancelled), `GET /leases/{id}/transcripts` (the claim's uploads, for its holder), `GET /tasks/{id}/transcripts` (those attached) and `GET /transcripts/{id}` (one attached file). An upload is not a command: it writes no event, and only the submit's confirmation is logged. Upload tokens expire after 12 hours.
+
 ## The release notes worker
 
 `workers/release-notes-agent` is the reference worker, in TypeScript: it claims `release-notes.draft` tasks over HTTP, drafts the notes for the task's git range with the Claude Agent SDK (read-only tools; model `claude-opus-5-5` unless `RELEASE_NOTES_MODEL` says otherwise) and submits them for a person to review. Its only required configuration is `BOARD_URL` and `BOARD_TOKEN`. If the task is cancelled while it drafts, the next heartbeat's 410 stops the model run. See [its README](workers/release-notes-agent/README.md) to run and test it.

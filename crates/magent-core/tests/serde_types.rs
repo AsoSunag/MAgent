@@ -8,8 +8,8 @@ use std::fmt::Debug;
 use common::*;
 use magent_core::{
     Actor, ActorKind, Autonomy, ClaimTarget, Command, EVENT_SCHEMA_VERSION, Event, EventKind,
-    LeaseId, NewWorker, Rejection, Source, Task, TaskId, TaskPatch, TaskState, TokenId, Worker,
-    WorkerId, WorkerKind, WorkerStatus,
+    LeaseId, NewWorker, Rejection, Source, Task, TaskId, TaskPatch, TaskState, TokenId,
+    TranscriptId, Worker, WorkerId, WorkerKind, WorkerStatus,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -71,6 +71,7 @@ fn commands() -> Vec<Command> {
         Command::Submit {
             lease,
             result: json!({ "markdown": "# v1.3" }),
+            transcripts: Vec::new(),
         },
         Command::ExpireLease { lease },
         Command::Approve { id },
@@ -142,6 +143,15 @@ fn event_kinds() -> Vec<EventKind> {
                 ..TaskPatch::default()
             },
         }),
+        // D8, last so the earlier snapshots keep their numbers.
+        EventKind::TranscriptAttached {
+            transcript: TranscriptId(ulid(500)),
+            lease,
+            session: "4f0c2b1e-9a7d-4c11-8f3e-1d2c3b4a5f60".into(),
+            bytes: 18_432,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+            redactions: 3,
+        },
     ]
 }
 
@@ -318,7 +328,7 @@ fn events_round_trip() {
 #[test]
 fn event_json_is_frozen() {
     let kinds = event_kinds();
-    assert_eq!(kinds.len(), 12, "one snapshot per event kind");
+    assert_eq!(kinds.len(), 13, "one snapshot per event kind");
     for (n, kind) in kinds.into_iter().enumerate() {
         let name = kind.name();
         insta::assert_json_snapshot!(name, event(n as u64 + 1, kind));
@@ -340,6 +350,16 @@ fn event_json_is_frozen() {
 #[test]
 fn command_json_is_frozen() {
     insta::assert_json_snapshot!("commands", commands());
+    // D8: a submit that attaches transcripts lists them; one that attaches
+    // none reads as a week 1 submit (above).
+    insta::assert_json_snapshot!(
+        "submit_with_transcripts",
+        Command::Submit {
+            lease: lease_id(1),
+            result: json!({ "markdown": "# v1.3" }),
+            transcripts: vec![TranscriptId(ulid(500))],
+        }
+    );
 }
 
 fn new_worker() -> NewWorker {

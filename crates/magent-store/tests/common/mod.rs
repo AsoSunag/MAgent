@@ -266,6 +266,7 @@ pub async fn busy_board() -> Harness {
         Command::Submit {
             lease,
             result: json!({ "markdown": "# v1.3" }),
+            transcripts: Vec::new(),
         },
         worker.clone(),
     )

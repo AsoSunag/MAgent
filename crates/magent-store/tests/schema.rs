@@ -49,7 +49,18 @@ async fn migrations_run_on_a_fresh_file() {
     .fetch_all(&mut conn)
     .await
     .unwrap();
-    assert_eq!(tables, ["events", "leases", "tasks", "tokens", "workers"]);
+    assert_eq!(
+        tables,
+        [
+            "events",
+            "leases",
+            "tasks",
+            "tokens",
+            "transcripts",
+            "upload_tokens",
+            "workers"
+        ]
+    );
     let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
         .fetch_one(&mut conn)
         .await

@@ -38,6 +38,10 @@ ulid_id!(
     LeaseId
 );
 ulid_id!(
+    /// Identifies one uploaded session transcript (D8).
+    TranscriptId
+);
+ulid_id!(
     /// Identifies one issued bearer token. The token itself is never stored
     /// or logged; events name a token by this id only.
     TokenId

@@ -5,7 +5,7 @@ use ulid::Ulid;
 
 use crate::actor::Actor;
 use crate::command::Command;
-use crate::ids::{LeaseId, TaskId, TokenId, WorkerId};
+use crate::ids::{LeaseId, TaskId, TokenId, TranscriptId, WorkerId};
 use crate::task::{Autonomy, NewTask, TaskPatch, TaskState};
 use crate::worker::NewWorker;
 
@@ -105,6 +105,20 @@ pub enum EventKind {
         #[serde(with = "time::serde::rfc3339::option")]
         last_heartbeat: Option<OffsetDateTime>,
     },
+    /// A session transcript the holder confirmed on submit (D8), written
+    /// just before `result_submitted`. The redacted file is in the board's
+    /// data dir; the event names it and records what was uploaded.
+    TranscriptAttached {
+        transcript: TranscriptId,
+        lease: LeaseId,
+        /// The Claude Code session id, or the name given to a manual upload.
+        session: String,
+        bytes: u64,
+        /// SHA-256 of the stored (redacted) file, hex.
+        sha256: String,
+        /// How many secrets the CLI redacted before the upload.
+        redactions: u64,
+    },
     ResultSubmitted {
         lease: LeaseId,
         result: Value,
@@ -169,6 +183,7 @@ impl EventKind {
             EventKind::TaskStarted { .. } => "task_started",
             EventKind::LeaseReleased { .. } => "lease_released",
             EventKind::LeaseExpired { .. } => "lease_expired",
+            EventKind::TranscriptAttached { .. } => "transcript_attached",
             EventKind::ResultSubmitted { .. } => "result_submitted",
             EventKind::ResultApproved { .. } => "result_approved",
             EventKind::ResultRejected { .. } => "result_rejected",
@@ -194,6 +209,7 @@ impl EventKind {
             | EventKind::TaskStarted { .. }
             | EventKind::LeaseReleased { .. }
             | EventKind::LeaseExpired { .. }
+            | EventKind::TranscriptAttached { .. }
             | EventKind::ResultSubmitted { .. }
             | EventKind::ResultApproved { .. }
             | EventKind::ResultRejected { .. } => Some(Stream::Task),

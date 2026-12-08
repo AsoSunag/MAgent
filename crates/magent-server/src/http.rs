@@ -20,7 +20,11 @@
 //! | `POST /tasks/{id}/claim`     | claim one task; 201                       |
 //! | `POST /leases/{id}/heartbeat`| keep a lease alive; the first starts the task |
 //! | `POST /leases/{id}/release`  | hand the task back to the queue           |
-//! | `POST /leases/{id}/submit`   | submit the `result`                       |
+//! | `POST /leases/{id}/submit`   | submit the `result`, attaching the confirmed `transcripts` |
+//! | `POST /leases/{id}/transcripts` | upload a redacted transcript, with the claim's upload token; 201 |
+//! | `GET /leases/{id}/transcripts`  | the claim's uploads, for its holder     |
+//! | `GET /tasks/{id}/transcripts`   | the transcripts attached to a task     |
+//! | `GET /transcripts/{id}`         | one attached transcript, as JSON lines |
 //! | `POST /workers`              | register a worker; 201 with its token     |
 //! | `GET /workers`               | every worker                              |
 //! | `GET /workers/{id}`          | one worker, with its events               |
@@ -28,6 +32,11 @@
 //! | `POST /workers/{id}/enable`  | enable a disabled worker                  |
 //! | `POST /workers/{id}/capabilities` | replace its capabilities             |
 //! | `POST /workers/{id}/rotate-token` | issue a new token, revoking the old  |
+//!
+//! A person's claim also answers with an `upload` token (D8): scoped to that
+//! one claim, it uploads transcripts and does nothing else. An upload is not
+//! a command and writes no event; the submit that confirms it writes
+//! `transcript_attached`.
 //!
 //! A claim and a heartbeat also answer with the live `lease` (id, worker,
 //! expiry), so a worker knows its lease id and when to heartbeat next. Both
@@ -48,16 +57,16 @@ use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use magent_core::{
     ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask, NewWorker, Rejection,
-    Task, TaskId, TaskPatch, TaskState, Worker, WorkerId,
+    Task, TaskId, TaskPatch, TaskState, TranscriptId, Worker, WorkerId,
 };
-use magent_store::StoreError;
+use magent_store::{StoreError, StoredTranscript};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,6 +75,7 @@ use ulid::Ulid;
 
 use crate::app::{App, HandleError, Outcome, Principal, Refusal};
 use crate::inbox::Inbox;
+use crate::transcripts::{MAX_TRANSCRIPT_BYTES, UploadRefusal, UploadToken};
 
 #[derive(Clone)]
 struct ApiState {
@@ -90,6 +100,14 @@ pub fn router(app: App) -> Router {
         .route("/leases/{id}/heartbeat", post(heartbeat))
         .route("/leases/{id}/release", post(release))
         .route("/leases/{id}/submit", post(submit))
+        .route(
+            "/leases/{id}/transcripts",
+            post(upload_transcript)
+                .layer(DefaultBodyLimit::max(MAX_TRANSCRIPT_BYTES))
+                .get(claim_transcripts),
+        )
+        .route("/tasks/{id}/transcripts", get(task_transcripts))
+        .route("/transcripts/{id}", get(download_transcript))
         .route("/workers", get(list_workers).post(register_worker))
         .route("/workers/{id}", get(show_worker))
         .route("/workers/{id}/disable", post(disable_worker))
@@ -194,6 +212,17 @@ struct CapabilitiesBody {
 #[serde(deny_unknown_fields)]
 struct SubmitBody {
     result: Value,
+    /// The uploaded transcripts the holder confirmed (D8).
+    #[serde(default)]
+    transcripts: Vec<TranscriptId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadQuery {
+    session: String,
+    #[serde(default)]
+    redactions: u64,
 }
 
 #[derive(Deserialize)]
@@ -289,6 +318,9 @@ struct CommandBody {
     /// After a claim or a heartbeat: the lease as it now stands.
     #[serde(skip_serializing_if = "Option::is_none")]
     lease: Option<LeaseBody>,
+    /// After a person's claim: the claim's transcript upload token, once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upload: Option<UploadToken>,
 }
 
 /// What an accepted registry command returns.
@@ -410,8 +442,17 @@ impl IntoResponse for ApiError {
 
 impl From<HandleError> for ApiError {
     fn from(err: HandleError) -> Self {
-        let HandleError::Store(err) = err;
-        err.into()
+        match err {
+            HandleError::Store(err) => err.into(),
+            HandleError::Io(err) => {
+                tracing::error!(error = %err, "data dir error");
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "internal error",
+                )
+            }
+        }
     }
 }
 
@@ -470,8 +511,15 @@ async fn run(
     command: Command,
     success: StatusCode,
 ) -> Result<Response, ApiError> {
+    let kind = principal.actor.kind();
     match state.app.handle_as(principal, command.clone()).await? {
         Outcome::Accepted { events, task } => {
+            let upload = match (&command, live_lease_of(&command, &events)) {
+                (Command::Claim { .. }, Some(lease)) => {
+                    state.app.issue_upload_token(kind, lease).await?
+                }
+                _ => None,
+            };
             let lease = match live_lease_of(&command, &events) {
                 Some(id) => state
                     .app
@@ -485,6 +533,7 @@ async fn run(
                 task,
                 events,
                 lease,
+                upload,
             };
             Ok((success, Json(body)).into_response())
         }
@@ -494,6 +543,7 @@ async fn run(
                 task: Some(task),
                 events: Vec::new(),
                 lease: None,
+                upload: None,
             }),
         )
             .into_response()),
@@ -747,14 +797,111 @@ async fn submit(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let lease = lease_id(&id)?;
-    let SubmitBody { result } = parse(&body)?;
+    let SubmitBody {
+        result,
+        transcripts,
+    } = parse(&body)?;
     run(
         &state,
         principal,
-        Command::Submit { lease, result },
+        Command::Submit {
+            lease,
+            result,
+            transcripts,
+        },
         StatusCode::OK,
     )
     .await
+}
+
+// ---- transcripts (D8) ------------------------------------------------------
+
+impl From<UploadRefusal> for ApiError {
+    fn from(refusal: UploadRefusal) -> Self {
+        let status = match refusal {
+            UploadRefusal::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            UploadRefusal::Forbidden(_) => StatusCode::FORBIDDEN,
+            UploadRefusal::LeaseEnded(_) => StatusCode::CONFLICT,
+            UploadRefusal::LeaseCancelled(_) => StatusCode::GONE,
+            UploadRefusal::Invalid(_) => StatusCode::BAD_REQUEST,
+            UploadRefusal::NotFound(_) => StatusCode::NOT_FOUND,
+        };
+        ApiError::new(status, refusal.rule(), refusal.reason())
+    }
+}
+
+#[derive(Serialize)]
+struct TranscriptBody {
+    transcript: StoredTranscript,
+}
+
+/// Upload one redacted transcript: the body is the JSON lines text, the
+/// query names the `session` and how many `redactions` the CLI made. Only
+/// the claim's upload token is accepted, so this route reads the bearer
+/// itself rather than through [`Caller`].
+async fn upload_transcript(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    query: Result<Query<UploadQuery>, QueryRejection>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let lease = lease_id(&id)?;
+    let Query(UploadQuery {
+        session,
+        redactions,
+    }) = query
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_query", e.body_text()))?;
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    let transcript = state
+        .app
+        .upload_transcript(token, lease, &session, redactions, &body)
+        .await??;
+    Ok((StatusCode::CREATED, Json(TranscriptBody { transcript })).into_response())
+}
+
+/// The uploads of a live claim, attached or waiting, for its holder.
+async fn claim_transcripts(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<StoredTranscript>>, ApiError> {
+    let lease = lease_id(&id)?;
+    Ok(Json(state.app.claim_transcripts(&principal, lease).await??))
+}
+
+/// The transcripts attached to a task, oldest first; any token may read.
+async fn task_transcripts(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<StoredTranscript>>, ApiError> {
+    let id = task_id(&id)?;
+    if state.app.store().task(id).await?.is_none() {
+        return Err(ApiError::not_found(id));
+    }
+    Ok(Json(state.app.store().task_transcripts(id).await?))
+}
+
+/// One attached transcript's file, as JSON lines.
+async fn download_transcript(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id: TranscriptId = id.parse().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            format!("{id:?} is not a transcript id"),
+        )
+    })?;
+    let (_, bytes) = state.app.attached_transcript(id).await??;
+    Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], bytes).into_response())
 }
 
 // ---- registry ----------------------------------------------------------------

@@ -32,6 +32,7 @@ async fn harness() -> Harness {
     let clock = Arc::new(FakeClock::new(start()));
     let config = Config {
         database: dir.path().join("board.sqlite"),
+        data_dir: dir.path().join("board.data"),
         policies: repo("policies"),
     };
     let app = App::open(&config, clock.clone()).await.expect("app starts");
@@ -189,6 +190,7 @@ async fn refused_command_writes_only_command_rejected() {
             Command::Submit {
                 lease: LeaseId(Ulid::from_parts(1, 1)),
                 result: json!({"markdown": "x"}),
+                transcripts: Vec::new(),
             },
             &held,
             "lease_mismatch",
@@ -198,6 +200,7 @@ async fn refused_command_writes_only_command_rejected() {
             Command::Submit {
                 lease,
                 result: json!({"text": "no markdown"}),
+                transcripts: Vec::new(),
             },
             &held,
             "policy.output_schema",
@@ -335,6 +338,7 @@ async fn claim_heartbeat_submit() {
                 Command::Submit {
                     lease,
                     result: json!({"markdown": "# v1.3"}),
+                    transcripts: Vec::new(),
                 },
             )
             .await
@@ -416,6 +420,7 @@ async fn a_task_with_done_deps_is_queued() {
     .unwrap();
     let config = Config {
         database: dir.path().join("board.sqlite"),
+        data_dir: dir.path().join("board.data"),
         policies,
     };
     let app = App::open(&config, Arc::new(FakeClock::new(start())))
@@ -448,6 +453,7 @@ async fn a_task_with_done_deps_is_queued() {
     let submit = Command::Submit {
         lease,
         result: json!({}),
+        transcripts: Vec::new(),
     };
     let (_, done) = accepted(app.handle(agent("quick-agent"), submit).await.unwrap());
     assert_eq!(done.unwrap().state, TaskState::Done);
@@ -469,6 +475,7 @@ async fn startup_fails_fast_on_a_broken_policy() {
     let database = dir.path().join("board.sqlite");
     let config = Config {
         database: database.clone(),
+        data_dir: database.with_extension("data"),
         policies,
     };
     let err = App::open(&config, Arc::new(FakeClock::new(start())))
@@ -487,6 +494,7 @@ async fn a_new_board_has_no_workers_until_registered() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
         database: dir.path().join("board.sqlite"),
+        data_dir: dir.path().join("board.data"),
         policies: repo("policies"),
     };
     let app = App::open(&config, Arc::new(FakeClock::new(start())))

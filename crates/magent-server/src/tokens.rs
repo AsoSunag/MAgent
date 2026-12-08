@@ -27,11 +27,17 @@ impl NewToken {
     /// 32 bytes from the operating system's random source, hex encoded
     /// after the prefix.
     pub fn generate() -> NewToken {
+        NewToken::generate_with(TOKEN_PREFIX)
+    }
+
+    /// [`NewToken::generate`] with another prefix, such as an upload
+    /// token's `mgu_`.
+    pub fn generate_with(prefix: &str) -> NewToken {
         let mut bytes = [0u8; 32];
         // Without a working random source no token can be safe, and the
         // board has nothing better to do than stop.
         getrandom::fill(&mut bytes).expect("the OS random source works");
-        let secret = format!("{TOKEN_PREFIX}{}", hex(&bytes));
+        let secret = format!("{prefix}{}", hex(&bytes));
         let hash = hash_token(&secret);
         NewToken { secret, hash }
     }
