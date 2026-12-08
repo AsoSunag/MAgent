@@ -1,0 +1,73 @@
+name: Reviewer Agent
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  issue_comment:
+    types: [created]
+  workflow_run:
+    # CI workflows whose results the agent acts on.
+    workflows: ["ci"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  checks: read
+  actions: read
+  statuses: read
+
+jobs:
+  reviewer-agent:
+    # Job name must match the action's check-name input so the agent ignores its own check.
+    name: reviewer-agent
+    if: >-
+      (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request') &&
+      github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: reviewer-agent-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_branch || inputs.pr_number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # The agent fetches/pushes with its own token passed per command; nothing is stored in .git/config.
+          persist-credentials: false
+
+      # Same toolchain as ci.yml, so the agent can run fmt, clippy and the tests.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      # Optional: a GitHub App token so the agent's pushes re-trigger CI and the Claude review.
+      # - id: app-token
+      #   uses: actions/create-github-app-token@v1
+      #   with:
+      #     app-id: ${{ vars.REVIEWER_AGENT_APP_ID }}
+      #     private-key: ${{ secrets.REVIEWER_AGENT_APP_KEY }}
+
+      # Testing AsoSunag/ReviewerAgent#2 (Claude review support); switch to @main once it is merged.
+      - uses: AsoSunag/ReviewerAgent@trusted-bot-reviews
+        env:
+          INSTA_UPDATE: "no"
+        with:
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }} # or ${{ steps.app-token.outputs.token }}
+          mode: propose # or autofix
+          trusted-bots: claude[bot]
+          max-bot-rounds: 3
+          pr-number: ${{ inputs.pr_number }}
