@@ -18,14 +18,26 @@
 //! | `POST /leases/{id}/heartbeat`| keep a lease alive; the first starts the task |
 //! | `POST /leases/{id}/release`  | hand the task back to the queue           |
 //! | `POST /leases/{id}/submit`   | submit the `result`                       |
+//! | `POST /workers`              | register a worker; 201 with its token     |
+//! | `GET /workers`               | every worker                              |
+//! | `GET /workers/{id}`          | one worker, with its events               |
+//! | `POST /workers/{id}/disable` | disable; revokes its tokens, releases its leases |
+//! | `POST /workers/{id}/enable`  | enable a disabled worker                  |
+//! | `POST /workers/{id}/capabilities` | replace its capabilities             |
+//! | `POST /workers/{id}/rotate-token` | issue a new token, revoking the old  |
 //!
 //! A claim and a heartbeat also answer with the live `lease` (id, worker,
-//! expiry), so a worker knows its lease id and when to heartbeat next.
+//! expiry), so a worker knows its lease id and when to heartbeat next. Both
+//! take an optional `version`: the version the worker runs. One that differs
+//! from the registry's writes `worker_version_changed` before the command.
+//!
+//! The registry routes need the admin token. Register and rotate-token answer
+//! with the new `token` once: the board keeps only its hash.
 //!
 //! Errors are `{"error": {"rule", "reason", "event"?}}`: 400 for a malformed
 //! request or invalid inputs, 401 for a missing, unknown or revoked token,
 //! 403 when the token's scope or the actor may not issue the command, 404
-//! for an unknown task, 409 for a stale `expected_version`, a task whose
+//! for an unknown task or worker, 409 for a stale `expected_version`, a task whose
 //! state forbids the command, or a lease that is not live. A refused command also names its
 //! `command_rejected` event.
 
@@ -39,8 +51,8 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use magent_core::{
-    ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask, Rejection, Task, TaskId,
-    TaskPatch, TaskState, WorkerId,
+    ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask, NewWorker, Rejection,
+    Task, TaskId, TaskPatch, TaskState, Worker, WorkerId,
 };
 use magent_store::StoreError;
 use serde::de::DeserializeOwned;
@@ -71,6 +83,12 @@ pub fn router(app: App) -> Router {
         .route("/leases/{id}/heartbeat", post(heartbeat))
         .route("/leases/{id}/release", post(release))
         .route("/leases/{id}/submit", post(submit))
+        .route("/workers", get(list_workers).post(register_worker))
+        .route("/workers/{id}", get(show_worker))
+        .route("/workers/{id}/disable", post(disable_worker))
+        .route("/workers/{id}/enable", post(enable_worker))
+        .route("/workers/{id}/capabilities", post(change_capabilities))
+        .route("/workers/{id}/rotate-token", post(rotate_token))
         .with_state(state)
 }
 
@@ -134,6 +152,29 @@ struct CommentBody {
 #[serde(deny_unknown_fields)]
 struct ClaimNextBody {
     task_type: String,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// A claim of one task or a heartbeat: empty, or the worker's version.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct VersionBody {
+    #[serde(default)]
+    version: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DisableBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapabilitiesBody {
+    capabilities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -184,6 +225,33 @@ fn lease_id(raw: &str) -> Result<LeaseId, ApiError> {
     })
 }
 
+/// A body whose fields are all optional may also be empty.
+fn optional_body<T: DeserializeOwned + Default>(body: &Bytes) -> Result<T, ApiError> {
+    if body.is_empty() {
+        Ok(T::default())
+    } else {
+        parse(body)
+    }
+}
+
+/// Report the version a worker sent with a claim or a heartbeat, and act at
+/// it. An empty version is a malformed request.
+async fn with_version(
+    state: &ApiState,
+    principal: Principal,
+    version: Option<String>,
+) -> Result<Principal, ApiError> {
+    match version {
+        None => Ok(principal),
+        Some(v) if v.trim().is_empty() => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "version is empty",
+        )),
+        Some(v) => Ok(state.app.report_version(principal, &v).await?),
+    }
+}
+
 /// Bodies that carry nothing may be empty or `{}`.
 fn empty_body(body: &Bytes) -> Result<(), ApiError> {
     #[derive(Deserialize)]
@@ -208,6 +276,26 @@ struct CommandBody {
     /// After a claim or a heartbeat: the lease as it now stands.
     #[serde(skip_serializing_if = "Option::is_none")]
     lease: Option<LeaseBody>,
+}
+
+/// What an accepted registry command returns.
+#[derive(Serialize)]
+struct WorkerCommandBody {
+    worker: Worker,
+    events: Vec<Event>,
+    /// After a disable: the leases it released.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    released: Vec<Event>,
+    /// After a register or a rotate: the new token, shown this once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+}
+
+/// One worker and its stream.
+#[derive(Serialize)]
+struct WorkerBody {
+    worker: Worker,
+    events: Vec<Event>,
 }
 
 #[derive(Serialize)]
@@ -345,12 +433,13 @@ pub fn refusal_status(refusal: &Refusal) -> StatusCode {
         Refusal::Policy(denial) if denial.rule.is_invalid_input() => StatusCode::BAD_REQUEST,
         Refusal::Policy(_) => StatusCode::FORBIDDEN,
         Refusal::State(rejection) => match rejection {
-            Rejection::TaskNotFound => StatusCode::NOT_FOUND,
+            Rejection::TaskNotFound | Rejection::WorkerNotFound => StatusCode::NOT_FOUND,
             Rejection::InvalidInput { .. } => StatusCode::BAD_REQUEST,
             Rejection::ActorNotAllowed { .. } | Rejection::NotLeaseHolder => StatusCode::FORBIDDEN,
             Rejection::AlreadyExists
             | Rejection::VersionConflict { .. }
             | Rejection::InvalidState { .. }
+            | Rejection::WorkerState { .. }
             | Rejection::LeaseMismatch { .. }
             | Rejection::LeaseExpired { .. }
             | Rejection::LeaseNotExpired { .. } => StatusCode::CONFLICT,
@@ -395,6 +484,20 @@ async fn run(
             .into_response()),
         Outcome::Refused { refusal, event } => Err(ApiError::refused(&refusal, &event)),
         Outcome::NothingToClaim => Ok(StatusCode::NO_CONTENT.into_response()),
+        Outcome::WorkerAccepted {
+            events,
+            worker,
+            released,
+            token,
+        } => {
+            let body = WorkerCommandBody {
+                worker,
+                events,
+                released,
+                token,
+            };
+            Ok((success, Json(body)).into_response())
+        }
     }
 }
 
@@ -525,7 +628,8 @@ async fn claim_next(
     Caller(principal): Caller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let ClaimNextBody { task_type } = parse(&body)?;
+    let ClaimNextBody { task_type, version } = parse(&body)?;
+    let principal = with_version(&state, principal, version).await?;
     let command = Command::Claim {
         target: ClaimTarget::Next { task_type },
     };
@@ -539,7 +643,8 @@ async fn claim_task(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let id = task_id(&id)?;
-    empty_body(&body)?;
+    let VersionBody { version } = optional_body(&body)?;
+    let principal = with_version(&state, principal, version).await?;
     let command = Command::Claim {
         target: ClaimTarget::Task { id },
     };
@@ -553,7 +658,8 @@ async fn heartbeat(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let lease = lease_id(&id)?;
-    empty_body(&body)?;
+    let VersionBody { version } = optional_body(&body)?;
+    let principal = with_version(&state, principal, version).await?;
     run(
         &state,
         principal,
@@ -595,4 +701,99 @@ async fn submit(
         StatusCode::OK,
     )
     .await
+}
+
+// ---- registry ----------------------------------------------------------------
+
+fn worker_id(raw: &str) -> WorkerId {
+    WorkerId::from(raw)
+}
+
+async fn register_worker(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let new: NewWorker = parse(&body)?;
+    let command = Command::RegisterWorker(new);
+    run(&state, principal, command, StatusCode::CREATED).await
+}
+
+/// Reads of the registry need a token, like task reads; any scope will do.
+async fn list_workers(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+) -> Result<Json<Vec<Worker>>, ApiError> {
+    Ok(Json(state.app.store().workers().await?))
+}
+
+async fn show_worker(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+    Path(id): Path<String>,
+) -> Result<Json<WorkerBody>, ApiError> {
+    let id = worker_id(&id);
+    let Some(worker) = state.app.store().worker(&id).await? else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            Rejection::WorkerNotFound.rule(),
+            format!("worker {id} not found"),
+        ));
+    };
+    let events = state.app.store().worker_events(&id).await?;
+    Ok(Json(WorkerBody { worker, events }))
+}
+
+async fn disable_worker(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let DisableBody { reason } = optional_body(&body)?;
+    let command = Command::DisableWorker {
+        worker: worker_id(&id),
+        reason,
+    };
+    run(&state, principal, command, StatusCode::OK).await
+}
+
+async fn enable_worker(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    empty_body(&body)?;
+    let command = Command::EnableWorker {
+        worker: worker_id(&id),
+    };
+    run(&state, principal, command, StatusCode::OK).await
+}
+
+async fn change_capabilities(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let CapabilitiesBody { capabilities } = parse(&body)?;
+    let command = Command::ChangeCapabilities {
+        worker: worker_id(&id),
+        capabilities,
+    };
+    run(&state, principal, command, StatusCode::OK).await
+}
+
+async fn rotate_token(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    empty_body(&body)?;
+    let command = Command::RotateToken {
+        worker: worker_id(&id),
+    };
+    run(&state, principal, command, StatusCode::OK).await
 }

@@ -1,0 +1,11 @@
+# Change A (week 2) lets humans claim; connectors, pipelines and the system
+# still never do.
+type: connector-claim
+autonomy: L2
+create:
+  kinds: [human]
+claim:
+  kinds: [human, connector]
+lease_seconds: 60
+input_schema:
+  type: object

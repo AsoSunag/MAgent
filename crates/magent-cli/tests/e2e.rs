@@ -14,8 +14,6 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const BOARD: &str = env!("CARGO_BIN_EXE_board");
-const HUMAN: &str = "dev-human-gautier";
-const AGENT: &str = "dev-agent-release-notes";
 const TYPE: &str = "release-notes.draft";
 /// How long to wait for the server to start or a lease to be swept.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -33,6 +31,11 @@ struct Board {
     db: PathBuf,
     /// The admin token the server printed at startup, if it printed one.
     admin: Option<String>,
+    /// The tokens `board worker register` printed for the release notes
+    /// agent, a person and a connector; empty until `start` registers them.
+    agent: String,
+    human: String,
+    connector: String,
     /// Taken by `stop`, so the database outlives the server.
     dir: Option<TempDir>,
 }
@@ -55,12 +58,38 @@ impl Board {
             assert!(policy.contains(&format!("lease_seconds: {seconds}\n")));
         }
         std::fs::write(policies.join(file), policy).unwrap();
-        Board::serve(dir, &policies, true)
+        let mut board = Board::serve(dir, &policies);
+        board.agent = board.register(&[
+            "--id",
+            "release-notes-agent",
+            "--kind",
+            "agent",
+            "--can",
+            TYPE,
+        ]);
+        board.human = board.register(&["--id", "gautier", "--kind", "human"]);
+        board.connector = board.register(&["--id", "github", "--kind", "connector"]);
+        board
     }
 
-    /// Serve the database in `dir`, with the dev workers and tokens or
-    /// without (`--no-dev-fixtures`).
-    fn serve(dir: TempDir, policies: &Path, dev_fixtures: bool) -> Board {
+    /// Register a worker owned by gautier with `board worker register`, as
+    /// the admin; return the token it printed.
+    fn register(&self, args: &[&str]) -> String {
+        let admin = self
+            .admin
+            .clone()
+            .expect("a new board printed its admin token");
+        let mut all = vec!["worker", "register", "--owner", "gautier"];
+        all.extend_from_slice(args);
+        let reply = self.json(&admin, &all);
+        reply["token"]
+            .as_str()
+            .expect("register prints a token")
+            .to_owned()
+    }
+
+    /// Serve the database in `dir`, with no workers but those it holds.
+    fn serve(dir: TempDir, policies: &Path) -> Board {
         let db = dir.path().join("board.sqlite");
         let mut command = Command::new(BOARD);
         command
@@ -69,15 +98,6 @@ impl Board {
             .arg(&db)
             .arg("--policies")
             .arg(policies);
-        if dev_fixtures {
-            command
-                .arg("--workers")
-                .arg(repo("fixtures/workers.dev.yaml"))
-                .arg("--tokens")
-                .arg(repo("fixtures/tokens.dev.yaml"));
-        } else {
-            command.arg("--no-dev-fixtures");
-        }
         let mut child = command
             .args(["--addr", "127.0.0.1:0", "--sweep-ms", "100"])
             .env("RUST_LOG", "warn")
@@ -116,6 +136,9 @@ impl Board {
             url,
             db,
             admin,
+            agent: String::new(),
+            human: String::new(),
+            connector: String::new(),
             dir: Some(dir),
         }
     }
@@ -139,11 +162,11 @@ impl Board {
     }
 
     fn task(&self, id: &str) -> Value {
-        self.json(HUMAN, &["task", "show", id])
+        self.json(&self.human, &["task", "show", id])
     }
 
     fn events(&self, id: &str) -> Vec<Value> {
-        let events = self.json(HUMAN, &["task", "events", id]);
+        let events = self.json(&self.human, &["task", "events", id]);
         events.as_array().unwrap().clone()
     }
 
@@ -226,7 +249,7 @@ fn event_types(events: &[Value]) -> Vec<&str> {
 
 fn create(board: &Board, range: &str) -> String {
     let reply = board.json(
-        HUMAN,
+        &board.human,
         &[
             "task",
             "create",
@@ -247,7 +270,7 @@ fn cli_task_lifecycle() {
     // The Definition of done's own example, in human output.
     let out = board
         .cli(
-            HUMAN,
+            &board.human,
             &[
                 "task",
                 "create",
@@ -275,7 +298,7 @@ fn cli_task_lifecycle() {
 
     // Update: inputs merge into the current ones, the version is read first.
     let reply = board.json(
-        HUMAN,
+        &board.human,
         &[
             "task",
             "update",
@@ -299,7 +322,7 @@ fn cli_task_lifecycle() {
     // A stale expected version is refused with 409 and recorded.
     let out = board
         .cli(
-            HUMAN,
+            &board.human,
             &[
                 "task",
                 "update",
@@ -321,7 +344,10 @@ fn cli_task_lifecycle() {
 
     // Inputs that break the type's schema are refused with 400.
     let out = board
-        .cli(HUMAN, &["task", "update", &id, "--input", "range=nope"])
+        .cli(
+            &board.human,
+            &["task", "update", &id, "--input", "range=nope"],
+        )
         .assert()
         .failure();
     assert!(
@@ -333,18 +359,18 @@ fn cli_task_lifecycle() {
     // An agent may not create this type: 403, recorded.
     let out = board
         .cli(
-            AGENT,
+            &board.agent,
             &["task", "create", "--type", TYPE, "--input", "range=v1..v2"],
         )
         .assert()
         .failure();
     assert!(stderr(&out).contains("403 policy."), "{}", stderr(&out));
 
-    let reply = board.json(HUMAN, &["task", "comment", &id, "ship it"]);
+    let reply = board.json(&board.human, &["task", "comment", &id, "ship it"]);
     assert_eq!(reply["task"]["version"], 3);
 
     let listed = board.json(
-        HUMAN,
+        &board.human,
         &["task", "list", "--state", "queued", "--type", TYPE],
     );
     let ids: Vec<&str> = listed
@@ -355,7 +381,10 @@ fn cli_task_lifecycle() {
         .collect();
     assert_eq!(ids, [id.as_str()]);
 
-    let reply = board.json(HUMAN, &["task", "cancel", &id, "--reason", "superseded"]);
+    let reply = board.json(
+        &board.human,
+        &["task", "cancel", &id, "--reason", "superseded"],
+    );
     assert_eq!(reply["task"]["state"], "cancelled");
     assert_eq!(
         event_types(&board.events(&id)),
@@ -374,16 +403,16 @@ fn cli_task_lifecycle() {
         "task_type": TYPE, "title": "by http", "inputs": { "range": "v2.0..v2.1" },
         "source": { "system": "e2e" }, "idempotency_key": "e2e:1",
     });
-    let (status, first) = board.http("POST", "/tasks", Some(HUMAN), Some(body.clone()));
+    let (status, first) = board.http("POST", "/tasks", Some(&board.human), Some(body.clone()));
     assert_eq!(status, 201);
-    let (status, again) = board.http("POST", "/tasks", Some(HUMAN), Some(body));
+    let (status, again) = board.http("POST", "/tasks", Some(&board.human), Some(body));
     assert_eq!(status, 200);
     assert_eq!(again["task"]["id"], first["task"]["id"]);
     assert_eq!(again["events"], json!([]));
     // The CLI reports the same key as the existing task.
     let out = board
         .cli(
-            HUMAN,
+            &board.human,
             &[
                 "task",
                 "create",
@@ -439,14 +468,14 @@ fn cli_lease_lifecycle() {
     let board = Board::start(None);
     let id = create(&board, "v1.2..v1.3");
 
-    let reply = board.json(AGENT, &["claim", "--type", TYPE]);
+    let reply = board.json(&board.agent, &["claim", "--type", TYPE]);
     assert_eq!(reply["task"]["id"], id.as_str());
     assert_eq!(reply["task"]["state"], "claimed");
     let lease = reply["lease"]["id"].as_str().unwrap().to_owned();
 
     // A claimed task is frozen.
     let out = board
-        .cli(HUMAN, &["task", "update", &id, "--title", "x"])
+        .cli(&board.human, &["task", "update", &id, "--title", "x"])
         .assert()
         .failure();
     assert!(
@@ -455,18 +484,18 @@ fn cli_lease_lifecycle() {
         stderr(&out)
     );
 
-    let reply = board.json(AGENT, &["heartbeat", &lease]);
+    let reply = board.json(&board.agent, &["heartbeat", &lease]);
     assert_eq!(reply["task"]["state"], "in_progress");
 
     // A result that breaks the output schema is refused; the lease stays.
     let out = board
-        .cli(AGENT, &["submit", &lease, "--result", "{}"])
+        .cli(&board.agent, &["submit", &lease, "--result", "{}"])
         .assert()
         .failure();
     assert!(stderr(&out).contains("400 "), "{}", stderr(&out));
 
     let reply = board.json(
-        AGENT,
+        &board.agent,
         &["submit", &lease, "--result", r##"{"markdown":"# 1.3"}"##],
     );
     assert_eq!(reply["task"]["state"], "awaiting_approval");
@@ -474,19 +503,22 @@ fn cli_lease_lifecycle() {
 
     // Release hands a task back to the queue.
     let other = create(&board, "v1.3..v1.4");
-    let reply = board.json(AGENT, &["claim", &other]);
+    let reply = board.json(&board.agent, &["claim", &other]);
     let lease = reply["lease"]["id"].as_str().unwrap().to_owned();
-    let reply = board.json(AGENT, &["release", &lease]);
+    let reply = board.json(&board.agent, &["release", &lease]);
     assert_eq!(reply["task"]["state"], "queued");
 
-    // A human may not claim: the policy's claim rule names agents only.
-    let out = board.cli(HUMAN, &["claim", &other]).assert().failure();
+    // A person may not claim this type: the repo policy names agents only.
+    let out = board
+        .cli(&board.human, &["claim", &other])
+        .assert()
+        .failure();
     assert!(stderr(&out).contains("403 policy."), "{}", stderr(&out));
 
     // Nothing queued of the type: exit 0, nothing on stdout.
-    board.json(AGENT, &["claim", "--type", TYPE]);
+    board.json(&board.agent, &["claim", "--type", TYPE]);
     let out = board
-        .cli(AGENT, &["claim", "--type", TYPE])
+        .cli(&board.agent, &["claim", "--type", TYPE])
         .assert()
         .success();
     assert!(out.get_output().stdout.is_empty());
@@ -506,7 +538,7 @@ fn killed_worker_releases_task() {
     let mut worker = Command::new(BOARD)
         .args(["claim", "--type", TYPE, "--hold", "--json"])
         .env("BOARD_URL", &board.url)
-        .env("BOARD_TOKEN", AGENT)
+        .env("BOARD_TOKEN", &board.agent)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -551,13 +583,16 @@ fn killed_worker_releases_task() {
     );
 
     // The dead worker's lease is gone; the next claim gets the task anew.
-    let out = board.cli(AGENT, &["heartbeat", &lease]).assert().failure();
+    let out = board
+        .cli(&board.agent, &["heartbeat", &lease])
+        .assert()
+        .failure();
     assert!(
         stderr(&out).contains("409 lease_mismatch"),
         "{}",
         stderr(&out)
     );
-    let reply = board.json(AGENT, &["claim", "--type", TYPE]);
+    let reply = board.json(&board.agent, &["claim", "--type", TYPE]);
     assert_eq!(reply["task"]["id"], id.as_str());
     assert_ne!(reply["lease"]["id"], lease.as_str());
 
@@ -582,10 +617,6 @@ fn serve_refuses_a_broken_policy() {
         .arg(dir.path().join("board.sqlite"))
         .arg("--policies")
         .arg(&policies)
-        .arg("--workers")
-        .arg(repo("fixtures/workers.dev.yaml"))
-        .arg("--tokens")
-        .arg(repo("fixtures/tokens.dev.yaml"))
         .args(["--addr", "127.0.0.1:0"])
         .timeout(PATIENCE)
         .assert()
@@ -669,13 +700,12 @@ async fn drift(db: &Path, id: &str) {
 
 /// Week 2 T1.2 through the binary: the first `board serve` on a database
 /// prints one admin token, which works; a second start prints none, and
-/// the same token still works. Without the dev fixtures, the dev tokens
-/// are unknown (401).
+/// the same token still works. The retired dev tokens are unknown (401).
 #[test]
 fn the_first_start_prints_one_admin_token() {
     let dir = tempfile::tempdir().unwrap();
     let policies = repo("policies");
-    let board = Board::serve(dir, &policies, false);
+    let board = Board::serve(dir, &policies);
     let admin = board.admin.clone().expect("the first start prints a token");
     assert!(admin.starts_with("mgt_"), "{admin}");
     assert_eq!(admin.len(), "mgt_".len() + 64);
@@ -683,7 +713,7 @@ fn the_first_start_prints_one_admin_token() {
     let (status, tasks) = board.http("GET", "/tasks", Some(&admin), None);
     assert_eq!(status, 200);
     assert_eq!(tasks, json!([]));
-    let (status, body) = board.http("GET", "/tasks", Some(HUMAN), None);
+    let (status, body) = board.http("GET", "/tasks", Some("dev-human-gautier"), None);
     assert_eq!(status, 401, "{body}");
 
     // The token is nowhere in the database: only its hash.
@@ -692,7 +722,7 @@ fn the_first_start_prints_one_admin_token() {
     let needle = admin.as_bytes();
     assert!(!bytes.windows(needle.len()).any(|w| w == needle));
 
-    let again = Board::serve(dir, &policies, false);
+    let again = Board::serve(dir, &policies);
     assert_eq!(again.admin, None, "a second start prints no token");
     let (status, _) = again.http("GET", "/tasks", Some(&admin), None);
     assert_eq!(status, 200);
@@ -705,7 +735,7 @@ fn tokens_are_scoped_through_the_binary() {
     let board = Board::start(None);
     let id = create(&board, "v1.2..v1.3");
     let out = board
-        .cli("dev-connector-github", &["claim", &id])
+        .cli(&board.connector, &["claim", &id])
         .assert()
         .failure();
     let err = stderr(&out);
@@ -719,5 +749,131 @@ fn tokens_are_scoped_through_the_binary() {
         .assert()
         .failure();
     assert!(stderr(&out).contains("401"), "{}", stderr(&out));
+    board.replay_check().success();
+}
+
+/// Week 2 T2.1 through the binary: `board worker register` prints a token
+/// once, scoped to that worker. The token cannot register another worker or
+/// widen its own capabilities; the admin's `board worker` commands list,
+/// show, change, rotate and disable it.
+#[test]
+fn worker_register_prints_scoped_token() {
+    let board = Board::start(None);
+    let admin = board.admin.clone().unwrap();
+    let out = board
+        .cli(
+            &admin,
+            &[
+                "worker", "register", "--kind", "agent", "--owner", "gautier", "--can", TYPE,
+            ],
+        )
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(
+        stdout.starts_with("registered gautier-agent  active  agent"),
+        "{stdout}"
+    );
+    let token = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("token (shown once, keep it safe): "))
+        .expect("the token is printed")
+        .to_owned();
+    assert!(
+        token.starts_with("mgt_") && token.len() == "mgt_".len() + 64,
+        "{token}"
+    );
+
+    // The token acts as the new agent, and only within the worker scope.
+    let tasks = board.json(&token, &["task", "list"]);
+    assert_eq!(tasks, json!([]));
+    for args in [
+        &[
+            "worker", "register", "--kind", "agent", "--owner", "x", "--id", "x-agent",
+        ][..],
+        &["worker", "can", "gautier-agent", TYPE, "anything"][..],
+        &["worker", "rotate-token", "gautier-agent"][..],
+    ] {
+        let out = board.cli(&token, args).assert().failure();
+        assert!(
+            stderr(&out).contains("403 policy.scope"),
+            "{}",
+            stderr(&out)
+        );
+    }
+
+    // The admin reads and changes it; the reads never print a token.
+    let list = board.json(&admin, &["worker", "list"]);
+    let ids: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["gautier", "gautier-agent", "github", "release-notes-agent"]
+    );
+    let out = board
+        .cli(&admin, &["worker", "show", "gautier-agent"])
+        .assert()
+        .success();
+    let shown = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(shown.contains("worker_registered"), "{shown}");
+    assert!(
+        shown.contains("command_rejected"),
+        "the refusals are recorded"
+    );
+    assert!(!shown.contains(&token));
+    let reply = board.json(&admin, &["worker", "can", "gautier-agent"]);
+    assert_eq!(reply["worker"]["capabilities"], json!([]));
+
+    let rotated = board.json(&admin, &["worker", "rotate-token", "gautier-agent"]);
+    let fresh = rotated["token"].as_str().unwrap().to_owned();
+    let out = board.cli(&token, &["task", "list"]).assert().failure();
+    assert!(stderr(&out).contains("401"), "{}", stderr(&out));
+    board.json(&fresh, &["task", "list"]);
+
+    let reply = board.json(
+        &admin,
+        &[
+            "worker",
+            "disable",
+            "gautier-agent",
+            "--reason",
+            "done testing",
+        ],
+    );
+    assert_eq!(reply["worker"]["status"], "disabled");
+    let out = board.cli(&fresh, &["task", "list"]).assert().failure();
+    assert!(stderr(&out).contains("401"), "{}", stderr(&out));
+    let reply = board.json(&admin, &["worker", "enable", "gautier-agent"]);
+    assert_eq!(reply["worker"]["status"], "active");
+    board.replay_check().success();
+}
+
+/// Week 2 T2.2 and T2.3 through the binary: a claim reports the worker's
+/// version, and disabling the worker hands its task back to the queue.
+#[test]
+fn disabling_a_worker_releases_its_claim_through_the_binary() {
+    let board = Board::start(None);
+    let admin = board.admin.clone().unwrap();
+    let id = create(&board, "v1.2..v1.3");
+    let reply = board.json(&board.agent, &["claim", &id, "--worker-version", "0.2.0"]);
+    assert_eq!(reply["events"][0]["kind"]["worker_version"], "0.2.0");
+    let shown = board.json(&admin, &["worker", "show", "release-notes-agent"]);
+    assert_eq!(shown["worker"]["version"], "0.2.0");
+
+    let out = board
+        .cli(&admin, &["worker", "disable", "release-notes-agent"])
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(stdout.contains(&format!("on task {id}")), "{stdout}");
+    assert_eq!(board.task(&id)["state"], "queued");
+    let events = board.events(&id);
+    let last = events.last().unwrap();
+    assert_eq!(last["kind"]["type"], "lease_released");
+    assert_eq!(last["kind"]["reason"], "worker_disabled");
     board.replay_check().success();
 }

@@ -64,6 +64,7 @@ async fn a_worker_registers_once() {
                 },
             }],
             None,
+            || unreachable!("no disable, no lease to release"),
         )
         .await
         .unwrap_err();
@@ -113,6 +114,7 @@ async fn a_stale_worker_append_writes_nothing() {
                 },
             }],
             None,
+            || unreachable!("no disable, no lease to release"),
         )
         .await
         .unwrap_err();
@@ -252,4 +254,88 @@ async fn the_admin_token_is_stored_once() {
     assert_eq!(h.store.token(&hash('b')).await.unwrap(), None);
     // No event: the admin role has no stream.
     assert!(h.store.log().await.unwrap().is_empty());
+}
+
+/// Week 2 T2.2: disabling a worker revokes its tokens and, in the same
+/// transaction, releases every lease it holds as System; another worker's
+/// lease is left alone.
+#[tokio::test]
+async fn a_disable_revokes_tokens_and_releases_leases() {
+    let mut h = Harness::new().await;
+    h.register(new_worker(AGENT, WorkerKind::Agent, &["notes"]))
+        .await;
+    h.register(new_worker("other-agent", WorkerKind::Agent, &["notes"]))
+        .await;
+    h.rotate(AGENT, &hash('a')).await;
+    let held = [
+        h.create(common::new_task("one")).await,
+        h.create(common::new_task("two")).await,
+    ];
+    let kept = h.create(common::new_task("three")).await;
+    for (task, worker) in [(held[0], AGENT), (held[1], AGENT), (kept, "other-agent")] {
+        let claim = magent_core::Command::Claim {
+            target: magent_core::ClaimTarget::Task { id: task },
+        };
+        let ran = h.run(claim, common::agent(worker)).await.unwrap();
+        assert!(ran.rejected.is_none(), "{:?}", ran.rejected);
+    }
+
+    let appended = h
+        .worker_events(
+            AGENT,
+            vec![EventKind::WorkerDisabled {
+                reason: Some("retired".into()),
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(appended.worker.unwrap().status, WorkerStatus::Disabled);
+    assert_eq!(h.store.token(&hash('a')).await.unwrap(), None, "revoked");
+
+    let mut released: Vec<_> = appended
+        .released
+        .iter()
+        .map(|e| e.task_id.unwrap())
+        .collect();
+    released.sort();
+    let mut want = held.to_vec();
+    want.sort();
+    assert_eq!(released, want);
+    for event in &appended.released {
+        assert_eq!(event.actor, magent_core::Actor::System);
+        assert!(matches!(
+            &event.kind,
+            EventKind::LeaseReleased { reason: Some(r), .. } if r == magent_store::WORKER_DISABLED
+        ));
+        assert_eq!(event.at, h.now);
+        assert!(event.id > appended.events[0].id, "ids follow the disable's");
+        assert_eq!(event.version, Some(3), "created, claimed, released");
+    }
+    for task in held {
+        let task = h.store.task(task).await.unwrap().unwrap();
+        assert_eq!(task.state, magent_core::TaskState::Queued);
+        assert_eq!(task.holder, None);
+        assert_eq!(h.store.task_lease(task.id).await.unwrap(), None);
+    }
+    let kept = h.store.task(kept).await.unwrap().unwrap();
+    assert_eq!(kept.holder, Some(WorkerId::from("other-agent")));
+    assert!(h.store.task_lease(kept.id).await.unwrap().is_some());
+
+    // The log replays to the same projection.
+    assert!(h.store.check_projection().await.unwrap().is_empty());
+
+    // A disable with nothing held releases nothing.
+    h.worker_events(AGENT, vec![EventKind::WorkerEnabled], None)
+        .await
+        .unwrap();
+    let again = h
+        .worker_events(
+            AGENT,
+            vec![EventKind::WorkerDisabled { reason: None }],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(again.released.is_empty());
 }

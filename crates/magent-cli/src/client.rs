@@ -6,16 +6,17 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
-use magent_core::{Event, EventKind, Task};
+use magent_core::{Event, EventKind, Task, Worker};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
 use crate::args::{
-    ClaimArgs, CreateArgs, Inputs, LeaseArgs, Remote, SubmitArgs, TaskArgs, TaskCommand, UpdateArgs,
+    ClaimArgs, CreateArgs, HeartbeatArgs, Inputs, LeaseArgs, RegisterArgs, Remote, SubmitArgs,
+    TaskArgs, TaskCommand, UpdateArgs, WorkerArgs, WorkerCommand,
 };
-use crate::output::{self, CommandReply, Lease};
+use crate::output::{self, CommandReply, Lease, WorkerReply, WorkerView};
 
 /// An error answer from the API: `{"error": {"rule", "reason", "event"}}`.
 #[derive(Debug)]
@@ -297,13 +298,18 @@ async fn task_update(client: &Client, args: UpdateArgs) -> anyhow::Result<()> {
 
 pub async fn claim(args: ClaimArgs) -> anyhow::Result<ExitCode> {
     let client = Client::new(&args.remote)?;
+    let version = args.version.worker_version.clone();
     let answer = match (&args.id, &args.task_type) {
         (Some(id), _) => {
             let path = format!("{}/claim", task_path(id));
-            client.send(Method::POST, &path, &[], None).await?
+            let body = version_body(version.as_deref());
+            client.send(Method::POST, &path, &[], body).await?
         }
         (None, Some(task_type)) => {
-            let body = json!({ "task_type": task_type });
+            let mut body = json!({ "task_type": task_type });
+            if let Some(version) = &version {
+                body["version"] = json!(version);
+            }
             client
                 .send(Method::POST, "/tasks/claim", &[], Some(body))
                 .await?
@@ -330,7 +336,7 @@ pub async fn claim(args: ClaimArgs) -> anyhow::Result<ExitCode> {
             .iter()
             .find(|e| matches!(e.kind, EventKind::TaskClaimed { .. }))
             .map(|e| e.at);
-        hold(&client, lease, claimed_at).await?;
+        hold(&client, lease, claimed_at, version.as_deref()).await?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -352,13 +358,19 @@ async fn hold(
     client: &Client,
     mut lease: Lease,
     claimed_at: Option<OffsetDateTime>,
+    version: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut stop = pin!(tokio::signal::ctrl_c());
     loop {
         tokio::select! {
             _ = tokio::time::sleep(heartbeat_every(&lease, claimed_at)) => {
                 let reply = client
-                    .fetch(Method::POST, &lease_path(lease.id, "heartbeat"), &[], None)
+                    .fetch(
+                        Method::POST,
+                        &lease_path(lease.id, "heartbeat"),
+                        &[],
+                        version_body(version),
+                    )
                     .await
                     .context("heartbeat failed; the lease is lost")?;
                 let reply: CommandReply = serde_json::from_value(reply)
@@ -379,10 +391,16 @@ async fn hold(
     }
 }
 
-pub async fn heartbeat(args: LeaseArgs) -> anyhow::Result<ExitCode> {
+/// The body of a claim of one task or a heartbeat: the version, if any.
+fn version_body(version: Option<&str>) -> Option<Value> {
+    version.map(|v| json!({ "version": v }))
+}
+
+pub async fn heartbeat(args: HeartbeatArgs) -> anyhow::Result<ExitCode> {
     let client = Client::new(&args.remote)?;
     let path = lease_path(args.lease, "heartbeat");
-    let reply = client.fetch(Method::POST, &path, &[], None).await?;
+    let body = version_body(args.version.worker_version.as_deref());
+    let reply = client.fetch(Method::POST, &path, &[], body).await?;
     client.print(&reply, |reply: CommandReply| {
         match (&reply.lease, &reply.task) {
             (Some(lease), Some(task)) => {
@@ -420,6 +438,83 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<ExitCode> {
         .await?;
     client.print(&reply, command_summary("submitted"))?;
     Ok(ExitCode::SUCCESS)
+}
+
+// ---- board worker ... ------------------------------------------------------------
+
+fn worker_path(id: impl fmt::Display, action: &str) -> String {
+    format!("/workers/{id}/{action}")
+}
+
+pub async fn worker(args: WorkerArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    match args.command {
+        WorkerCommand::Register(register) => worker_register(&client, register).await?,
+        WorkerCommand::List => {
+            let workers = client.fetch(Method::GET, "/workers", &[], None).await?;
+            client.print(&workers, |workers: Vec<Worker>| {
+                output::worker_table(&workers)
+            })?;
+        }
+        WorkerCommand::Show { id } => {
+            let path = format!("/workers/{id}");
+            let view = client.fetch(Method::GET, &path, &[], None).await?;
+            client.print(&view, |view: WorkerView| output::worker_details(&view))?;
+        }
+        WorkerCommand::Disable { id, reason } => {
+            let body = json!({ "reason": reason });
+            let reply = client
+                .fetch(Method::POST, &worker_path(&id, "disable"), &[], Some(body))
+                .await?;
+            client.print(&reply, |r: WorkerReply| {
+                output::worker_reply("disabled", &r)
+            })?;
+        }
+        WorkerCommand::Enable { id } => {
+            let reply = client
+                .fetch(Method::POST, &worker_path(&id, "enable"), &[], None)
+                .await?;
+            client.print(&reply, |r: WorkerReply| output::worker_reply("enabled", &r))?;
+        }
+        WorkerCommand::Can { id, capabilities } => {
+            let body = json!({ "capabilities": capabilities });
+            let reply = client
+                .fetch(
+                    Method::POST,
+                    &worker_path(&id, "capabilities"),
+                    &[],
+                    Some(body),
+                )
+                .await?;
+            client.print(&reply, |r: WorkerReply| output::worker_reply("changed", &r))?;
+        }
+        WorkerCommand::RotateToken { id } => {
+            let reply = client
+                .fetch(Method::POST, &worker_path(&id, "rotate-token"), &[], None)
+                .await?;
+            client.print(&reply, |r: WorkerReply| output::worker_reply("rotated", &r))?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn worker_register(client: &Client, args: RegisterArgs) -> anyhow::Result<()> {
+    let id = args
+        .id
+        .map_or_else(|| format!("{}-{}", args.owner, args.kind), |id| id.0);
+    let body = json!({
+        "id": id,
+        "kind": args.kind,
+        "owner": args.owner,
+        "capabilities": args.capabilities,
+        "version": args.version,
+    });
+    let reply = client
+        .fetch(Method::POST, "/workers", &[], Some(body))
+        .await?;
+    client.print(&reply, |r: WorkerReply| {
+        output::worker_reply("registered", &r)
+    })
 }
 
 #[cfg(test)]

@@ -54,4 +54,4 @@ mod workers;
 pub use error::StoreError;
 pub use replay::{ProjectionDiff, Rebuilt};
 pub use store::{Appended, NewEvent, Store};
-pub use workers::{AppendedWorker, StoredToken, TokenOwner};
+pub use workers::{AppendedWorker, StoredToken, TokenOwner, WORKER_DISABLED};

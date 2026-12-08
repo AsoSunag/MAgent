@@ -391,7 +391,7 @@ pub(crate) async fn insert_task(
 
 /// Write the new row only if the stored one is still at the version the
 /// caller read: a second guard behind `UNIQUE(task_id, version)`.
-async fn update_task(
+pub(crate) async fn update_task(
     tx: &mut Transaction<'static, Sqlite>,
     before: &Task,
     after: &Task,
@@ -426,7 +426,7 @@ async fn update_task(
 }
 
 /// Keep the leases table in step with the lease events.
-async fn sync_lease(
+pub(crate) async fn sync_lease(
     tx: &mut Transaction<'static, Sqlite>,
     event: &Event,
 ) -> Result<(), StoreError> {
@@ -435,6 +435,7 @@ async fn sync_lease(
             worker,
             lease,
             expires_at,
+            ..
         } => {
             let task = event
                 .task_id
@@ -454,7 +455,7 @@ async fn sync_lease(
                 _ => err.into(),
             })?;
         }
-        EventKind::LeaseReleased { lease }
+        EventKind::LeaseReleased { lease, .. }
         | EventKind::LeaseExpired { lease, .. }
         | EventKind::ResultSubmitted { lease, .. } => {
             sqlx::query("DELETE FROM leases WHERE lease_id = ?")

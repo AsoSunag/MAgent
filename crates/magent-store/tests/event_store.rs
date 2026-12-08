@@ -301,6 +301,7 @@ async fn a_second_claim_from_the_same_read_is_refused() {
             worker: worker.into(),
             lease: magent_core::LeaseId(h.mint()),
             expires_at: T0 + Duration::seconds(300),
+            worker_version: None,
         },
     };
     let a = claim(&mut h, "a");

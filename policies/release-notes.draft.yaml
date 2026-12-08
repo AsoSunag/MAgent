@@ -4,9 +4,9 @@
 type: release-notes.draft
 autonomy: L2                # L0 to L2 wait for approval after submit; L3 and L4 go to done
 create:
-  kinds: [human, pipeline, connector]   # also who may update or cancel before a claim
+  kinds: [human, pipeline, connector]   # who may create; only the creator or the admin updates or cancels
 claim:
-  kinds: [agent]
+  kinds: [agent]             # agent and human may claim; a person claims through a human worker record
   workers: [release-notes-agent]        # leave out to allow any worker with the capability
 lease_seconds: 300
 input_schema:               # JSON Schema, compiled at startup

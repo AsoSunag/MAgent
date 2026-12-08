@@ -14,10 +14,12 @@ mod machine;
 mod task;
 mod worker;
 
-pub use actor::{Actor, ActorKind};
+pub use actor::{ADMIN_ID, Actor, ActorKind};
 pub use command::{ClaimTarget, Command};
 pub use event::{EVENT_SCHEMA_VERSION, Event, EventKind, Stream};
 pub use ids::{LeaseId, TaskId, TokenId, WorkerId};
-pub use machine::{ApplyError, Ctx, LiveLease, Rejection, TypePolicy, apply, apply_worker, decide};
+pub use machine::{
+    ApplyError, Ctx, LiveLease, Rejection, TypePolicy, apply, apply_worker, decide, decide_worker,
+};
 pub use task::{Autonomy, NewTask, Source, Task, TaskPatch, TaskState};
 pub use worker::{NewWorker, Worker, WorkerKind, WorkerStatus};

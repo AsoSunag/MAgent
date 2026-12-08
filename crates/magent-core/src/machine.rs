@@ -8,12 +8,12 @@
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
-use crate::actor::{Actor, ActorKind};
+use crate::actor::{ADMIN_ID, Actor, ActorKind};
 use crate::command::{ClaimTarget, Command};
 use crate::event::{Event, EventKind, Stream};
-use crate::ids::{LeaseId, TaskId, WorkerId};
+use crate::ids::{LeaseId, TaskId, TokenId, WorkerId};
 use crate::task::{Autonomy, NewTask, Task, TaskPatch, TaskState};
-use crate::worker::{Worker, WorkerStatus};
+use crate::worker::{NewWorker, Worker, WorkerKind, WorkerStatus};
 
 /// The live lease on a task, read from the leases table by the handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +51,9 @@ pub struct Ctx {
     pub new_lease: LeaseId,
     /// The task's live lease, if it has one.
     pub lease: Option<LiveLease>,
+    /// The acting worker's version on record, written into `task_claimed`
+    /// and `result_submitted`. `None` for an actor with no worker.
+    pub worker_version: Option<String>,
 }
 
 impl Ctx {
@@ -58,10 +61,11 @@ impl Ctx {
     /// id a claim would use and the type's policy, so `magent-core` never
     /// reads the time, a random source or a policy file itself.
     ///
-    /// The two remaining fields start at their safe values: `deps_met` is
+    /// The remaining fields start at their safe values: `deps_met` is
     /// `false`, so a create with deps is `blocked` unless the caller checked
-    /// them and set it, and `lease` is `None` until the caller reads the
-    /// task's live lease.
+    /// them and set it, `lease` is `None` until the caller reads the task's
+    /// live lease, and `worker_version` is `None` until the caller reads the
+    /// worker.
     pub fn new(actor: Actor, now: OffsetDateTime, new_lease: LeaseId, policy: TypePolicy) -> Self {
         Self {
             actor,
@@ -70,6 +74,7 @@ impl Ctx {
             policy,
             new_lease,
             lease: None,
+            worker_version: None,
         }
     }
 }
@@ -99,6 +104,13 @@ pub enum Rejection {
     LeaseExpired { lease: LeaseId },
     #[error("lease {lease} has not expired yet")]
     LeaseNotExpired { lease: LeaseId },
+    #[error("worker not found")]
+    WorkerNotFound,
+    #[error("{command} is not allowed while the worker is {}", status.as_str())]
+    WorkerState {
+        command: String,
+        status: WorkerStatus,
+    },
 }
 
 impl Rejection {
@@ -114,6 +126,8 @@ impl Rejection {
             Rejection::NotLeaseHolder => "not_lease_holder",
             Rejection::LeaseExpired { .. } => "lease_expired",
             Rejection::LeaseNotExpired { .. } => "lease_not_expired",
+            Rejection::WorkerNotFound => "worker_not_found",
+            Rejection::WorkerState { .. } => "invalid_state",
         }
     }
 
@@ -130,6 +144,9 @@ impl Rejection {
 /// Decide what a command does to a task. Pure: no clock, no I/O, no ids
 /// beyond those in `ctx`.
 pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<EventKind>, Rejection> {
+    if cmd.is_registry() {
+        return Err(invalid("a registry command is decided by decide_worker"));
+    }
     if let Command::Create(new) = cmd {
         if task.is_some() {
             return Err(Rejection::AlreadyExists);
@@ -207,6 +224,7 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
                 worker,
                 lease: ctx.new_lease,
                 expires_at: ctx.now + Duration::seconds(ctx.policy.lease_seconds),
+                worker_version: ctx.worker_version.clone(),
             }])
         }
         Command::Heartbeat { lease } => {
@@ -221,7 +239,10 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         Command::Release { lease } => {
             require_state(cmd, task, &[TaskState::Claimed, TaskState::InProgress])?;
             check_holder(cmd, *lease, task, ctx)?;
-            Ok(vec![EventKind::LeaseReleased { lease: *lease }])
+            Ok(vec![EventKind::LeaseReleased {
+                lease: *lease,
+                reason: None,
+            }])
         }
         Command::Submit { lease, result } => {
             require_state(cmd, task, &[TaskState::Claimed, TaskState::InProgress])?;
@@ -230,6 +251,7 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
                 lease: *lease,
                 result: result.clone(),
                 autonomy: ctx.policy.autonomy,
+                worker_version: ctx.worker_version.clone(),
             }])
         }
         Command::ExpireLease { lease } => {
@@ -246,7 +268,117 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
                 last_heartbeat: live.last_heartbeat,
             }])
         }
+        Command::RegisterWorker(_)
+        | Command::ChangeCapabilities { .. }
+        | Command::DisableWorker { .. }
+        | Command::EnableWorker { .. }
+        | Command::RotateToken { .. } => unreachable!("refused above"),
     }
+}
+
+/// Decide what a registry command does to a worker: the worker stream's
+/// [`decide`]. Pure, like it. `new_token` is the id a registration or a
+/// rotation will issue, minted by the caller (who also makes the secret).
+///
+/// Releasing a disabled worker's claims is the caller's, in the same
+/// transaction: they are events in the tasks' streams, not this one.
+pub fn decide_worker(
+    cmd: &Command,
+    worker: Option<&Worker>,
+    new_token: TokenId,
+) -> Result<Vec<EventKind>, Rejection> {
+    if let Command::RegisterWorker(new) = cmd {
+        if worker.is_some() {
+            return Err(Rejection::AlreadyExists);
+        }
+        validate_new_worker(new)?;
+        return Ok(vec![
+            EventKind::WorkerRegistered {
+                worker: new.clone(),
+            },
+            EventKind::WorkerTokenRotated { token: new_token },
+        ]);
+    }
+    let worker = worker.ok_or(Rejection::WorkerNotFound)?;
+    if cmd.worker_id() != Some(&worker.id) {
+        return Err(Rejection::WorkerNotFound);
+    }
+    let require = |status: WorkerStatus| {
+        if worker.status == status {
+            Ok(())
+        } else {
+            Err(Rejection::WorkerState {
+                command: cmd.name().to_owned(),
+                status: worker.status,
+            })
+        }
+    };
+    match cmd {
+        Command::ChangeCapabilities { capabilities, .. } => {
+            validate_capabilities(capabilities)?;
+            if *capabilities == worker.capabilities {
+                return Err(invalid("the capabilities are unchanged"));
+            }
+            Ok(vec![EventKind::WorkerCapabilitiesChanged {
+                capabilities: capabilities.clone(),
+            }])
+        }
+        Command::DisableWorker { reason, .. } => {
+            require(WorkerStatus::Active)?;
+            Ok(vec![EventKind::WorkerDisabled {
+                reason: reason.clone(),
+            }])
+        }
+        Command::EnableWorker { .. } => {
+            require(WorkerStatus::Disabled)?;
+            Ok(vec![EventKind::WorkerEnabled])
+        }
+        // A disabled worker gets no new token: enable it first.
+        Command::RotateToken { .. } => {
+            require(WorkerStatus::Active)?;
+            Ok(vec![EventKind::WorkerTokenRotated { token: new_token }])
+        }
+        _ => Err(invalid("not a registry command")),
+    }
+}
+
+/// A worker id goes in URLs and token bindings: letters, digits, `.`, `_`
+/// and `-` only.
+fn validate_new_worker(new: &NewWorker) -> Result<(), Rejection> {
+    let id = new.id.as_str();
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(invalid(
+            "a worker id is 1 to 64 letters, digits, dots, dashes or underscores",
+        ));
+    }
+    if new.owner.trim().is_empty() {
+        return Err(invalid("owner is empty"));
+    }
+    // A person's actor id is the owner: "admin" is the admin token's.
+    if matches!(new.kind, WorkerKind::Human | WorkerKind::Copilot) && new.owner == ADMIN_ID {
+        return Err(invalid("owner \"admin\" is reserved for the admin token"));
+    }
+    if new.version.trim().is_empty() {
+        return Err(invalid("version is empty"));
+    }
+    validate_capabilities(&new.capabilities)
+}
+
+fn validate_capabilities(capabilities: &[String]) -> Result<(), Rejection> {
+    for (n, c) in capabilities.iter().enumerate() {
+        if c.trim().is_empty() {
+            return Err(invalid("a capability is empty"));
+        }
+        if capabilities[..n].contains(c) {
+            return Err(invalid("a capability is listed twice"));
+        }
+    }
+    Ok(())
 }
 
 /// Why `apply` could not fold an event. Only a corrupt or misordered log

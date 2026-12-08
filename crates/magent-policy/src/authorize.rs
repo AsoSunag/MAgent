@@ -1,4 +1,4 @@
-use magent_core::{Actor, ActorKind, Command, EventKind, Task, Worker, WorkerStatus};
+use magent_core::{Actor, ActorKind, Command, EventKind, Task, TaskPatch, Worker, WorkerStatus};
 
 use crate::policy::Policy;
 
@@ -44,6 +44,8 @@ pub enum DenyRule {
     OutputSchema,
     /// The token's scope does not cover the command.
     Scope,
+    /// Update or cancel by someone other than the task's creator or an admin.
+    NotCreator,
 }
 
 impl DenyRule {
@@ -59,6 +61,7 @@ impl DenyRule {
             DenyRule::InputSchema => "policy.input_schema",
             DenyRule::OutputSchema => "policy.output_schema",
             DenyRule::Scope => "policy.scope",
+            DenyRule::NotCreator => "policy.not_creator",
         }
     }
 
@@ -130,7 +133,11 @@ impl Scope {
 /// the task type's policy. Both must allow a command.
 pub fn check_scope(scope: Scope, command: &Command) -> Result<(), Denial> {
     let allowed = match scope {
-        Scope::Admin | Scope::Worker => true,
+        Scope::Admin => true,
+        // The registry is the admin's alone: no worker can register another
+        // or widen its own capabilities.
+        _ if command.is_registry() => false,
+        Scope::Worker => true,
         Scope::Connector => matches!(
             command,
             Command::Create(_)
@@ -170,7 +177,21 @@ pub fn authorize(
     policy: &Policy,
     worker: Option<&Worker>,
 ) -> Decision {
-    match check(command, actor, task, policy, worker) {
+    authorize_as(command, actor, Scope::Worker, task, policy, worker)
+}
+
+/// [`authorize`] for the holder of a token with `scope`. The scope matters
+/// to change B: an admin may update or cancel any task, anyone else only
+/// the tasks they created.
+pub fn authorize_as(
+    command: &Command,
+    actor: &Actor,
+    scope: Scope,
+    task: Option<&Task>,
+    policy: &Policy,
+    worker: Option<&Worker>,
+) -> Decision {
+    match check(command, actor, scope, task, policy, worker) {
         Ok(()) => Decision::Allow,
         Err(denial) => Decision::Deny(denial),
     }
@@ -179,6 +200,7 @@ pub fn authorize(
 fn check(
     command: &Command,
     actor: &Actor,
+    scope: Scope,
     task: Option<&Task>,
     policy: &Policy,
     worker: Option<&Worker>,
@@ -202,8 +224,28 @@ fn check(
     let worker = known_worker(actor, worker)?;
     let kind = actor.kind();
     let allowed: &[ActorKind] = match command {
-        Command::Create(_) | Command::Update { .. } | Command::Cancel { .. } => {
-            &policy.create().kinds
+        Command::Create(_) => &policy.create().kinds,
+        // Change B: only the task's creator (the same person, whichever
+        // worker they act through, or the same agent) or an admin.
+        Command::Update { .. } | Command::Cancel { .. } => {
+            let task = task.expect("a task command reaches here with its task");
+            if scope != Scope::Admin && !actor.same_principal(&task.created_by) {
+                return Err(Denial::new(
+                    DenyRule::NotCreator,
+                    format!("only the task's creator or an admin can {}", command.name()),
+                ));
+            }
+            return match command {
+                Command::Update {
+                    patch:
+                        TaskPatch {
+                            inputs: Some(inputs),
+                            ..
+                        },
+                    ..
+                } => check_inputs(policy, inputs),
+                _ => Ok(()),
+            };
         }
         // Any actor the board knows may comment; an agent's worker was
         // checked above.
@@ -213,6 +255,12 @@ fn check(
         | Command::Release { .. }
         | Command::Submit { .. } => &policy.claim().kinds,
         Command::ExpireLease { .. } => &[ActorKind::System],
+        // check_scope keeps these to admins; they name no task type.
+        Command::RegisterWorker(_)
+        | Command::ChangeCapabilities { .. }
+        | Command::DisableWorker { .. }
+        | Command::EnableWorker { .. }
+        | Command::RotateToken { .. } => return check_scope(scope, command),
     };
     if !allowed.contains(&kind) {
         return Err(Denial::new(
@@ -227,13 +275,10 @@ fn check(
 
     match command {
         Command::Create(new) => check_inputs(policy, &new.inputs),
-        Command::Update { patch, .. } => match &patch.inputs {
-            Some(inputs) => check_inputs(policy, inputs),
-            None => Ok(()),
-        },
         Command::Claim { .. } => {
-            // Only agents reach here (the loader allows no other claim
-            // kind), so known_worker has returned their worker.
+            // Agents and people claim (change A); either acts through a
+            // worker record, checked both ways. A person with no record
+            // cannot claim.
             let worker = worker.ok_or_else(|| {
                 Denial::new(DenyRule::UnknownWorker, "a claim needs a registered worker")
             })?;
@@ -248,11 +293,19 @@ fn check(
             }),
             None => Ok(()),
         },
-        Command::Cancel { .. }
+        // Update and cancel returned after the creator check.
+        Command::Update { .. }
+        | Command::Cancel { .. }
         | Command::Comment { .. }
         | Command::Heartbeat { .. }
         | Command::Release { .. }
         | Command::ExpireLease { .. } => Ok(()),
+        // Registry commands returned after the scope check above.
+        Command::RegisterWorker(_)
+        | Command::ChangeCapabilities { .. }
+        | Command::DisableWorker { .. }
+        | Command::EnableWorker { .. }
+        | Command::RotateToken { .. } => Ok(()),
     }
 }
 
@@ -260,8 +313,8 @@ fn check(
 /// registered, active worker. Other actors have no worker.
 ///
 /// This holds for every command, lease commands included: a disabled worker
-/// cannot heartbeat, release or submit, so its lease runs out and the
-/// sweeper returns the task to the queue.
+/// cannot heartbeat, release or submit. Disabling it also releases its
+/// leases, so its tasks go back to the queue at once.
 fn known_worker<'w>(
     actor: &Actor,
     worker: Option<&'w Worker>,

@@ -79,6 +79,10 @@ pub enum EventKind {
         lease: LeaseId,
         #[serde(with = "time::serde::rfc3339")]
         expires_at: OffsetDateTime,
+        /// The claiming worker's version, for per-version reports (D11).
+        /// Absent from week 1 events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_version: Option<String>,
     },
     /// The first heartbeat on a lease. Later heartbeats write no event.
     TaskStarted {
@@ -86,6 +90,10 @@ pub enum EventKind {
     },
     LeaseReleased {
         lease: LeaseId,
+        /// Why the board, not the holder, released it, such as
+        /// `worker_disabled`. Absent when the holder released it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     LeaseExpired {
         lease: LeaseId,
@@ -98,6 +106,10 @@ pub enum EventKind {
         /// The type's autonomy at submit time, so replay does not depend on
         /// the policy files of the day.
         autonomy: Autonomy,
+        /// The submitting worker's version, for per-version reports (D11).
+        /// Absent from week 1 events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_version: Option<String>,
     },
     WorkerRegistered {
         worker: NewWorker,

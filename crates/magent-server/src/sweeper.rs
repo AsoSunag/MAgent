@@ -47,9 +47,12 @@ impl App {
             {
                 Outcome::Accepted { .. } => sweep.expired.push((lease, task)),
                 Outcome::Refused { refusal, .. } => sweep.refused.push((lease, refusal)),
-                // Only creates and claims of the next task end this way.
-                Outcome::Existing { .. } | Outcome::NothingToClaim => {
-                    unreachable!("ExpireLease is neither a create nor a claim")
+                // Only creates, claims of the next task and registry commands
+                // end this way.
+                Outcome::Existing { .. }
+                | Outcome::NothingToClaim
+                | Outcome::WorkerAccepted { .. } => {
+                    unreachable!("ExpireLease is not a create, a claim or a registry command")
                 }
             }
         }

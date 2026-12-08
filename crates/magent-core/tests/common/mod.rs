@@ -153,6 +153,7 @@ impl Board {
                 worker,
                 lease,
                 expires_at,
+                ..
             } => {
                 self.lease = Some(LiveLease {
                     lease: *lease,

@@ -100,9 +100,13 @@ fn event_kinds() -> Vec<EventKind> {
             worker: WorkerId::from(WORKER),
             lease,
             expires_at: T0 + Duration::seconds(LEASE_SECONDS),
+            worker_version: Some("1.4.0".into()),
         },
         EventKind::TaskStarted { lease },
-        EventKind::LeaseReleased { lease },
+        EventKind::LeaseReleased {
+            lease,
+            reason: Some("worker_disabled".into()),
+        },
         EventKind::LeaseExpired {
             lease,
             last_heartbeat: Some(T0 + Duration::seconds(60)),
@@ -111,6 +115,7 @@ fn event_kinds() -> Vec<EventKind> {
             lease,
             result: json!({ "markdown": "# v1.3" }),
             autonomy: Autonomy::L2,
+            worker_version: Some("1.4.0".into()),
         },
         Rejection::VersionConflict {
             expected: 1,

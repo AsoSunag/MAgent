@@ -1,27 +1,19 @@
 //! T5.3: the lease routes over HTTP, driven through the router in process.
 
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
+use common::{TYPE, Tokens, register_workers, repo};
 use http_body_util::BodyExt;
 use magent_server::{App, Config, FakeClock, router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
-
-const HUMAN: &str = "dev-human-gautier";
-const AGENT: &str = "dev-agent-release-notes";
-const TYPE: &str = "release-notes.draft";
-
-fn repo(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(path)
-}
 
 fn start() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap()
@@ -31,6 +23,7 @@ struct Api {
     router: Router,
     app: App,
     clock: Arc<FakeClock>,
+    tokens: Tokens,
     _dir: TempDir,
 }
 
@@ -54,14 +47,14 @@ async fn api(autonomy: Option<&str>) -> Api {
     let config = Config {
         database: dir.path().join("board.sqlite"),
         policies,
-        workers: Some(repo("fixtures/workers.dev.yaml")),
-        tokens: Some(repo("fixtures/tokens.dev.yaml")),
     };
     let app = App::open(&config, clock.clone()).await.unwrap();
+    let tokens = register_workers(&app).await;
     Api {
         router: router(app.clone()),
         app,
         clock,
+        tokens,
         _dir: dir,
     }
 }
@@ -90,7 +83,7 @@ impl Api {
     }
 
     async fn agent(&self, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
-        self.call(uri, AGENT, body).await
+        self.call(uri, &self.tokens.agent, body).await
     }
 
     async fn create(&self, priority: i32) -> String {
@@ -101,7 +94,7 @@ impl Api {
             "source": {"system": "cli"},
             "priority": priority,
         });
-        let (status, body) = self.call("/tasks", HUMAN, Some(task)).await;
+        let (status, body) = self.call("/tasks", &self.tokens.human, Some(task)).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         body["task"]["id"].as_str().unwrap().to_owned()
     }
@@ -294,8 +287,10 @@ async fn lease_route_errors() {
     let api = api(None).await;
     let id = api.create(0).await;
 
-    // Only agents claim.
-    let (status, body) = api.call(&format!("/tasks/{id}/claim"), HUMAN, None).await;
+    // The repo policy lets only its agent claim.
+    let (status, body) = api
+        .call(&format!("/tasks/{id}/claim"), &api.tokens.human, None)
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"]["rule"], "policy.actor_kind");
 
@@ -308,7 +303,7 @@ async fn lease_route_errors() {
 
     // Only the holder, an agent, uses the lease.
     let (status, body) = api
-        .call(&format!("/leases/{lease}/release"), HUMAN, None)
+        .call(&format!("/leases/{lease}/release"), &api.tokens.human, None)
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"]["rule"], "policy.actor_kind");

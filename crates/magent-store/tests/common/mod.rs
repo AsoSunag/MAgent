@@ -368,8 +368,10 @@ impl Harness {
                 kind,
             })
             .collect();
-        self.store
-            .append_worker(&id, current.as_ref(), events, token_hash)
+        // A disable releases leases under ids from the same sequence.
+        let store = self.store.clone();
+        store
+            .append_worker(&id, current.as_ref(), events, token_hash, || self.mint())
             .await
     }
 

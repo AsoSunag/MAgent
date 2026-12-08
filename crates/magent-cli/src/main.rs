@@ -48,5 +48,6 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Top::Heartbeat(args) => client::heartbeat(args).await,
         Top::Release(args) => client::release(args).await,
         Top::Submit(args) => client::submit(args).await,
+        Top::Worker(args) => client::worker(args).await,
     }
 }

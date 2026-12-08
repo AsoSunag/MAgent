@@ -19,13 +19,12 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
         .with_writer(std::io::stderr)
         .init();
 
-    // Every file is checked before the database is opened or the port bound,
-    // so a broken policy or fixture stops the server at once.
+    // Every policy is checked before the database is opened or the port
+    // bound, so a broken one stops the server at once. Workers are not read
+    // from any file: the admin registers them with `board worker register`.
     let config = Config {
         database: args.db.clone(),
         policies: args.policies.clone(),
-        workers: (!args.no_dev_fixtures).then(|| args.workers.clone()),
-        tokens: (!args.no_dev_fixtures).then(|| args.tokens.clone()),
     };
     let app = App::open(&config, Arc::new(SystemClock))
         .await

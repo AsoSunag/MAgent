@@ -2,19 +2,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use magent_core::{
-    Actor, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, NewTask, NewWorker, Rejection,
-    Task, TaskId, TaskState, TokenId, WorkerKind, decide,
+    ADMIN_ID, Actor, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, NewTask, Rejection,
+    Task, TaskId, TaskState, TokenId, Worker, WorkerId, WorkerKind, decide, decide_worker,
 };
 use magent_policy::{
-    Decision, Denial, LoadError, Policy, PolicySet, Scope, WorkersError, authorize, check_scope,
-    load_workers,
+    Decision, Denial, LoadError, Policy, PolicySet, Scope, authorize_as, check_scope,
 };
-use magent_store::{Appended, NewEvent, Store, StoreError, TokenOwner};
+use magent_store::{Appended, AppendedWorker, NewEvent, Store, StoreError, TokenOwner};
 use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
 
 use crate::clock::Clock;
-use crate::tokens::{DevToken, NewToken, TokensError, hash_token, load_dev_tokens};
+use crate::tokens::{NewToken, hash_token};
 
 /// How many times [`App::handle`] runs a command that keeps losing races to
 /// other writers on the same task. A lost race is decided again against the
@@ -29,12 +28,6 @@ pub struct Config {
     pub database: PathBuf,
     /// The directory of policy files, one per task type.
     pub policies: PathBuf,
-    /// The dev workers fixture: each worker it lists is registered at
-    /// startup if it is not yet.
-    pub workers: Option<PathBuf>,
-    /// The dev tokens fixture: each token it lists is issued to its worker
-    /// at startup if it is not yet.
-    pub tokens: Option<PathBuf>,
 }
 
 /// Why the server could not start.
@@ -42,12 +35,6 @@ pub struct Config {
 pub enum StartError {
     #[error(transparent)]
     Policies(#[from] LoadError),
-    #[error("workers fixture: {0}")]
-    Workers(#[from] WorkersError),
-    #[error("tokens fixture: {0}")]
-    Tokens(#[from] TokensError),
-    #[error("dev fixtures: {0}")]
-    Seed(String),
     #[error("database: {0}")]
     Store(#[from] StoreError),
 }
@@ -111,6 +98,17 @@ pub enum Outcome {
     /// A claim for the next task of a type found none queued. Nothing is
     /// written: an empty queue is not a refusal.
     NothingToClaim,
+    /// A registry command's events were appended to the worker's stream.
+    WorkerAccepted {
+        events: Vec<Event>,
+        worker: Worker,
+        /// The `lease_released` events a disable wrote on the tasks the
+        /// worker held.
+        released: Vec<Event>,
+        /// The token a register or a rotate issued: shown once, then only
+        /// its hash is kept.
+        token: Option<String>,
+    },
     /// A create whose `idempotency_key` an earlier create already used.
     /// Nothing is written; `task` is that earlier task as it is now.
     Existing { task: Task },
@@ -118,7 +116,7 @@ pub enum Outcome {
 
 /// The id of the human an admin token acts as. Its commands are recorded
 /// under this actor; its rights come from the admin scope, not the id.
-pub const ADMIN_ACTOR_ID: &str = "admin";
+pub const ADMIN_ACTOR_ID: &str = ADMIN_ID;
 
 /// Who a request speaks for: the actor its token acts as, and what the
 /// token may do.
@@ -126,6 +124,16 @@ pub const ADMIN_ACTOR_ID: &str = "admin";
 pub struct Principal {
     pub actor: Actor,
     pub scope: Scope,
+}
+
+impl Principal {
+    /// The holder of an admin token.
+    pub fn admin() -> Principal {
+        Principal {
+            actor: Actor::human(ADMIN_ACTOR_ID),
+            scope: Scope::Admin,
+        }
+    }
 }
 
 /// The command handler, with the store, the policies and the clock it uses.
@@ -146,84 +154,13 @@ impl std::fmt::Debug for App {
 }
 
 impl App {
-    /// Start up: load and check every policy and fixture (failing fast,
-    /// before the database is touched), open the database, then register
-    /// the dev workers and issue the dev tokens that are not there yet.
+    /// Start up: load and check every policy (failing fast, before the
+    /// database is touched), then open the database. Workers are registered
+    /// through the registry commands, with the admin token.
     pub async fn open(config: &Config, clock: Arc<dyn Clock>) -> Result<App, StartError> {
         let policies = PolicySet::load_dir(&config.policies)?;
-        let workers = config.workers.as_ref().map(load_workers).transpose()?;
-        let tokens = config.tokens.as_ref().map(load_dev_tokens).transpose()?;
         let store = Store::open(&config.database).await?;
-        let app = App::new(store, policies, clock);
-        app.seed_workers(&workers.unwrap_or_default()).await?;
-        app.seed_tokens(&tokens.unwrap_or_default()).await?;
-        Ok(app)
-    }
-
-    /// Register each worker that is not registered yet, as System: the dev
-    /// fixture at startup, and tests. A worker already registered is left as
-    /// it is, so a restart never undoes a change made since (a disable, new
-    /// capabilities). Day 2's registry commands are the real way in.
-    pub async fn seed_workers(&self, workers: &[NewWorker]) -> Result<(), StoreError> {
-        for new in workers {
-            if self.store.worker(&new.id).await?.is_some() {
-                continue;
-            }
-            let event = self.system_event(EventKind::WorkerRegistered {
-                worker: new.clone(),
-            });
-            match self
-                .store
-                .append_worker(&new.id, None, vec![event], None)
-                .await
-            {
-                // Another server on the same database registered it first.
-                Ok(_)
-                | Err(StoreError::WorkerExists { .. } | StoreError::WorkerConflict { .. }) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    }
-
-    /// Issue each dev token that is not issued yet to its worker, as System,
-    /// through a `worker_token_rotated` event.
-    async fn seed_tokens(&self, tokens: &[DevToken]) -> Result<(), StartError> {
-        for dev in tokens {
-            let hash = hash_token(&dev.token);
-            match self.store.token(&hash).await? {
-                Some(stored) if stored.owner == TokenOwner::Worker(dev.worker.clone()) => continue,
-                Some(_) => {
-                    return Err(StartError::Seed(format!(
-                        "the token for {} is already issued to someone else",
-                        dev.worker
-                    )));
-                }
-                None => {}
-            }
-            let Some(worker) = self.store.worker(&dev.worker).await? else {
-                return Err(StartError::Seed(format!(
-                    "a token is listed for {}, which is not registered",
-                    dev.worker
-                )));
-            };
-            let event = self.system_event(EventKind::WorkerTokenRotated {
-                token: TokenId(Ulid::generate()),
-            });
-            self.store
-                .append_worker(&worker.id, Some(&worker), vec![event], Some(&hash))
-                .await?;
-        }
-        Ok(())
-    }
-
-    fn system_event(&self, kind: EventKind) -> NewEvent {
-        NewEvent {
-            id: Ulid::generate(),
-            at: self.clock.now(),
-            actor: Actor::System,
-            kind,
-        }
+        Ok(App::new(store, policies, clock))
     }
 
     /// Issue the bootstrap admin token if the board has no admin token yet.
@@ -249,10 +186,7 @@ impl App {
             return Ok(None);
         };
         Ok(match stored.owner {
-            TokenOwner::Admin => Some(Principal {
-                actor: Actor::human(ADMIN_ACTOR_ID),
-                scope: Scope::Admin,
-            }),
+            TokenOwner::Admin => Some(Principal::admin()),
             TokenOwner::Worker(id) => self.store.worker(&id).await?.map(|worker| Principal {
                 actor: worker.actor(),
                 scope: match worker.kind {
@@ -318,7 +252,10 @@ impl App {
                 .await
             {
                 Err(HandleError::Store(
-                    StoreError::VersionConflict { .. } | StoreError::LeaseTaken { .. },
+                    StoreError::VersionConflict { .. }
+                    | StoreError::LeaseTaken { .. }
+                    | StoreError::WorkerConflict { .. }
+                    | StoreError::WorkerExists { .. },
                 )) if attempt < MAX_ATTEMPTS => attempt += 1,
                 outcome => return outcome,
             }
@@ -338,9 +275,15 @@ impl App {
         // names the task the command names, if any.
         if let Err(denial) = check_scope(scope, &command) {
             let refusal = Refusal::Policy(denial);
+            if command.is_registry() {
+                return self.refuse_worker(&actor, &command, refusal, now).await;
+            }
             return self
                 .refuse(command.task_id(), None, &actor, &command, refusal, now)
                 .await;
+        }
+        if command.is_registry() {
+            return self.handle_registry(actor, command, now).await;
         }
 
         // 1. The task the command acts on.
@@ -376,9 +319,14 @@ impl App {
             Some(id) => self.store.worker(id).await?,
             None => None,
         };
-        if let Decision::Deny(denial) =
-            authorize(&command, &actor, task.as_ref(), policy, worker.as_ref())
-        {
+        if let Decision::Deny(denial) = authorize_as(
+            &command,
+            &actor,
+            scope,
+            task.as_ref(),
+            policy,
+            worker.as_ref(),
+        ) {
             // A refused create names no task: none was made. Nor does a
             // refused claim of the next task: the actor did not pick that
             // task, so its history should not fill with their refusals.
@@ -402,7 +350,14 @@ impl App {
 
         // 3. What the command does to the task.
         let ctx = self
-            .context(&actor, &command, task.as_ref(), policy, now)
+            .context(
+                &actor,
+                &command,
+                task.as_ref(),
+                worker.as_ref(),
+                policy,
+                now,
+            )
             .await?;
         let kinds = match decide(&command, task.as_ref(), &ctx) {
             Ok(kinds) => kinds,
@@ -534,6 +489,7 @@ impl App {
         actor: &Actor,
         command: &Command,
         task: Option<&Task>,
+        worker: Option<&Worker>,
         policy: &Policy,
         now: OffsetDateTime,
     ) -> Result<Ctx, StoreError> {
@@ -543,6 +499,9 @@ impl App {
             LeaseId(Ulid::generate()),
             policy.type_policy(),
         );
+        // Claims and results record the version the registry holds for the
+        // worker, as its last report left it.
+        ctx.worker_version = worker.map(|w| w.version.clone());
         if let Command::Create(new) = command {
             ctx.deps_met = self.deps_done(&new.deps).await?;
         }
@@ -586,6 +545,161 @@ impl App {
             .pop()
             .expect("append returns the event it wrote");
         Ok(Outcome::Refused { refusal, event })
+    }
+
+    /// Run a registry command: admin scope only (checked before this), its
+    /// capabilities known task types, then `decide_worker` and one append to
+    /// the worker's stream. A register or a rotate issues a token, kept as a
+    /// hash and returned once.
+    async fn handle_registry(
+        &self,
+        actor: Actor,
+        command: Command,
+        now: OffsetDateTime,
+    ) -> Result<Outcome, HandleError> {
+        let id = command
+            .worker_id()
+            .expect("a registry command names a worker")
+            .clone();
+        let current = self.store.worker(&id).await?;
+
+        // A capability is a task type the board knows.
+        let capabilities = match &command {
+            Command::RegisterWorker(new) => Some(&new.capabilities),
+            Command::ChangeCapabilities { capabilities, .. } => Some(capabilities),
+            _ => None,
+        };
+        if let Some(unknown) = capabilities
+            .into_iter()
+            .flatten()
+            .find(|c| self.policies.get(c).is_none())
+        {
+            let refusal = Refusal::Policy(Denial::unknown_task_type(unknown));
+            return self.refuse_worker(&actor, &command, refusal, now).await;
+        }
+
+        let token = NewToken::generate();
+        let kinds = match decide_worker(&command, current.as_ref(), TokenId(Ulid::generate())) {
+            Ok(kinds) => kinds,
+            Err(rejection) => {
+                let refusal = Refusal::State(rejection);
+                return self.refuse_worker(&actor, &command, refusal, now).await;
+            }
+        };
+        let issues = kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::WorkerTokenRotated { .. }));
+        let events = kinds
+            .into_iter()
+            .map(|kind| NewEvent {
+                id: Ulid::generate(),
+                at: now,
+                actor: actor.clone(),
+                kind,
+            })
+            .collect();
+        let hash = issues.then_some(token.hash.as_str());
+        let AppendedWorker {
+            events,
+            worker,
+            released,
+        } = self
+            .store
+            .append_worker(&id, current.as_ref(), events, hash, Ulid::generate)
+            .await?;
+        Ok(Outcome::WorkerAccepted {
+            events,
+            worker: worker.expect("an accepted registry command leaves a worker"),
+            released,
+            token: issues.then_some(token.secret),
+        })
+    }
+
+    /// Record a refused registry command on the worker's stream.
+    async fn refuse_worker(
+        &self,
+        actor: &Actor,
+        command: &Command,
+        refusal: Refusal,
+        now: OffsetDateTime,
+    ) -> Result<Outcome, HandleError> {
+        let id = command
+            .worker_id()
+            .expect("a registry command names a worker");
+        let current = self.store.worker(id).await?;
+        let event = NewEvent {
+            id: Ulid::generate(),
+            at: now,
+            actor: actor.clone(),
+            kind: refusal.to_event(command),
+        };
+        let mut appended = self
+            .store
+            .append_worker(id, current.as_ref(), vec![event], None, Ulid::generate)
+            .await?;
+        let event = appended
+            .events
+            .pop()
+            .expect("append returns the event it wrote");
+        Ok(Outcome::Refused { refusal, event })
+    }
+
+    /// A worker reports the version it runs, on a claim or a heartbeat. A
+    /// version that differs from the registry's writes
+    /// `worker_version_changed` first, and the principal returned acts at
+    /// the new version. A caller with no worker record is returned as it is.
+    pub async fn report_version(
+        &self,
+        principal: Principal,
+        version: &str,
+    ) -> Result<Principal, HandleError> {
+        let Some(id) = principal.actor.worker().cloned() else {
+            return Ok(principal);
+        };
+        let mut attempt = 1;
+        loop {
+            match self.change_version(&id, &principal.actor, version).await {
+                Err(StoreError::WorkerConflict { .. }) if attempt < MAX_ATTEMPTS => attempt += 1,
+                Err(err) => return Err(err.into()),
+                Ok(Some(worker)) => {
+                    return Ok(Principal {
+                        actor: worker.actor(),
+                        scope: principal.scope,
+                    });
+                }
+                Ok(None) => return Ok(principal),
+            }
+        }
+    }
+
+    /// Write `worker_version_changed` if the version differs. Returns the
+    /// worker after it, or `None` if nothing changed.
+    async fn change_version(
+        &self,
+        id: &WorkerId,
+        actor: &Actor,
+        version: &str,
+    ) -> Result<Option<Worker>, StoreError> {
+        let Some(worker) = self.store.worker(id).await? else {
+            return Ok(None);
+        };
+        if worker.version == version {
+            return Ok(None);
+        }
+        let event = NewEvent {
+            id: Ulid::generate(),
+            at: self.clock.now(),
+            actor: actor.clone(),
+            kind: EventKind::WorkerVersionChanged {
+                from: worker.version.clone(),
+                to: version.to_owned(),
+            },
+        };
+        let appended = self
+            .store
+            .append_worker(id, Some(&worker), vec![event], None, Ulid::generate)
+            .await?;
+        Ok(appended.worker)
     }
 }
 

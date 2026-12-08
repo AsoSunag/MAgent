@@ -12,10 +12,8 @@
 
 mod authorize;
 mod policy;
-mod workers;
 
-pub use authorize::{Decision, Denial, DenyRule, Scope, authorize, check_scope};
+pub use authorize::{Decision, Denial, DenyRule, Scope, authorize, authorize_as, check_scope};
 pub use policy::{
     ClaimRule, CreateRule, LoadError, MAX_LEASE_SECONDS, Policy, PolicyError, PolicySet, Schema,
 };
-pub use workers::{WorkersError, load_workers, parse_workers};

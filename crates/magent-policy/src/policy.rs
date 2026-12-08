@@ -22,9 +22,9 @@ pub struct Policy {
     output_schema: Option<Schema>,
 }
 
-/// Who may create a task of the type. Update and cancel follow the same
-/// rule: whoever may create a task may change or withdraw it before a
-/// worker claims it.
+/// Who may create a task of the type. Update and cancel do not follow it:
+/// since week 2 (change B) only the task's creator, or an admin, may change
+/// or withdraw a task.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateRule {
@@ -133,11 +133,17 @@ impl Policy {
         if file.claim.kinds.is_empty() {
             return Err("claim.kinds: must name at least one actor kind".to_owned());
         }
-        // decide() hands a lease only to an agent's worker, so any other
-        // kind here could never claim: say so now rather than at claim time.
-        if let Some(kind) = file.claim.kinds.iter().find(|k| **k != ActorKind::Agent) {
+        // decide() hands a lease only to an actor with a worker record: an
+        // agent, or a person acting through a human or copilot worker (week 2
+        // change A). Any other kind here could never claim: say so now.
+        if let Some(kind) = file
+            .claim
+            .kinds
+            .iter()
+            .find(|k| !matches!(k, ActorKind::Agent | ActorKind::Human))
+        {
             return Err(format!(
-                "claim.kinds: only agent actors can claim, found {}",
+                "claim.kinds: only agents and humans can claim, found {}",
                 kind.as_str()
             ));
         }

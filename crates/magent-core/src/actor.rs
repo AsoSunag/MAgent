@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{TaskId, WorkerId};
 
+/// The id of the person an admin token acts as. Reserved: no human or
+/// copilot worker may have it as owner.
+pub const ADMIN_ID: &str = "admin";
+
 /// Who issued a command or wrote an event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -67,6 +71,18 @@ impl Actor {
             Actor::Connector { .. } => ActorKind::Connector,
             Actor::Pipeline { .. } => ActorKind::Pipeline,
             Actor::System => ActorKind::System,
+        }
+    }
+
+    /// Whether two actors are the same principal, whatever they act through:
+    /// a person by their id (any of their worker records), an agent by its
+    /// worker (any version), the rest by their whole value. Change B uses
+    /// it to recognise a task's creator.
+    pub fn same_principal(&self, other: &Actor) -> bool {
+        match (self, other) {
+            (Actor::Human { id: a, .. }, Actor::Human { id: b, .. }) => a == b,
+            (Actor::Agent { worker: a, .. }, Actor::Agent { worker: b, .. }) => a == b,
+            (a, b) => a == b,
         }
     }
 

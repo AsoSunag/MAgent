@@ -19,6 +19,7 @@ expression: "event(n as u64 + 1, kind)"
     "result": {
       "markdown": "# v1.3"
     },
-    "autonomy": "L2"
+    "autonomy": "L2",
+    "worker_version": "1.4.0"
   }
 }
