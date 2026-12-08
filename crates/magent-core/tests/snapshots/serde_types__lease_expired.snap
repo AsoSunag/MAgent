@@ -1,0 +1,21 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: "event(n as u64 + 1, kind)"
+---
+{
+  "seq": 8,
+  "id": "01M9AE35M000000000000009RR",
+  "task_id": "01M9AE35M00000000000000001",
+  "version": 8,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "human",
+    "id": "gautier"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "lease_expired",
+    "lease": "01M9AE35M000000000000000Z9",
+    "last_heartbeat": "2026-12-08T09:01:00Z"
+  }
+}

@@ -1,0 +1,156 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::actor::Actor;
+use crate::ids::{TaskId, WorkerId};
+
+/// Where a task is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    /// Waiting on deps. Nothing leaves this state until week 3 adds
+    /// `task_unblocked`; cancel still works.
+    Blocked,
+    Queued,
+    Claimed,
+    InProgress,
+    AwaitingApproval,
+    Done,
+    Cancelled,
+}
+
+impl TaskState {
+    pub const ALL: [TaskState; 7] = [
+        TaskState::Blocked,
+        TaskState::Queued,
+        TaskState::Claimed,
+        TaskState::InProgress,
+        TaskState::AwaitingApproval,
+        TaskState::Done,
+        TaskState::Cancelled,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskState::Blocked => "blocked",
+            TaskState::Queued => "queued",
+            TaskState::Claimed => "claimed",
+            TaskState::InProgress => "in_progress",
+            TaskState::AwaitingApproval => "awaiting_approval",
+            TaskState::Done => "done",
+            TaskState::Cancelled => "cancelled",
+        }
+    }
+
+    /// A worker holds a live lease on the task.
+    pub fn is_held(self) -> bool {
+        matches!(self, TaskState::Claimed | TaskState::InProgress)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, TaskState::Done | TaskState::Cancelled)
+    }
+}
+
+impl fmt::Display for TaskState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How much a task type may do without a human: L0 to L2 wait for approval
+/// after submit, L3 and L4 go straight to done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Autonomy {
+    L0,
+    L1,
+    L2,
+    L3,
+    L4,
+}
+
+impl Autonomy {
+    pub fn requires_approval(self) -> bool {
+        self <= Autonomy::L2
+    }
+}
+
+/// Where a task came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    /// The system that created it, such as `cli`, `github` or `pipeline`.
+    pub system: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl Source {
+    pub fn system(system: impl Into<String>) -> Self {
+        Self {
+            system: system.into(),
+            external_id: None,
+            url: None,
+        }
+    }
+}
+
+/// The projection of one task: the fold of its events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: TaskId,
+    /// Names a file in `policies/`.
+    pub task_type: String,
+    pub title: String,
+    /// Checked against the type's `input_schema` by the policy crate.
+    pub inputs: Value,
+    pub deps: Vec<TaskId>,
+    pub parent: Option<TaskId>,
+    pub state: TaskState,
+    pub priority: i32,
+    pub source: Source,
+    pub idempotency_key: Option<String>,
+    pub created_by: Actor,
+    /// Set while claimed or in progress.
+    pub holder: Option<WorkerId>,
+    /// Number of events that changed this task; the first is version 1.
+    pub version: u64,
+}
+
+/// The body of a create command, and the payload of `task_created`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewTask {
+    pub task_type: String,
+    pub title: String,
+    #[serde(default)]
+    pub inputs: Value,
+    #[serde(default)]
+    pub deps: Vec<TaskId>,
+    #[serde(default)]
+    pub parent: Option<TaskId>,
+    #[serde(default)]
+    pub priority: i32,
+    pub source: Source,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// The fields an update may change. Absent fields stay as they are.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TaskPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+}
+
+impl TaskPatch {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none() && self.inputs.is_none() && self.priority.is_none()
+    }
+}

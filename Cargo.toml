@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Pin minor versions here; crates take them with `workspace = true`.
+# Internal crates (magent-core and the rest) are added here as path
+# dependencies once a crate first uses another; dependencies point one way:
+# core <- policy, store <- server <- cli.
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+time = { version = "0.3.44", features = ["serde", "formatting", "parsing", "macros"] }
+ulid = { version = "3.0", features = ["serde"] }
+
+# dev
+insta = { version = "1.49", features = ["json"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Every default clippy lint is an error, locally and in CI.
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }

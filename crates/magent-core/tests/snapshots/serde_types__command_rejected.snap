@@ -1,0 +1,29 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: "event(n as u64 + 1, kind)"
+---
+{
+  "seq": 10,
+  "id": "01M9AE35M000000000000009RT",
+  "task_id": "01M9AE35M00000000000000001",
+  "version": null,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "human",
+    "id": "gautier"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "command_rejected",
+    "command": {
+      "type": "update",
+      "id": "01M9AE35M00000000000000001",
+      "expected_version": 1,
+      "patch": {
+        "priority": 2
+      }
+    },
+    "rule": "version_conflict",
+    "reason": "expected version 1, task is at 2"
+  }
+}
