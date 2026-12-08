@@ -24,6 +24,19 @@ pub enum ActorKind {
     System,
 }
 
+impl ActorKind {
+    /// The name policies use, as in `kinds: [human, agent]`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActorKind::Human => "human",
+            ActorKind::Agent => "agent",
+            ActorKind::Connector => "connector",
+            ActorKind::Pipeline => "pipeline",
+            ActorKind::System => "system",
+        }
+    }
+}
+
 impl Actor {
     pub fn kind(&self) -> ActorKind {
         match self {

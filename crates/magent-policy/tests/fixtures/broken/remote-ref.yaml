@@ -1,0 +1,9 @@
+type: remote-ref
+autonomy: L2
+create:
+  kinds: [human]
+claim:
+  kinds: [agent]
+lease_seconds: 60
+input_schema:
+  $ref: "https://example.com/inputs.json"

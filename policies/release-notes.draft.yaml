@@ -1,0 +1,19 @@
+# One file per task type; the file name (less .yaml) must equal `type`.
+# Read and checked at startup: an unknown key, a bad value or a schema that
+# does not compile stops the server with this file's name and the reason.
+type: release-notes.draft
+autonomy: L2                # L0 to L2 wait for approval after submit; L3 and L4 go to done
+create:
+  kinds: [human, pipeline, connector]   # also who may update or cancel before a claim
+claim:
+  kinds: [agent]
+  workers: [release-notes-agent]        # leave out to allow any worker with the capability
+lease_seconds: 300
+input_schema:               # JSON Schema, compiled at startup
+  type: object
+  required: [range]
+  properties:
+    range: { type: string, pattern: '^v[0-9.]+\.\.v[0-9.]+$' }   # single quotes: no YAML escapes
+output_schema:              # checked on submit
+  type: object
+  required: [markdown]

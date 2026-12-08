@@ -1,0 +1,9 @@
+type: bad-autonomy
+autonomy: L9
+create:
+  kinds: [human]
+claim:
+  kinds: [agent]
+lease_seconds: 60
+input_schema:
+  type: object
