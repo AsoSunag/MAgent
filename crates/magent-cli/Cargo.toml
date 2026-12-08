@@ -4,13 +4,30 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "The `board` binary: the server (`board serve`), an HTTP client for the task API, and `board replay`."
 
 [[bin]]
 name = "board"
 path = "src/main.rs"
 
 [dependencies]
-# Added with the first code that uses it: magent-server for `board serve` (Day 6).
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+magent-core.workspace = true
+magent-server.workspace = true
+magent-store.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "time"] }
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

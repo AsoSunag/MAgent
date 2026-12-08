@@ -1,5 +1,52 @@
-//! The `board` binary: an HTTP client for the task API. Commands arrive on Day 6 (T6.1).
+//! The `board` binary.
+//!
+//! `board serve` runs the board: the HTTP API and the lease sweeper on one
+//! SQLite file. `board replay` checks or rebuilds that file's projection.
+//! Every other command is a client of the HTTP API and nothing more: it goes
+//! through the same routes, tokens and policy checks as any worker, so the
+//! CLI can do nothing a `curl` could not.
 
-fn main() {
-    println!("board {}: no commands yet", env!("CARGO_PKG_VERSION"));
+mod args;
+mod client;
+mod output;
+mod replay;
+mod serve;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+
+use crate::args::{Cli, Top};
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("error: could not start the async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli)) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    match cli.command {
+        Top::Serve(args) => serve::serve(args).await,
+        Top::Replay(args) => replay::replay(args).await,
+        Top::Task(args) => client::task(args).await,
+        Top::Claim(args) => client::claim(args).await,
+        Top::Heartbeat(args) => client::heartbeat(args).await,
+        Top::Release(args) => client::release(args).await,
+        Top::Submit(args) => client::submit(args).await,
+    }
 }
