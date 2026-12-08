@@ -4,7 +4,9 @@
 //! encoding the same task twice gives the same text. That is what lets
 //! `check_projection` compare rows as stored.
 
-use magent_core::{Event, LeaseId, LiveLease, Task, TaskId, TaskState, WorkerId};
+use magent_core::{
+    Event, LeaseId, LiveLease, Task, TaskId, TaskState, Worker, WorkerId, WorkerStatus,
+};
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -229,5 +231,54 @@ impl LeaseRow {
                 last_heartbeat: self.last_heartbeat_ns.map(time_from_ns).transpose()?,
             },
         ))
+    }
+}
+
+/// One row of `workers`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct WorkerRow {
+    pub id: String,
+    pub kind: String,
+    pub owner: String,
+    pub capabilities: String,
+    pub version: String,
+    pub status: String,
+}
+
+impl From<&Worker> for WorkerRow {
+    fn from(worker: &Worker) -> Self {
+        WorkerRow {
+            id: worker.id.to_string(),
+            kind: worker.kind.clone(),
+            owner: worker.owner.clone(),
+            capabilities: json(&worker.capabilities),
+            version: worker.version.clone(),
+            status: worker.status.as_str().to_owned(),
+        }
+    }
+}
+
+impl TryFrom<WorkerRow> for Worker {
+    type Error = StoreError;
+
+    fn try_from(row: WorkerRow) -> Result<Self, StoreError> {
+        let status = match row.status.as_str() {
+            "active" => WorkerStatus::Active,
+            "disabled" => WorkerStatus::Disabled,
+            other => {
+                return Err(StoreError::corrupt(
+                    "workers",
+                    format!("status: unknown value {other:?}"),
+                ));
+            }
+        };
+        Ok(Worker {
+            capabilities: from_json("workers", "capabilities", &row.capabilities)?,
+            id: WorkerId(row.id),
+            kind: row.kind,
+            owner: row.owner,
+            version: row.version,
+            status,
+        })
     }
 }

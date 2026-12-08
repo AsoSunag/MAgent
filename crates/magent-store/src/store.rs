@@ -2,7 +2,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use magent_core::{
-    Actor, EVENT_SCHEMA_VERSION, Event, EventKind, LeaseId, LiveLease, Task, TaskId, apply,
+    Actor, EVENT_SCHEMA_VERSION, Event, EventKind, LeaseId, LiveLease, Task, TaskId, Worker,
+    WorkerId, apply,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Sqlite, SqlitePool, Transaction};
@@ -10,7 +11,7 @@ use time::OffsetDateTime;
 use ulid::Ulid;
 
 use crate::error::{StoreError, unique_violation};
-use crate::rows::{EventInsert, EventRow, LeaseRow, TaskRow, time_to_ns, version_to_db};
+use crate::rows::{EventInsert, EventRow, LeaseRow, TaskRow, WorkerRow, time_to_ns, version_to_db};
 
 /// An event the caller decided on, before the store gives it a sequence
 /// number and a version.
@@ -270,6 +271,45 @@ impl Store {
         .map(LeaseRow::decode)
         .transpose()?
         .map(|(_, lease)| lease))
+    }
+
+    /// Insert or replace workers, in one transaction. Used to seed the
+    /// table from the dev fixture until D5 adds the registry; workers not
+    /// in the list are left as they are.
+    pub async fn upsert_workers(&self, workers: &[Worker]) -> Result<(), StoreError> {
+        let mut tx = self.write.begin_with("BEGIN IMMEDIATE").await?;
+        for worker in workers {
+            let row = WorkerRow::from(worker);
+            sqlx::query(
+                "INSERT INTO workers (id, kind, owner, capabilities, version, status) \
+                 VALUES (?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, owner = excluded.owner, \
+                 capabilities = excluded.capabilities, version = excluded.version, \
+                 status = excluded.status",
+            )
+            .bind(&row.id)
+            .bind(&row.kind)
+            .bind(&row.owner)
+            .bind(&row.capabilities)
+            .bind(&row.version)
+            .bind(&row.status)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// A registered worker by id.
+    pub async fn worker(&self, id: &WorkerId) -> Result<Option<Worker>, StoreError> {
+        sqlx::query_as::<_, WorkerRow>(
+            "SELECT id, kind, owner, capabilities, version, status FROM workers WHERE id = ?",
+        )
+        .bind(id.as_str())
+        .fetch_optional(&self.read)
+        .await?
+        .map(Worker::try_from)
+        .transpose()
     }
 
     pub(crate) fn write_pool(&self) -> &SqlitePool {

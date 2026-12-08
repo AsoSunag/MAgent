@@ -1,0 +1,9 @@
+type: zero-lease
+autonomy: L2
+create:
+  kinds: [human]
+claim:
+  kinds: [agent]
+lease_seconds: 0
+input_schema:
+  type: object

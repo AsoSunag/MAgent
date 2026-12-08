@@ -1,0 +1,8 @@
+type: missing-lease
+autonomy: L2
+create:
+  kinds: [human]
+claim:
+  kinds: [agent]
+input_schema:
+  type: object

@@ -1,0 +1,10 @@
+type: empty-workers
+autonomy: L2
+create:
+  kinds: [human]
+claim:
+  kinds: [agent]
+  workers: []
+lease_seconds: 60
+input_schema:
+  type: object

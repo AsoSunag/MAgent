@@ -1,3 +1,21 @@
-//! YAML policy loader, input schemas and `authorize()`.
+//! YAML policy loader, input schemas and [`authorize`].
 //!
-//! Depends only on `magent-core`. Filled in on Day 3 (T3.1, T3.2).
+//! One YAML file per task type under `policies/` says who may create the
+//! type, who may claim it, how long a claim lasts, its autonomy level and the
+//! JSON Schemas its inputs and results must meet. [`PolicySet::load_dir`]
+//! reads and checks them all at startup, compiling each schema once, and
+//! fails with every broken file and the reason. [`authorize`] then answers,
+//! for one command, whether the actor may do it at all; `magent_core::decide`
+//! answers whether the task's state allows it.
+//!
+//! Depends only on `magent-core`: no storage, no HTTP.
+
+mod authorize;
+mod policy;
+mod workers;
+
+pub use authorize::{Decision, Denial, DenyRule, authorize};
+pub use policy::{
+    ClaimRule, CreateRule, LoadError, MAX_LEASE_SECONDS, Policy, PolicyError, PolicySet, Schema,
+};
+pub use workers::{WorkersError, load_workers, parse_workers};

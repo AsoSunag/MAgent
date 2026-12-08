@@ -1,0 +1,343 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use magent_core::{ActorKind, Autonomy, TypePolicy, WorkerId};
+use serde::Deserialize;
+use serde_json::Value;
+
+/// The longest claim a policy may set, one day. A worker that needs longer
+/// heartbeats.
+pub const MAX_LEASE_SECONDS: i64 = 86_400;
+
+/// One task type's policy, checked and with its schemas compiled.
+#[derive(Debug)]
+pub struct Policy {
+    task_type: String,
+    autonomy: Autonomy,
+    create: CreateRule,
+    claim: ClaimRule,
+    lease_seconds: i64,
+    input_schema: Schema,
+    output_schema: Option<Schema>,
+}
+
+/// Who may create a task of the type. Update and cancel follow the same
+/// rule: whoever may create a task may change or withdraw it before a
+/// worker claims it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRule {
+    pub kinds: Vec<ActorKind>,
+}
+
+/// Who may claim a task of the type, and so hold its lease.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimRule {
+    pub kinds: Vec<ActorKind>,
+    /// The workers allowed to claim. Absent means any worker whose
+    /// capabilities list the type.
+    #[serde(default)]
+    pub workers: Option<Vec<WorkerId>>,
+}
+
+/// A JSON Schema from a policy file, compiled once at load.
+pub struct Schema {
+    source: Value,
+    validator: jsonschema::Validator,
+}
+
+impl fmt::Debug for Schema {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Schema").field(&self.source).finish()
+    }
+}
+
+impl Schema {
+    /// Compile a schema. The schema itself is checked against its
+    /// meta-schema; with no HTTP or file resolver built in, a remote `$ref`
+    /// fails here instead of being fetched.
+    pub fn compile(source: Value) -> Result<Self, String> {
+        if !source.is_object() {
+            return Err("must be a mapping (a JSON Schema object)".to_owned());
+        }
+        let validator = jsonschema::validator_for(&source).map_err(|e| e.to_string())?;
+        Ok(Schema { source, validator })
+    }
+
+    pub fn source(&self) -> &Value {
+        &self.source
+    }
+
+    /// Check a value. On failure, the reason lists up to three problems, each
+    /// with its JSON pointer (empty for the root).
+    pub fn check(&self, value: &Value) -> Result<(), String> {
+        const SHOWN: usize = 3;
+        let problems: Vec<String> = self
+            .validator
+            .iter_errors(value)
+            .map(|e| {
+                let path = e.instance_path().to_string();
+                if path.is_empty() {
+                    e.to_string()
+                } else {
+                    format!("{path}: {e}")
+                }
+            })
+            .collect();
+        match problems.len() {
+            0 => Ok(()),
+            n if n <= SHOWN => Err(problems.join("; ")),
+            n => Err(format!(
+                "{}; and {} more",
+                problems[..SHOWN].join("; "),
+                n - SHOWN
+            )),
+        }
+    }
+}
+
+/// The file as written, before checks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyFile {
+    #[serde(rename = "type")]
+    task_type: String,
+    autonomy: Autonomy,
+    create: CreateRule,
+    claim: ClaimRule,
+    lease_seconds: i64,
+    input_schema: Value,
+    #[serde(default)]
+    output_schema: Option<Value>,
+}
+
+impl Policy {
+    /// Parse and check one policy file's text. The reason names the key at
+    /// fault.
+    pub fn from_yaml(text: &str) -> Result<Policy, String> {
+        let file: PolicyFile = serde_saphyr::from_str(text).map_err(|e| e.to_string())?;
+        if file.task_type.trim().is_empty() {
+            return Err("type: must not be empty".to_owned());
+        }
+        if !(1..=MAX_LEASE_SECONDS).contains(&file.lease_seconds) {
+            return Err(format!(
+                "lease_seconds: must be between 1 and {MAX_LEASE_SECONDS}, got {}",
+                file.lease_seconds
+            ));
+        }
+        if file.create.kinds.is_empty() {
+            return Err("create.kinds: must name at least one actor kind".to_owned());
+        }
+        if file.claim.kinds.is_empty() {
+            return Err("claim.kinds: must name at least one actor kind".to_owned());
+        }
+        // decide() hands a lease only to an agent's worker, so any other
+        // kind here could never claim: say so now rather than at claim time.
+        if let Some(kind) = file.claim.kinds.iter().find(|k| **k != ActorKind::Agent) {
+            return Err(format!(
+                "claim.kinds: only agent actors can claim, found {}",
+                kind_name(*kind)
+            ));
+        }
+        if file.claim.workers.as_ref().is_some_and(Vec::is_empty) {
+            return Err(
+                "claim.workers: must name at least one worker, or be left out to allow any capable worker"
+                    .to_owned(),
+            );
+        }
+        let input_schema =
+            Schema::compile(file.input_schema).map_err(|e| format!("input_schema: {e}"))?;
+        let output_schema = file
+            .output_schema
+            .map(Schema::compile)
+            .transpose()
+            .map_err(|e| format!("output_schema: {e}"))?;
+        Ok(Policy {
+            task_type: file.task_type,
+            autonomy: file.autonomy,
+            create: file.create,
+            claim: file.claim,
+            lease_seconds: file.lease_seconds,
+            input_schema,
+            output_schema,
+        })
+    }
+
+    pub fn task_type(&self) -> &str {
+        &self.task_type
+    }
+
+    pub fn autonomy(&self) -> Autonomy {
+        self.autonomy
+    }
+
+    pub fn create(&self) -> &CreateRule {
+        &self.create
+    }
+
+    pub fn claim(&self) -> &ClaimRule {
+        &self.claim
+    }
+
+    pub fn lease_seconds(&self) -> i64 {
+        self.lease_seconds
+    }
+
+    pub fn input_schema(&self) -> &Schema {
+        &self.input_schema
+    }
+
+    pub fn output_schema(&self) -> Option<&Schema> {
+        self.output_schema.as_ref()
+    }
+
+    /// The values `magent_core::decide` takes from the policy.
+    pub fn type_policy(&self) -> TypePolicy {
+        TypePolicy {
+            lease_seconds: self.lease_seconds,
+            autonomy: self.autonomy,
+        }
+    }
+}
+
+fn kind_name(kind: ActorKind) -> &'static str {
+    match kind {
+        ActorKind::Human => "human",
+        ActorKind::Agent => "agent",
+        ActorKind::Connector => "connector",
+        ActorKind::Pipeline => "pipeline",
+        ActorKind::System => "system",
+    }
+}
+
+/// One file that failed to load, and why.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{}: {reason}", file.display())]
+pub struct PolicyError {
+    pub file: PathBuf,
+    pub reason: String,
+}
+
+/// Every file that failed to load. Startup stops on it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub struct LoadError {
+    pub errors: Vec<PolicyError>,
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "policies failed to load:")?;
+        for error in &self.errors {
+            write!(f, "\n  {error}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Every task type's policy, by type name.
+#[derive(Debug, Default)]
+pub struct PolicySet {
+    policies: BTreeMap<String, Policy>,
+}
+
+impl PolicySet {
+    /// Load every `*.yaml` (or `*.yml`) file in `dir`, one per task type.
+    /// A file's name, less the extension, must equal its `type`, so
+    /// `policies/release-notes.draft.yaml` holds `type: release-notes.draft`.
+    ///
+    /// Fails with every broken file, not only the first, and also when the
+    /// directory holds no policy at all.
+    pub fn load_dir(dir: impl AsRef<Path>) -> Result<PolicySet, LoadError> {
+        let dir = dir.as_ref();
+        let fail = |file: &Path, reason: String| LoadError {
+            errors: vec![PolicyError {
+                file: file.to_owned(),
+                reason,
+            }],
+        };
+        let entries = std::fs::read_dir(dir).map_err(|e| fail(dir, e.to_string()))?;
+        let mut files = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(|e| fail(dir, e.to_string()))?.path();
+            let is_yaml = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == "yaml" || e == "yml");
+            if is_yaml && path.is_file() {
+                files.push(path);
+            }
+        }
+        if files.is_empty() {
+            return Err(fail(dir, "no policy files (*.yaml) found".to_owned()));
+        }
+        files.sort();
+
+        let mut set = PolicySet::default();
+        let mut errors = Vec::new();
+        for file in files {
+            match load_file(&file) {
+                Ok(policy) => match set.policies.get(policy.task_type()) {
+                    Some(_) => errors.push(PolicyError {
+                        file,
+                        reason: format!("type {} is defined twice", policy.task_type()),
+                    }),
+                    None => {
+                        set.policies.insert(policy.task_type.clone(), policy);
+                    }
+                },
+                Err(reason) => errors.push(PolicyError { file, reason }),
+            }
+        }
+        if errors.is_empty() {
+            Ok(set)
+        } else {
+            Err(LoadError { errors })
+        }
+    }
+
+    /// A set from policies already built, for tests and tools.
+    pub fn from_policies(policies: impl IntoIterator<Item = Policy>) -> PolicySet {
+        PolicySet {
+            policies: policies
+                .into_iter()
+                .map(|p| (p.task_type.clone(), p))
+                .collect(),
+        }
+    }
+
+    pub fn get(&self, task_type: &str) -> Option<&Policy> {
+        self.policies.get(task_type)
+    }
+
+    /// The task types, in name order.
+    pub fn task_types(&self) -> impl Iterator<Item = &str> {
+        self.policies.keys().map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.policies.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.policies.is_empty()
+    }
+}
+
+fn load_file(file: &Path) -> Result<Policy, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+    let policy = Policy::from_yaml(&text)?;
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if stem != policy.task_type() {
+        return Err(format!(
+            "type {} does not match the file name; name the file {}.yaml",
+            policy.task_type(),
+            policy.task_type()
+        ));
+    }
+    Ok(policy)
+}

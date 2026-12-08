@@ -1,0 +1,12 @@
+# No claim.workers (any capable worker may claim) and no output_schema.
+type: open-claim
+autonomy: L4
+create:
+  kinds: [human, agent]
+claim:
+  kinds: [agent]
+lease_seconds: 30
+input_schema:
+  type: object
+  properties:
+    count: { type: integer, minimum: 1 }

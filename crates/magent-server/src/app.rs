@@ -1,0 +1,344 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use magent_core::{
+    Actor, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, Rejection, Task, TaskId,
+    TaskState, decide,
+};
+use magent_policy::{
+    Decision, Denial, LoadError, Policy, PolicySet, WorkersError, authorize, load_workers,
+};
+use magent_store::{Appended, NewEvent, Store, StoreError};
+use time::{Duration, OffsetDateTime};
+use ulid::Ulid;
+
+use crate::clock::Clock;
+
+/// Where the server finds its files.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// The SQLite database file, created if missing.
+    pub database: PathBuf,
+    /// The directory of policy files, one per task type.
+    pub policies: PathBuf,
+    /// The dev workers fixture that seeds the workers table, if any.
+    pub workers: Option<PathBuf>,
+}
+
+/// Why the server could not start.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error(transparent)]
+    Policies(#[from] LoadError),
+    #[error("workers fixture: {0}")]
+    Workers(#[from] WorkersError),
+    #[error("database: {0}")]
+    Store(#[from] StoreError),
+}
+
+/// A command the handler could not complete. Not a refusal: a refusal is a
+/// normal [`Outcome`] and is recorded in the log.
+#[derive(Debug, thiserror::Error)]
+pub enum HandleError {
+    /// Includes another writer getting to the task first
+    /// ([`StoreError::VersionConflict`], [`StoreError::LeaseTaken`]): the
+    /// caller may retry the command.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Why a command was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The policy does not let this actor issue the command.
+    Policy(Denial),
+    /// The task's state, version or lease does not allow the command.
+    State(Rejection),
+}
+
+impl Refusal {
+    /// The rule `command_rejected` records.
+    pub fn rule(&self) -> &str {
+        match self {
+            Refusal::Policy(denial) => denial.rule.as_str(),
+            Refusal::State(rejection) => rejection.rule(),
+        }
+    }
+
+    fn to_event(&self, command: &Command) -> EventKind {
+        match self {
+            Refusal::Policy(denial) => denial.to_event(command),
+            Refusal::State(rejection) => rejection.to_event(command),
+        }
+    }
+}
+
+/// What a command did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// The command's events were appended. `events` is empty for a heartbeat
+    /// after the first, which only moves the lease's expiry.
+    Accepted {
+        events: Vec<Event>,
+        task: Option<Task>,
+    },
+    /// The command was refused and `event` (a `command_rejected`) is the only
+    /// thing written; the task is as it was.
+    Refused { refusal: Refusal, event: Event },
+    /// A claim for the next task of a type found none queued. Nothing is
+    /// written: an empty queue is not a refusal.
+    NothingToClaim,
+}
+
+/// The command handler, with the store, the policies and the clock it uses.
+#[derive(Clone)]
+pub struct App {
+    store: Store,
+    policies: Arc<PolicySet>,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("store", &self.store)
+            .field("policies", &self.policies)
+            .finish_non_exhaustive()
+    }
+}
+
+impl App {
+    /// Start up: load and check every policy (failing fast, before the
+    /// database is touched), read the workers fixture, open the database and
+    /// seed the workers from the fixture.
+    pub async fn open(config: &Config, clock: Arc<dyn Clock>) -> Result<App, StartError> {
+        let policies = PolicySet::load_dir(&config.policies)?;
+        let workers = config.workers.as_ref().map(load_workers).transpose()?;
+        let store = Store::open(&config.database).await?;
+        if let Some(workers) = workers {
+            store.upsert_workers(&workers).await?;
+        }
+        Ok(App::new(store, policies, clock))
+    }
+
+    pub fn new(store: Store, policies: PolicySet, clock: Arc<dyn Clock>) -> App {
+        App {
+            store,
+            policies: Arc::new(policies),
+            clock,
+        }
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn policies(&self) -> &PolicySet {
+        &self.policies
+    }
+
+    /// Run one command: load its task, authorise, decide, append.
+    pub async fn handle(&self, actor: Actor, command: Command) -> Result<Outcome, HandleError> {
+        let now = self.clock.now();
+
+        // 1. The task the command acts on.
+        let (task_id, task) = match self.load_task(&command).await? {
+            Loaded::Create => (TaskId(Ulid::generate()), None),
+            Loaded::Task(task) => (task.id, Some(*task)),
+            Loaded::Missing { task_id, rejection } => {
+                let refusal = Refusal::State(rejection);
+                return self
+                    .refuse(task_id, None, &actor, &command, refusal, now)
+                    .await;
+            }
+            Loaded::NothingQueued => return Ok(Outcome::NothingToClaim),
+        };
+
+        // 2. Its type's policy, and the actor's own rights under it.
+        let task_type = match (&command, &task) {
+            (Command::Create(new), _) => new.task_type.as_str(),
+            (_, Some(task)) => task.task_type.as_str(),
+            (_, None) => unreachable!("only a create has no task here"),
+        };
+        let Some(policy) = self.policies.get(task_type) else {
+            let refusal = Refusal::Policy(Denial::unknown_task_type(task_type));
+            let id = task.as_ref().map(|t| t.id);
+            return self
+                .refuse(id, task.as_ref(), &actor, &command, refusal, now)
+                .await;
+        };
+        let worker = match actor.worker() {
+            Some(id) => self.store.worker(id).await?,
+            None => None,
+        };
+        if let Decision::Deny(denial) =
+            authorize(&command, &actor, task.as_ref(), policy, worker.as_ref())
+        {
+            // A refused create names no task: none was made.
+            let id = task.as_ref().map(|t| t.id);
+            return self
+                .refuse(
+                    id,
+                    task.as_ref(),
+                    &actor,
+                    &command,
+                    Refusal::Policy(denial),
+                    now,
+                )
+                .await;
+        }
+
+        // 3. What the command does to the task.
+        let ctx = self
+            .context(&actor, &command, task.as_ref(), policy, now)
+            .await?;
+        let kinds = match decide(&command, task.as_ref(), &ctx) {
+            Ok(kinds) => kinds,
+            Err(rejection) => {
+                let id = task.as_ref().map(|t| t.id);
+                let refusal = Refusal::State(rejection);
+                return self
+                    .refuse(id, task.as_ref(), &actor, &command, refusal, now)
+                    .await;
+            }
+        };
+
+        // 4. Append, and keep the lease alive on a heartbeat.
+        let outcome = if kinds.is_empty() {
+            Outcome::Accepted {
+                events: Vec::new(),
+                task,
+            }
+        } else {
+            let events = kinds
+                .into_iter()
+                .map(|kind| NewEvent {
+                    id: Ulid::generate(),
+                    at: now,
+                    actor: actor.clone(),
+                    kind,
+                })
+                .collect();
+            let Appended { events, task } = self
+                .store
+                .append(Some(task_id), task.as_ref(), events)
+                .await?;
+            Outcome::Accepted { events, task }
+        };
+        if let Command::Heartbeat { lease } = command {
+            let expires_at = now + Duration::seconds(policy.lease_seconds());
+            self.store.touch_lease(lease, now, expires_at).await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn load_task(&self, command: &Command) -> Result<Loaded, StoreError> {
+        if let Command::Create(_) = command {
+            return Ok(Loaded::Create);
+        }
+        if let Command::Claim {
+            target: ClaimTarget::Next { task_type },
+        } = command
+        {
+            return Ok(match self.store.next_queued(task_type).await? {
+                Some(task) => Loaded::Task(Box::new(task)),
+                None => Loaded::NothingQueued,
+            });
+        }
+        if let Some(id) = command.task_id() {
+            return Ok(match self.store.task(id).await? {
+                Some(task) => Loaded::Task(Box::new(task)),
+                None => Loaded::Missing {
+                    task_id: Some(id),
+                    rejection: Rejection::TaskNotFound,
+                },
+            });
+        }
+        let lease = command
+            .lease()
+            .expect("every command names a task, a type or a lease");
+        // A lease that is not live (released, expired, submitted or never
+        // issued) leaves no row to find its task by.
+        let missing = Loaded::Missing {
+            task_id: None,
+            rejection: Rejection::LeaseMismatch { lease },
+        };
+        let Some((task_id, _)) = self.store.lease(lease).await? else {
+            return Ok(missing);
+        };
+        Ok(match self.store.task(task_id).await? {
+            Some(task) => Loaded::Task(Box::new(task)),
+            None => missing,
+        })
+    }
+
+    /// Fill `Ctx` from the clock, the policy and the store.
+    async fn context(
+        &self,
+        actor: &Actor,
+        command: &Command,
+        task: Option<&Task>,
+        policy: &Policy,
+        now: OffsetDateTime,
+    ) -> Result<Ctx, StoreError> {
+        let mut ctx = Ctx::new(
+            actor.clone(),
+            now,
+            LeaseId(Ulid::generate()),
+            policy.type_policy(),
+        );
+        if let Command::Create(new) = command {
+            ctx.deps_met = self.deps_done(&new.deps).await?;
+        }
+        if let Some(task) = task {
+            ctx.lease = self.store.task_lease(task.id).await?;
+        }
+        Ok(ctx)
+    }
+
+    /// Every dep exists and is done. A dep that does not exist is not met,
+    /// so the task waits as `blocked`.
+    async fn deps_done(&self, deps: &[TaskId]) -> Result<bool, StoreError> {
+        for dep in deps {
+            match self.store.task(*dep).await? {
+                Some(task) if task.state == TaskState::Done => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Record a refusal: one `command_rejected` event, nothing else.
+    async fn refuse(
+        &self,
+        task_id: Option<TaskId>,
+        task: Option<&Task>,
+        actor: &Actor,
+        command: &Command,
+        refusal: Refusal,
+        now: OffsetDateTime,
+    ) -> Result<Outcome, HandleError> {
+        let event = NewEvent {
+            id: Ulid::generate(),
+            at: now,
+            actor: actor.clone(),
+            kind: refusal.to_event(command),
+        };
+        let mut appended = self.store.append(task_id, task, vec![event]).await?;
+        let event = appended
+            .events
+            .pop()
+            .expect("append returns the event it wrote");
+        Ok(Outcome::Refused { refusal, event })
+    }
+}
+
+enum Loaded {
+    Create,
+    Task(Box<Task>),
+    Missing {
+        task_id: Option<TaskId>,
+        rejection: Rejection,
+    },
+    NothingQueued,
+}

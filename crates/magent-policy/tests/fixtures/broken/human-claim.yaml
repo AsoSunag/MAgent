@@ -1,0 +1,9 @@
+type: human-claim
+autonomy: L2
+create:
+  kinds: [human]
+claim:
+  kinds: [human]
+lease_seconds: 60
+input_schema:
+  type: object
