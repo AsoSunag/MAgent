@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use magent_core::{ActorKind, Autonomy, TypePolicy, WorkerId};
+use magent_core::{ActorKind, Autonomy, SpawnLimits, TypePolicy, WorkerId};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -21,6 +21,33 @@ pub struct Policy {
     lease_seconds: i64,
     input_schema: Schema,
     output_schema: Option<Schema>,
+    spawn: Option<SpawnRule>,
+}
+
+/// What a pipeline type's run may create when its result is applied (week
+/// 3, D9). The result is then a plan, which the gate checks against this
+/// rule before it creates the children in one transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnRule {
+    /// The task types a plan may name. Each must be a known type whose
+    /// `create.kinds` lets a pipeline create it.
+    pub types: Vec<String>,
+    /// The most children one run may create; at least 1.
+    pub max_children: usize,
+    /// How deep the tree may go below a run with no parent; at least 1.
+    pub max_depth: u32,
+}
+
+impl SpawnRule {
+    /// The values `magent_core::plan_children` takes.
+    pub fn limits(&self) -> SpawnLimits {
+        SpawnLimits {
+            types: self.types.clone(),
+            max_children: self.max_children,
+            max_depth: self.max_depth,
+        }
+    }
 }
 
 /// Who may create a task of the type. Update and cancel do not follow it:
@@ -143,6 +170,8 @@ struct PolicyFile {
     input_schema: Value,
     #[serde(default)]
     output_schema: Option<Value>,
+    #[serde(default)]
+    spawn: Option<SpawnRule>,
 }
 
 impl Policy {
@@ -207,6 +236,29 @@ impl Policy {
                     .to_owned(),
             );
         }
+        if let Some(spawn) = &file.spawn {
+            if spawn.types.is_empty() {
+                return Err("spawn.types: must name at least one task type".to_owned());
+            }
+            if let Some(dup) = spawn
+                .types
+                .iter()
+                .enumerate()
+                .find(|(n, t)| spawn.types[..*n].contains(t))
+                .map(|(_, t)| t)
+            {
+                return Err(format!("spawn.types: {dup} is listed twice"));
+            }
+            if spawn.max_children < 1 {
+                return Err("spawn.max_children: must be at least 1".to_owned());
+            }
+            if spawn.max_depth < 1 {
+                return Err(format!(
+                    "spawn.max_depth: must be at least 1, got {}",
+                    spawn.max_depth
+                ));
+            }
+        }
         let input_schema =
             Schema::compile(file.input_schema).map_err(|e| format!("input_schema: {e}"))?;
         let output_schema = file
@@ -223,6 +275,7 @@ impl Policy {
             lease_seconds: file.lease_seconds,
             input_schema,
             output_schema,
+            spawn: file.spawn,
         })
     }
 
@@ -256,6 +309,11 @@ impl Policy {
 
     pub fn output_schema(&self) -> Option<&Schema> {
         self.output_schema.as_ref()
+    }
+
+    /// The pipeline rule, for a type whose runs create children.
+    pub fn spawn(&self) -> Option<&SpawnRule> {
+        self.spawn.as_ref()
     }
 
     /// The values `magent_core::decide` takes from the policy.
@@ -353,11 +411,40 @@ impl PolicySet {
                 Err(reason) => errors.push(PolicyError { file, reason }),
             }
         }
+        // A spawn rule names other types: check them once every file is in.
+        for (task_type, policy) in &set.policies {
+            if let Err(reason) = set.check_spawn(policy) {
+                errors.push(PolicyError {
+                    file: defined_in[task_type].clone(),
+                    reason,
+                });
+            }
+        }
         if errors.is_empty() {
             Ok(set)
         } else {
+            errors.sort_by(|a, b| a.file.cmp(&b.file));
             Err(LoadError { errors })
         }
+    }
+
+    /// A spawn rule may only name types the set knows, and only types a
+    /// pipeline may create.
+    fn check_spawn(&self, policy: &Policy) -> Result<(), String> {
+        let Some(spawn) = policy.spawn() else {
+            return Ok(());
+        };
+        for child in &spawn.types {
+            let Some(target) = self.get(child) else {
+                return Err(format!("spawn.types: unknown task type {child}"));
+            };
+            if !target.create().kinds.contains(&ActorKind::Pipeline) {
+                return Err(format!(
+                    "spawn.types: {child} does not let a pipeline create it (add pipeline to its create.kinds)"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// A set from policies already built, for tests and tools.

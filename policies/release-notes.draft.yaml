@@ -12,11 +12,16 @@ approve:                    # who reviews a result awaiting approval; never its 
   kinds: [human]             # only humans approve: agent, pipeline or connector stops startup
   # a workers list (such as [gautier]) limits who reviews; left out, any person
 lease_seconds: 300
+# In a release-notes.run, the draft is a child that waits on one summarise-pr
+# per merged PR and builds the notes from their results (handed over on claim
+# from Day 2), in the run's language: French for the demo. Created on its
+# own, with no deps, it reads the range's history itself, as in week 2.
 input_schema:               # JSON Schema, compiled at startup
   type: object
   required: [range]
   properties:
     range: { type: string, pattern: '^v[0-9.]+\.\.v[0-9.]+$' }   # single quotes: no YAML escapes
+    language: { type: string, pattern: '^[a-z]{2}$' }          # the notes' language; left out, English
 output_schema:              # checked on submit
   type: object
   required: [markdown]

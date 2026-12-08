@@ -660,3 +660,71 @@ async fn an_out_of_scope_call_is_403_and_recorded() {
         .await;
     assert_eq!(status, StatusCode::CREATED);
 }
+
+/// Week 3, T1.3 over HTTP: a bad plan is a 400 `invalid_plan`, and an
+/// accepted run's response lists the children it created under `cascade`.
+#[tokio::test]
+async fn a_run_submits_its_plan_over_http() {
+    let api = api().await;
+    let planner = common::register(
+        &api.app,
+        common::new_worker(
+            "planner",
+            magent_core::WorkerKind::Agent,
+            &["release-notes.run"],
+        ),
+    )
+    .await;
+    let (status, body) = api
+        .post(
+            "/tasks",
+            json!({
+                "task_type": "release-notes.run",
+                "title": "Release notes for v0.2",
+                "inputs": {"range": "v0.1..v0.2"},
+                "source": {"system": "cli"},
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["task"]["id"].as_str().unwrap().to_owned();
+    let (status, body) = api
+        .call(
+            Method::POST,
+            &format!("/tasks/{id}/claim"),
+            Some(&planner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let lease = body["lease"]["id"].as_str().unwrap().to_owned();
+    let submit = |children: Value| json!({"result": {"children": children}});
+
+    let bad = submit(json!([
+        {"step": "draft", "type": "release-notes.draft", "title": "Draft",
+         "inputs": {"range": "v0.1..v0.2"}, "deps": ["pr-1"]}
+    ]));
+    let uri = format!("/leases/{lease}/submit");
+    let (status, body) = api
+        .call(Method::POST, &uri, Some(&planner), Some(bad))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["rule"], "invalid_plan");
+
+    let good = submit(json!([
+        {"step": "pr-1", "type": "summarise-pr", "title": "Summarise #1",
+         "inputs": {"pr": 1, "range": "v0.1..v0.2"}},
+        {"step": "draft", "type": "release-notes.draft", "title": "Draft",
+         "inputs": {"range": "v0.1..v0.2"}, "deps": ["pr-1"]}
+    ]));
+    let (status, body) = api
+        .call(Method::POST, &uri, Some(&planner), Some(good))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["task"]["state"], "done");
+    let cascade = body["cascade"].as_array().unwrap();
+    assert_eq!(cascade.len(), 2);
+    assert_eq!(cascade[1]["kind"]["state"], "blocked");
+    assert_eq!(cascade[1]["kind"]["task"]["parent"], json!(id));
+    api.assert_projection_exact().await;
+}

@@ -10,8 +10,8 @@ use crate::ids::{TaskId, WorkerId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
-    /// Waiting on deps. Nothing leaves this state until week 3 adds
-    /// `task_unblocked`; cancel still works.
+    /// Waiting on deps. `task_unblocked` moves it to `Queued` once every dep
+    /// is done; a cancelled dep leaves it here, and cancel still works.
     Blocked,
     Queued,
     Claimed,
@@ -47,6 +47,15 @@ impl TaskState {
     /// A worker holds a live lease on the task.
     pub fn is_held(self) -> bool {
         matches!(self, TaskState::Claimed | TaskState::InProgress)
+    }
+
+    /// Not finished and still cancellable: blocked, queued, claimed or in
+    /// progress. Cancelling a pipeline run cancels the open tasks below it.
+    pub fn is_open(self) -> bool {
+        matches!(
+            self,
+            TaskState::Blocked | TaskState::Queued | TaskState::Claimed | TaskState::InProgress
+        )
     }
 
     pub fn is_terminal(self) -> bool {

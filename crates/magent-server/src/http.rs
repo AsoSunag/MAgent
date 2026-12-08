@@ -321,6 +321,10 @@ struct CommandBody {
     /// After a person's claim: the claim's transcript upload token, once.
     #[serde(skip_serializing_if = "Option::is_none")]
     upload: Option<UploadToken>,
+    /// What the command set off in other tasks: a pipeline run's children,
+    /// the cancels of a cancelled run's open children, `task_unblocked`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cascade: Vec<Event>,
 }
 
 /// What an accepted registry command returns.
@@ -488,7 +492,9 @@ pub fn refusal_status(refusal: &Refusal) -> StatusCode {
         Refusal::Policy(_) => StatusCode::FORBIDDEN,
         Refusal::State(rejection) => match rejection {
             Rejection::TaskNotFound | Rejection::WorkerNotFound => StatusCode::NOT_FOUND,
-            Rejection::InvalidInput { .. } => StatusCode::BAD_REQUEST,
+            Rejection::InvalidInput { .. } | Rejection::InvalidPlan { .. } => {
+                StatusCode::BAD_REQUEST
+            }
             Rejection::ActorNotAllowed { .. } | Rejection::NotLeaseHolder => StatusCode::FORBIDDEN,
             // Change C: the task was cancelled under the worker.
             Rejection::LeaseCancelled { .. } => StatusCode::GONE,
@@ -513,7 +519,11 @@ async fn run(
 ) -> Result<Response, ApiError> {
     let kind = principal.actor.kind();
     match state.app.handle_as(principal, command.clone()).await? {
-        Outcome::Accepted { events, task } => {
+        Outcome::Accepted {
+            events,
+            task,
+            cascade,
+        } => {
             let upload = match (&command, live_lease_of(&command, &events)) {
                 (Command::Claim { .. }, Some(lease)) => {
                     state.app.issue_upload_token(kind, lease).await?
@@ -534,6 +544,7 @@ async fn run(
                 events,
                 lease,
                 upload,
+                cascade,
             };
             Ok((success, Json(body)).into_response())
         }
@@ -544,6 +555,7 @@ async fn run(
                 events: Vec::new(),
                 lease: None,
                 upload: None,
+                cascade: Vec::new(),
             }),
         )
             .into_response()),

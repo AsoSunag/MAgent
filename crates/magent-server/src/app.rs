@@ -4,11 +4,12 @@ use std::sync::Arc;
 use magent_core::{
     ADMIN_ID, Actor, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, NewTask, Rejection,
     Task, TaskId, TaskState, TokenId, Worker, WorkerId, WorkerKind, decide, decide_worker,
+    plan_children,
 };
 use magent_policy::{
     Decision, Denial, LoadError, Policy, PolicySet, Scope, authorize_as, check_scope,
 };
-use magent_store::{Appended, AppendedWorker, NewEvent, Store, StoreError, TokenOwner};
+use magent_store::{Appended, AppendedWorker, NewChild, NewEvent, Store, StoreError, TokenOwner};
 use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
 
@@ -98,6 +99,10 @@ pub enum Outcome {
     Accepted {
         events: Vec<Event>,
         task: Option<Task>,
+        /// What the same transaction wrote to other tasks: a pipeline run's
+        /// children, the cancels of a cancelled task's open children, and
+        /// `task_unblocked` for tasks whose deps are now done.
+        cascade: Vec<Event>,
     },
     /// The command was refused and `event` (a `command_rejected`) is the only
     /// thing written; the task is as it was.
@@ -392,6 +397,24 @@ impl App {
             }
         };
 
+        // 3b. D9: a pipeline run's result is a plan. It is checked on submit
+        // and again where the result is applied (on approve, or on submit
+        // at L3 and L4), where the children are created with the result,
+        // in the same transaction. A bad plan refuses the result.
+        let children = match self
+            .spawn(&command, task.as_ref(), policy, &kinds, now)
+            .await?
+        {
+            Ok(children) => children,
+            Err(rejection) => {
+                let id = task.as_ref().map(|t| t.id);
+                let refusal = Refusal::State(rejection);
+                return self
+                    .refuse(id, task.as_ref(), &actor, &command, refusal, now)
+                    .await;
+            }
+        };
+
         // 4. Keep the lease alive on a heartbeat, before writing anything:
         // if the lease ended since it was read, the heartbeat is refused like
         // any command on a dead lease. If the append below then fails, the
@@ -430,6 +453,7 @@ impl App {
             Outcome::Accepted {
                 events: Vec::new(),
                 task,
+                cascade: Vec::new(),
             }
         } else {
             let events = kinds
@@ -441,18 +465,34 @@ impl App {
                     kind,
                 })
                 .collect();
+            let spawning = !children.is_empty();
             match self
                 .store
-                .append(Some(task_id), task.as_ref(), events)
+                .append_with(
+                    Some(task_id),
+                    task.as_ref(),
+                    events,
+                    children,
+                    Ulid::generate,
+                )
                 .await
             {
-                Ok(Appended { events, task }) => {
+                Ok(Appended {
+                    events,
+                    task,
+                    cascade,
+                }) => {
                     self.lease_ended(&events).await;
-                    Outcome::Accepted { events, task }
+                    self.lease_ended(&cascade).await;
+                    Outcome::Accepted {
+                        events,
+                        task,
+                        cascade,
+                    }
                 }
                 // Another create with the same key won the race since the
                 // lookup above: answer with its task.
-                Err(StoreError::IdempotencyKeyTaken { key }) => {
+                Err(StoreError::IdempotencyKeyTaken { key }) if !spawning => {
                     match self.store.task_by_idempotency_key(&key).await? {
                         Some(task) => Outcome::Existing { task },
                         None => return Err(StoreError::IdempotencyKeyTaken { key }.into()),
@@ -541,6 +581,10 @@ impl App {
         }
         if let Some(task) = task {
             ctx.lease = self.store.task_lease(task.id).await?;
+            // Cancelling a done pipeline run withdraws its open children.
+            if matches!(command, Command::Cancel { .. }) && task.state == TaskState::Done {
+                ctx.open_children = self.store.has_open_descendants(task.id).await?;
+            }
         }
         // D8: the transcripts a submit may attach are those still waiting
         // on its lease.
@@ -559,6 +603,111 @@ impl App {
                 .collect();
         }
         Ok(ctx)
+    }
+
+    /// The children a pipeline run's result creates, once checked (D9).
+    ///
+    /// Only for a type with a `spawn` rule, and only for a submit or an
+    /// approve: a submit's result is checked as a plan whatever the
+    /// autonomy, so a bad plan never waits for review, and its children are
+    /// returned only when the result applies at once (L3, L4). An approve
+    /// checks the submitted plan again and returns its children. Each child's
+    /// inputs must meet its own type's `input_schema`.
+    async fn spawn(
+        &self,
+        command: &Command,
+        task: Option<&Task>,
+        policy: &Policy,
+        kinds: &[EventKind],
+        now: OffsetDateTime,
+    ) -> Result<Result<Vec<NewChild>, Rejection>, StoreError> {
+        let (Some(rule), Some(run)) = (policy.spawn(), task) else {
+            return Ok(Ok(Vec::new()));
+        };
+        let applies = kinds.iter().any(|k| match k {
+            EventKind::ResultSubmitted { autonomy, .. } => !autonomy.requires_approval(),
+            EventKind::ResultApproved { .. } => true,
+            _ => false,
+        });
+        let result = match command {
+            Command::Submit { result, .. } => result.clone(),
+            Command::Approve { .. } if applies => match self.submitted_result(run.id).await? {
+                Some(result) => result,
+                None => {
+                    return Ok(Err(Rejection::InvalidPlan {
+                        reason: "the run has no submitted result".to_owned(),
+                    }));
+                }
+            },
+            _ => return Ok(Ok(Vec::new())),
+        };
+        let depth = self.depth(run).await?;
+        // Monotonic ids, so the children sort in plan order.
+        let mut ids = ulid::Generator::new();
+        let mint = || TaskId(ids.generate().unwrap_or_else(|_| Ulid::generate()));
+        let children = match plan_children(run, &result, &rule.limits(), depth, mint) {
+            Ok(children) => children,
+            Err(rejection) => return Ok(Err(rejection)),
+        };
+        for child in &children {
+            let Some(child_policy) = self.policies.get(&child.task.task_type) else {
+                return Ok(Err(Rejection::InvalidPlan {
+                    reason: format!(
+                        "step {:?}: no policy for task type {:?}",
+                        child.step, child.task.task_type
+                    ),
+                }));
+            };
+            if let Err(reason) = child_policy.input_schema().check(&child.task.inputs) {
+                return Ok(Err(Rejection::InvalidPlan {
+                    reason: format!(
+                        "step {:?}: inputs do not match the {} input_schema: {reason}",
+                        child.step, child.task.task_type
+                    ),
+                }));
+            }
+        }
+        if !applies {
+            return Ok(Ok(Vec::new()));
+        }
+        let actor = Actor::Pipeline { task: run.id };
+        Ok(Ok(children
+            .iter()
+            .map(|child| NewChild {
+                id: child.id,
+                event: NewEvent {
+                    id: Ulid::generate(),
+                    at: now,
+                    actor: actor.clone(),
+                    kind: child.event(),
+                },
+            })
+            .collect()))
+    }
+
+    /// The result awaiting approval: the task's latest `result_submitted`.
+    async fn submitted_result(&self, id: TaskId) -> Result<Option<serde_json::Value>, StoreError> {
+        Ok(self
+            .store
+            .task_events(id)
+            .await?
+            .into_iter()
+            .rev()
+            .find_map(|e| match e.kind {
+                EventKind::ResultSubmitted { result, .. } => Some(result),
+                _ => None,
+            }))
+    }
+
+    /// How many ancestors a task has: 0 for a task with no parent.
+    async fn depth(&self, task: &Task) -> Result<u32, StoreError> {
+        let mut depth = 0;
+        let mut parent = task.parent;
+        while let Some(id) = parent {
+            depth += 1;
+            parent = self.store.task(id).await?.and_then(|t| t.parent);
+        }
+        Ok(depth)
     }
 
     /// Every dep exists and is done. A dep that does not exist is not met,

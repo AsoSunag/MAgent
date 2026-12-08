@@ -162,11 +162,19 @@ fn lease_path(id: impl fmt::Display, action: &str) -> String {
     format!("/leases/{id}/{action}")
 }
 
-/// What an accepted command did to its task, in one line.
+/// What an accepted command did to its task, in one line, then one line
+/// per event it set off in other tasks, each under that task's id.
 fn command_summary(verb: &str) -> impl FnOnce(CommandReply) -> String + '_ {
-    move |reply| match reply.task {
-        Some(task) => format!("{verb} {}", output::task_line(&task)),
-        None => verb.to_owned(),
+    move |reply| {
+        let mut text = match &reply.task {
+            Some(task) => format!("{verb} {}", output::task_line(task)),
+            None => verb.to_owned(),
+        };
+        for event in &reply.cascade {
+            let task = event.task_id.map(|id| id.to_string()).unwrap_or_default();
+            text.push_str(&format!("\n  {task}  {}", output::event_line(event)));
+        }
+        text
     }
 }
 

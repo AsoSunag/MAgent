@@ -1,0 +1,21 @@
+# A person's sign-off on the finished release notes, the run's last step,
+# after every translation. L0: the result always waits for approval.
+type: sign-off
+autonomy: L0
+create:
+  kinds: [pipeline]
+claim:
+  kinds: [human]             # a person claims through their human worker record
+approve:
+  kinds: [human]             # never the person who submitted the sign-off
+lease_seconds: 3600
+input_schema:
+  type: object
+  properties:
+    range: { type: string, pattern: '^v[0-9.]+\.\.v[0-9.]+$' }
+output_schema:
+  type: object
+  required: [decision]
+  properties:
+    decision: { enum: [ship, hold] }
+    note: { type: string }

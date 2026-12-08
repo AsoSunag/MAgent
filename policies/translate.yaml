@@ -1,0 +1,20 @@
+# The release notes translated into one language. A child of a
+# release-notes.run that waits on the draft. At L3 most results apply on
+# submit; from Day 2 a sample of them waits for a person (review.sample_every).
+type: translate
+autonomy: L3
+create:
+  kinds: [pipeline]
+claim:
+  kinds: [agent]
+lease_seconds: 300
+input_schema:
+  type: object
+  required: [language]
+  properties:
+    language: { type: string, pattern: '^[a-z]{2}$' }
+output_schema:
+  type: object
+  required: [markdown]
+  properties:
+    markdown: { type: string, minLength: 1 }

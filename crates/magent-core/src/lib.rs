@@ -11,6 +11,7 @@ mod command;
 mod event;
 mod ids;
 mod machine;
+mod spawn;
 mod task;
 mod worker;
 
@@ -21,6 +22,9 @@ pub use ids::{LeaseId, TaskId, TokenId, TranscriptId, WorkerId};
 pub use machine::{
     ApplyError, Ctx, LiveLease, Rejection, TypePolicy, UploadedTranscript, apply, apply_worker,
     decide, decide_worker,
+};
+pub use spawn::{
+    Child, MAX_STEP_LEN, PIPELINE_SOURCE, Plan, PlanStep, SpawnLimits, child_key, plan_children,
 };
 pub use task::{Autonomy, NewTask, Source, Submission, Task, TaskPatch, TaskState};
 pub use worker::{NewWorker, Worker, WorkerKind, WorkerStatus};

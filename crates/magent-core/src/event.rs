@@ -79,6 +79,10 @@ pub enum EventKind {
     CommentAdded {
         body: String,
     },
+    /// Every dep of a blocked task is done: it joins the queue. Written by
+    /// the board (actor System) in the transaction that finished its last
+    /// dep, or that created it if its deps were done by then (week 3, T1.1).
+    TaskUnblocked,
     TaskClaimed {
         worker: WorkerId,
         lease: LeaseId,
@@ -179,6 +183,7 @@ impl EventKind {
             EventKind::TaskUpdated { .. } => "task_updated",
             EventKind::TaskCancelled { .. } => "task_cancelled",
             EventKind::CommentAdded { .. } => "comment_added",
+            EventKind::TaskUnblocked => "task_unblocked",
             EventKind::TaskClaimed { .. } => "task_claimed",
             EventKind::TaskStarted { .. } => "task_started",
             EventKind::LeaseReleased { .. } => "lease_released",
@@ -205,6 +210,7 @@ impl EventKind {
             | EventKind::TaskUpdated { .. }
             | EventKind::TaskCancelled { .. }
             | EventKind::CommentAdded { .. }
+            | EventKind::TaskUnblocked
             | EventKind::TaskClaimed { .. }
             | EventKind::TaskStarted { .. }
             | EventKind::LeaseReleased { .. }

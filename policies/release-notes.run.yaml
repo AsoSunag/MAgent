@@ -1,0 +1,44 @@
+# The release-notes pipeline (week 3, D9). A run's result is a plan: the
+# planner lists the PRs merged in the range and asks for one summary per PR,
+# a draft that waits on every summary, one translation per language that
+# waits on the draft, and a sign-off that waits on every translation. Where
+# the result is applied (on submit here, at L4), the board checks the plan
+# against `spawn` and creates every child in one transaction, or none.
+type: release-notes.run
+autonomy: L4                # the planner is code, and the board checks the plan's limits
+create:
+  kinds: [human, connector]  # a person from the CLI, or the GitHub intake (D10)
+claim:
+  kinds: [agent]
+lease_seconds: 120
+spawn:
+  types: [summarise-pr, release-notes.draft, translate, sign-off]
+  max_children: 60          # up to 56 PRs with one language
+  max_depth: 1              # children only: no child spawns
+input_schema:
+  type: object
+  required: [range]
+  additionalProperties: false
+  properties:
+    range: { type: string, pattern: '^v[0-9.]+\.\.v[0-9.]+$' }
+    languages:              # what the French draft is translated into
+      type: array
+      items: { type: string, pattern: '^[a-z]{2}$' }
+      default: [en]
+    description: { type: string }   # free text, such as an issue body: untrusted
+output_schema:              # the plan, checked on submit
+  type: object
+  required: [children]
+  properties:
+    children:
+      type: array
+      items:
+        type: object
+        required: [step, type, title]
+        additionalProperties: false
+        properties:
+          step: { type: string, pattern: '^[A-Za-z0-9._-]{1,64}$' }
+          type: { type: string }
+          title: { type: string, minLength: 1 }
+          inputs: { type: object }
+          deps: { type: array, items: { type: string } }
