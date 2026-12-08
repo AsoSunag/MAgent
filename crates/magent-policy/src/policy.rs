@@ -17,6 +17,7 @@ pub struct Policy {
     autonomy: Autonomy,
     create: CreateRule,
     claim: ClaimRule,
+    approve: ApproveRule,
     lease_seconds: i64,
     input_schema: Schema,
     output_schema: Option<Schema>,
@@ -40,6 +41,35 @@ pub struct ClaimRule {
     /// capabilities list the type.
     #[serde(default)]
     pub workers: Option<Vec<WorkerId>>,
+}
+
+/// Who may approve or reject a result that awaits approval (week 2, the
+/// approval gate). Only people: the loader refuses any other kind, and the
+/// submitter of a result can never review it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveRule {
+    #[serde(default = "ApproveRule::default_kinds")]
+    pub kinds: Vec<ActorKind>,
+    /// The human workers allowed to review. Absent means any person.
+    #[serde(default)]
+    pub workers: Option<Vec<WorkerId>>,
+}
+
+impl ApproveRule {
+    fn default_kinds() -> Vec<ActorKind> {
+        vec![ActorKind::Human]
+    }
+}
+
+impl Default for ApproveRule {
+    /// A policy with no `approve` block: any person may review.
+    fn default() -> Self {
+        ApproveRule {
+            kinds: ApproveRule::default_kinds(),
+            workers: None,
+        }
+    }
 }
 
 /// A JSON Schema from a policy file, compiled once at load.
@@ -107,6 +137,8 @@ struct PolicyFile {
     autonomy: Autonomy,
     create: CreateRule,
     claim: ClaimRule,
+    #[serde(default)]
+    approve: ApproveRule,
     lease_seconds: i64,
     input_schema: Value,
     #[serde(default)]
@@ -153,6 +185,28 @@ impl Policy {
                     .to_owned(),
             );
         }
+        // Only humans approve: a model, a pipeline or an intake never signs
+        // off on work.
+        if file.approve.kinds.is_empty() {
+            return Err("approve.kinds: must name at least one actor kind".to_owned());
+        }
+        if let Some(kind) = file
+            .approve
+            .kinds
+            .iter()
+            .find(|k| !matches!(k, ActorKind::Human))
+        {
+            return Err(format!(
+                "approve.kinds: only humans can approve, found {}",
+                kind.as_str()
+            ));
+        }
+        if file.approve.workers.as_ref().is_some_and(Vec::is_empty) {
+            return Err(
+                "approve.workers: must name at least one worker, or be left out to allow any person"
+                    .to_owned(),
+            );
+        }
         let input_schema =
             Schema::compile(file.input_schema).map_err(|e| format!("input_schema: {e}"))?;
         let output_schema = file
@@ -165,6 +219,7 @@ impl Policy {
             autonomy: file.autonomy,
             create: file.create,
             claim: file.claim,
+            approve: file.approve,
             lease_seconds: file.lease_seconds,
             input_schema,
             output_schema,
@@ -185,6 +240,10 @@ impl Policy {
 
     pub fn claim(&self) -> &ClaimRule {
         &self.claim
+    }
+
+    pub fn approve(&self) -> &ApproveRule {
+        &self.approve
     }
 
     pub fn lease_seconds(&self) -> i64 {

@@ -47,6 +47,17 @@ pub enum Command {
     ExpireLease {
         lease: LeaseId,
     },
+    /// Accept a result that awaits approval: the task is done. Only the
+    /// type's `approve` rule may, and never the submitter.
+    Approve {
+        id: TaskId,
+    },
+    /// Send a result back: the task returns to the queue with the feedback
+    /// on it, for the next claimer.
+    Reject {
+        id: TaskId,
+        feedback: String,
+    },
     /// Register a worker and issue its first token. Registry commands act on
     /// a worker's stream and need the admin scope.
     RegisterWorker(NewWorker),
@@ -96,6 +107,8 @@ impl Command {
             Command::Release { .. } => "release",
             Command::Submit { .. } => "submit",
             Command::ExpireLease { .. } => "lease.expire",
+            Command::Approve { .. } => "task.approve",
+            Command::Reject { .. } => "task.reject",
             Command::RegisterWorker(_) => "worker.register",
             Command::ChangeCapabilities { .. } => "worker.capabilities",
             Command::DisableWorker { .. } => "worker.disable",
@@ -110,7 +123,9 @@ impl Command {
         match self {
             Command::Update { id, .. }
             | Command::Cancel { id, .. }
-            | Command::Comment { id, .. } => Some(*id),
+            | Command::Comment { id, .. }
+            | Command::Approve { id }
+            | Command::Reject { id, .. } => Some(*id),
             Command::Claim {
                 target: ClaimTarget::Task { id },
             } => Some(*id),

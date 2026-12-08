@@ -169,11 +169,17 @@ async fn refused_command_writes_only_command_rejected() {
             &queued,
             "version_conflict",
         ),
+        // A claimed task takes no changes (a cancel ends the claim since
+        // change C, so it is no refusal).
         (
             human(),
-            Command::Cancel {
+            Command::Update {
                 id: held.id,
-                reason: None,
+                expected_version: held.version,
+                patch: TaskPatch {
+                    title: Some("Renamed".to_owned()),
+                    ..TaskPatch::default()
+                },
             },
             &held,
             "invalid_state",

@@ -68,5 +68,14 @@ expression: commands()
   {
     "type": "expire_lease",
     "lease": "01M9AE35M000000000000000Z9"
+  },
+  {
+    "type": "approve",
+    "id": "01M9AE35M00000000000000001"
+  },
+  {
+    "type": "reject",
+    "id": "01M9AE35M00000000000000001",
+    "feedback": "Group the fixes by component"
   }
 ]

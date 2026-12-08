@@ -305,6 +305,14 @@ impl App {
                     .await;
             }
             Loaded::NothingQueued { .. } => return Ok(Outcome::NothingToClaim),
+            // Change C: the worker learns its task was cancelled (410), and
+            // the refusal is filed under that task.
+            Loaded::Cancelled { task, lease } => {
+                let refusal = Refusal::State(Rejection::LeaseCancelled { lease });
+                return self
+                    .refuse(Some(task.id), Some(&task), &actor, &command, refusal, now)
+                    .await;
+            }
         };
 
         // 2. Its type's policy, and the actor's own rights under it.
@@ -475,6 +483,15 @@ impl App {
             rejection: Rejection::LeaseMismatch { lease },
         };
         let Some((task_id, _)) = self.store.lease(lease).await? else {
+            // A lease a cancel ended is gone for good, not mismatched.
+            if let Some(task_id) = self.store.cancelled_lease(lease).await?
+                && let Some(task) = self.store.task(task_id).await?
+            {
+                return Ok(Loaded::Cancelled {
+                    task: Box::new(task),
+                    lease,
+                });
+            }
             return Ok(missing);
         };
         Ok(match self.store.task(task_id).await? {
@@ -714,5 +731,10 @@ enum Loaded {
     },
     NothingQueued {
         task_type: String,
+    },
+    /// A lease command on a lease that a cancel ended (change C).
+    Cancelled {
+        task: Box<Task>,
+        lease: LeaseId,
     },
 }

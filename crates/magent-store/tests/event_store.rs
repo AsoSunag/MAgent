@@ -344,3 +344,99 @@ async fn next_queued_takes_the_highest_priority_then_the_oldest() {
     assert_eq!(next.id, first_high);
     assert_eq!(h.store.next_queued("nothing").await.unwrap(), None);
 }
+
+/// Change C: cancelling a claimed task deletes its lease row in the same
+/// append, and the store can still say which cancel ended the lease.
+#[tokio::test]
+async fn a_cancel_ends_the_claim_with_the_task() {
+    let mut h = Harness::new().await;
+    let worker = agent("release-notes-agent");
+    let id = h.create(new_task("one")).await;
+    h.run(
+        Command::Claim {
+            target: ClaimTarget::Task { id },
+        },
+        worker,
+    )
+    .await
+    .unwrap();
+    let live = h.store.task_lease(id).await.unwrap().unwrap();
+    assert_eq!(h.store.cancelled_lease(live.lease).await.unwrap(), None);
+
+    let ran = h
+        .run(
+            Command::Cancel {
+                id,
+                reason: Some("not needed".into()),
+            },
+            human(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ran.appended.unwrap().events[0].kind,
+        EventKind::TaskCancelled {
+            reason: Some("not needed".into()),
+            lease: Some(live.lease),
+        }
+    );
+    assert_eq!(h.store.task_lease(id).await.unwrap(), None);
+    assert_eq!(h.store.lease(live.lease).await.unwrap(), None);
+    assert_eq!(h.store.cancelled_lease(live.lease).await.unwrap(), Some(id));
+    let task = h.store.task(id).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Cancelled);
+    assert_eq!(task.holder, None);
+    assert!(h.store.check_projection().await.unwrap().is_empty());
+}
+
+/// The approval gate's columns: the submission while a result awaits
+/// review, the feedback once it is rejected, both as the log folds them.
+#[tokio::test]
+async fn the_projection_keeps_the_submission_and_the_feedback() {
+    let mut h = Harness::new().await;
+    let worker = agent("release-notes-agent");
+    let id = h.create(new_task("one")).await;
+    h.run(
+        Command::Claim {
+            target: ClaimTarget::Task { id },
+        },
+        worker.clone(),
+    )
+    .await
+    .unwrap();
+    let lease = h.store.task_lease(id).await.unwrap().unwrap().lease;
+    h.run(
+        Command::Submit {
+            lease,
+            result: serde_json::json!({ "markdown": "# v1.3" }),
+        },
+        worker.clone(),
+    )
+    .await
+    .unwrap();
+    let task = h.store.task(id).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::AwaitingApproval);
+    let submission = task.submission.unwrap();
+    assert_eq!(submission.by, worker);
+    assert_eq!(submission.worker.as_str(), "release-notes-agent");
+
+    h.run(
+        Command::Reject {
+            id,
+            feedback: "Group the fixes by component".into(),
+        },
+        human(),
+    )
+    .await
+    .unwrap();
+    let task = h.store.task(id).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Queued);
+    assert_eq!(task.submission, None);
+    assert_eq!(
+        task.feedback.as_deref(),
+        Some("Group the fixes by component")
+    );
+    assert!(h.store.check_projection().await.unwrap().is_empty());
+    let rebuilt = h.store.replay().await.unwrap();
+    assert_eq!(rebuilt, vec![task]);
+}

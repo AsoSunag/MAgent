@@ -8,6 +8,9 @@ create:
 claim:
   kinds: [agent]             # agent and human may claim; a person claims through a human worker record
   workers: [release-notes-agent]        # leave out to allow any worker with the capability
+approve:                    # who reviews a result awaiting approval; never its submitter
+  kinds: [human]             # only humans approve: agent, pipeline or connector stops startup
+  # a workers list (such as [gautier]) limits who reviews; left out, any person
 lease_seconds: 300
 input_schema:               # JSON Schema, compiled at startup
   type: object

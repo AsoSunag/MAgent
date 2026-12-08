@@ -1,0 +1,20 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: "event(n as u64 + 1, kind)"
+---
+{
+  "seq": 10,
+  "id": "01M9AE35M000000000000009RT",
+  "task_id": "01M9AE35M00000000000000001",
+  "version": 10,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "human",
+    "id": "gautier"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "result_approved",
+    "worker_version": "1.4.0"
+  }
+}

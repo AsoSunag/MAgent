@@ -118,6 +118,23 @@ pub struct Task {
     pub holder: Option<WorkerId>,
     /// Number of events that changed this task; the first is version 1.
     pub version: u64,
+    /// The result that awaits approval, or that was approved: who submitted
+    /// it. Set by `result_submitted`, cleared by `result_rejected`. The
+    /// approval gate refuses this actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<Submission>,
+    /// The latest rejection's feedback, for the next claimer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+}
+
+/// Who submitted a task's result, and from which worker at which version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submission {
+    pub by: Actor,
+    pub worker: WorkerId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_version: Option<String>,
 }
 
 /// The body of a create command, and the payload of `task_created`.

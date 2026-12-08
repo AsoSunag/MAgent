@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 use ulid::Ulid;
 
 use crate::error::{StoreError, unique_violation};
-use crate::rows::{EventInsert, EventRow, LeaseRow, TaskRow, time_to_ns, version_to_db};
+use crate::rows::{EventInsert, EventRow, LeaseRow, TaskRow, parse_id, time_to_ns, version_to_db};
 
 /// An event the caller decided on, before the store gives it a sequence
 /// number and a version.
@@ -303,6 +303,20 @@ impl Store {
         .collect()
     }
 
+    /// The task whose cancel ended `lease` (change C), if one did. A lease
+    /// command on such a lease is answered 410 Gone rather than "no such
+    /// lease": the work is no longer wanted.
+    pub async fn cancelled_lease(&self, lease: LeaseId) -> Result<Option<TaskId>, StoreError> {
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT stream_id FROM events WHERE stream = 'task' AND kind = 'task_cancelled' \
+             AND json_extract(payload, '$.lease') = ? LIMIT 1",
+        )
+        .bind(lease.to_string())
+        .fetch_optional(&self.read)
+        .await?;
+        id.map(|id| parse_id("events", &id)).transpose()
+    }
+
     /// The live lease on a task, if it has one.
     pub async fn task_lease(&self, task: TaskId) -> Result<Option<LiveLease>, StoreError> {
         Ok(sqlx::query_as::<_, LeaseRow>(
@@ -361,8 +375,8 @@ pub(crate) async fn insert_task(
     let row = TaskRow::from(task);
     sqlx::query(
         "INSERT INTO tasks (id, task_type, title, inputs, deps, parent, state, priority, \
-         source, idempotency_key, created_by, holder, version) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         source, idempotency_key, created_by, holder, submission, feedback, version) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&row.id)
     .bind(&row.task_type)
@@ -376,6 +390,8 @@ pub(crate) async fn insert_task(
     .bind(&row.idempotency_key)
     .bind(&row.created_by)
     .bind(&row.holder)
+    .bind(&row.submission)
+    .bind(&row.feedback)
     .bind(row.version)
     .execute(&mut **tx)
     .await
@@ -400,7 +416,7 @@ pub(crate) async fn update_task(
     let done = sqlx::query(
         "UPDATE tasks SET task_type = ?, title = ?, inputs = ?, deps = ?, parent = ?, \
          state = ?, priority = ?, source = ?, idempotency_key = ?, created_by = ?, \
-         holder = ?, version = ? WHERE id = ? AND version = ?",
+         holder = ?, submission = ?, feedback = ?, version = ? WHERE id = ? AND version = ?",
     )
     .bind(&row.task_type)
     .bind(&row.title)
@@ -413,6 +429,8 @@ pub(crate) async fn update_task(
     .bind(&row.idempotency_key)
     .bind(&row.created_by)
     .bind(&row.holder)
+    .bind(&row.submission)
+    .bind(&row.feedback)
     .bind(row.version)
     .bind(&row.id)
     .bind(version_to_db(before.version))
@@ -457,7 +475,11 @@ pub(crate) async fn sync_lease(
         }
         EventKind::LeaseReleased { lease, .. }
         | EventKind::LeaseExpired { lease, .. }
-        | EventKind::ResultSubmitted { lease, .. } => {
+        | EventKind::ResultSubmitted { lease, .. }
+        // Change C: a cancel ends the claim in the same transaction.
+        | EventKind::TaskCancelled {
+            lease: Some(lease), ..
+        } => {
             sqlx::query("DELETE FROM leases WHERE lease_id = ?")
                 .bind(lease.to_string())
                 .execute(&mut **tx)
@@ -465,9 +487,11 @@ pub(crate) async fn sync_lease(
         }
         EventKind::TaskCreated { .. }
         | EventKind::TaskUpdated { .. }
-        | EventKind::TaskCancelled { .. }
+        | EventKind::TaskCancelled { lease: None, .. }
         | EventKind::CommentAdded { .. }
         | EventKind::TaskStarted { .. }
+        | EventKind::ResultApproved { .. }
+        | EventKind::ResultRejected { .. }
         | EventKind::CommandRejected { .. } => {}
         // append() folds with apply(), which refuses worker events.
         EventKind::WorkerRegistered { .. }

@@ -10,8 +10,10 @@
 //! | `GET /tasks`                 | list, filtered by `?state=` and `?type=`  |
 //! | `GET /tasks/{id}`            | one task                                  |
 //! | `PATCH /tasks/{id}`          | update, with `expected_version`           |
-//! | `POST /tasks/{id}/cancel`    | cancel, with an optional `reason`         |
+//! | `POST /tasks/{id}/cancel`    | cancel, with an optional `reason`; ends a claim |
 //! | `POST /tasks/{id}/comments`  | comment; 201                              |
+//! | `POST /tasks/{id}/approve`   | accept a result awaiting approval; done   |
+//! | `POST /tasks/{id}/reject`    | send it back to the queue with `feedback` |
 //! | `GET /tasks/{id}/events`     | the task's events, refusals included      |
 //! | `POST /tasks/claim`          | claim the next queued task of a type; 201, or 204 if none |
 //! | `POST /tasks/{id}/claim`     | claim one task; 201                       |
@@ -38,8 +40,8 @@
 //! request or invalid inputs, 401 for a missing, unknown or revoked token,
 //! 403 when the token's scope or the actor may not issue the command, 404
 //! for an unknown task or worker, 409 for a stale `expected_version`, a task whose
-//! state forbids the command, or a lease that is not live. A refused command also names its
-//! `command_rejected` event.
+//! state forbids the command, or a lease that is not live, and 410 for a lease
+//! whose task was cancelled. A refused command also names its `command_rejected` event.
 
 use axum::Json;
 use axum::Router;
@@ -78,6 +80,8 @@ pub fn router(app: App) -> Router {
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/cancel", post(cancel_task))
         .route("/tasks/{id}/comments", post(comment_task))
+        .route("/tasks/{id}/approve", post(approve_task))
+        .route("/tasks/{id}/reject", post(reject_task))
         .route("/tasks/claim", post(claim_next))
         .route("/tasks/{id}/claim", post(claim_task))
         .route("/leases/{id}/heartbeat", post(heartbeat))
@@ -146,6 +150,12 @@ struct CancelBody {
 #[serde(deny_unknown_fields)]
 struct CommentBody {
     body: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RejectBody {
+    feedback: String,
 }
 
 #[derive(Deserialize)]
@@ -436,6 +446,8 @@ pub fn refusal_status(refusal: &Refusal) -> StatusCode {
             Rejection::TaskNotFound | Rejection::WorkerNotFound => StatusCode::NOT_FOUND,
             Rejection::InvalidInput { .. } => StatusCode::BAD_REQUEST,
             Rejection::ActorNotAllowed { .. } | Rejection::NotLeaseHolder => StatusCode::FORBIDDEN,
+            // Change C: the task was cancelled under the worker.
+            Rejection::LeaseCancelled { .. } => StatusCode::GONE,
             Rejection::AlreadyExists
             | Rejection::VersionConflict { .. }
             | Rejection::InvalidState { .. }
@@ -559,6 +571,36 @@ async fn cancel_task(
         &state,
         principal,
         Command::Cancel { id, reason },
+        StatusCode::OK,
+    )
+    .await
+}
+
+/// The approval gate: a person other than the submitter accepts the result
+/// of a task awaiting approval. No body.
+async fn approve_task(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = task_id(&id)?;
+    run(&state, principal, Command::Approve { id }, StatusCode::OK).await
+}
+
+/// The approval gate: send the result back to the queue with feedback for
+/// the next attempt. `{"feedback": "..."}`, which must not be blank.
+async fn reject_task(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let id = task_id(&id)?;
+    let RejectBody { feedback } = parse(&body)?;
+    run(
+        &state,
+        principal,
+        Command::Reject { id, feedback },
         StatusCode::OK,
     )
     .await

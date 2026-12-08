@@ -1,0 +1,13 @@
+# Only humans approve (week 2, the approval gate): a model never signs off
+# on a result, its own or another's.
+type: approve-agent
+autonomy: L2
+create:
+  kinds: [human]
+claim:
+  kinds: [agent]
+approve:
+  kinds: [human, agent]
+lease_seconds: 60
+input_schema:
+  type: object

@@ -18,7 +18,7 @@ macro_rules! select_tasks {
     ($tail:literal) => {
         concat!(
             "SELECT id, task_type, title, inputs, deps, parent, state, priority, source, ",
-            "idempotency_key, created_by, holder, version FROM tasks ",
+            "idempotency_key, created_by, holder, submission, feedback, version FROM tasks ",
             $tail
         )
     };

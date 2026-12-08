@@ -78,6 +78,10 @@ fn optional_keys_have_defaults_and_other_files_are_ignored() {
 fn broken_policies_fail_with_file_and_reason() {
     let err = PolicySet::load_dir(fixtures("broken")).expect_err("broken/ must not load");
     let expected = [
+        (
+            "approve-agent.yaml",
+            "approve.kinds: only humans can approve, found agent",
+        ),
         ("bad-autonomy.yaml", "L9"),
         ("bad-schema.yaml", "input_schema:"),
         (
