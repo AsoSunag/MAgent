@@ -1,0 +1,72 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: commands()
+---
+[
+  {
+    "type": "create",
+    "task_type": "release-notes.draft",
+    "title": "Draft release notes for v1.3",
+    "inputs": {
+      "range": "v1.2..v1.3"
+    },
+    "deps": [],
+    "parent": null,
+    "priority": 0,
+    "source": {
+      "system": "cli"
+    },
+    "idempotency_key": null
+  },
+  {
+    "type": "update",
+    "id": "01M9AE35M00000000000000001",
+    "expected_version": 3,
+    "patch": {
+      "title": "New title"
+    }
+  },
+  {
+    "type": "cancel",
+    "id": "01M9AE35M00000000000000001",
+    "reason": "duplicate"
+  },
+  {
+    "type": "comment",
+    "id": "01M9AE35M00000000000000001",
+    "body": "Ship it"
+  },
+  {
+    "type": "claim",
+    "target": {
+      "by": "task",
+      "id": "01M9AE35M00000000000000001"
+    }
+  },
+  {
+    "type": "claim",
+    "target": {
+      "by": "next",
+      "task_type": "release-notes.draft"
+    }
+  },
+  {
+    "type": "heartbeat",
+    "lease": "01M9AE35M000000000000000Z9"
+  },
+  {
+    "type": "release",
+    "lease": "01M9AE35M000000000000000Z9"
+  },
+  {
+    "type": "submit",
+    "lease": "01M9AE35M000000000000000Z9",
+    "result": {
+      "markdown": "# v1.3"
+    }
+  },
+  {
+    "type": "expire_lease",
+    "lease": "01M9AE35M000000000000000Z9"
+  }
+]
