@@ -1,0 +1,466 @@
+//! The commands that talk to a running board over its HTTP API.
+
+use std::fmt;
+use std::pin::pin;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{Context, anyhow, bail};
+use magent_core::{Event, EventKind, Task};
+use reqwest::{Method, StatusCode};
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+
+use crate::args::{
+    ClaimArgs, CreateArgs, Inputs, LeaseArgs, Remote, SubmitArgs, TaskArgs, TaskCommand, UpdateArgs,
+};
+use crate::output::{self, CommandReply, Lease};
+
+/// An error answer from the API: `{"error": {"rule", "reason", "event"}}`.
+#[derive(Debug)]
+pub struct ApiFailure {
+    pub status: StatusCode,
+    pub rule: String,
+    pub reason: String,
+    /// The `command_rejected` event a refused command wrote.
+    pub event: Option<String>,
+}
+
+impl fmt::Display for ApiFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}: {}", self.status.as_u16(), self.rule, self.reason)?;
+        if let Some(event) = &self.event {
+            write!(f, " (recorded as event {event})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ApiFailure {}
+
+impl ApiFailure {
+    fn from_body(status: StatusCode, body: &[u8]) -> Self {
+        let parsed: Option<Value> = serde_json::from_slice(body).ok();
+        let error = parsed.as_ref().and_then(|v| v.get("error"));
+        let text = |key: &str| {
+            error
+                .and_then(|e| e.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        ApiFailure {
+            status,
+            rule: text("rule").unwrap_or_else(|| "http".to_owned()),
+            reason: text("reason")
+                .unwrap_or_else(|| String::from_utf8_lossy(body).trim().to_owned()),
+            event: text("event"),
+        }
+    }
+}
+
+struct Client {
+    http: reqwest::Client,
+    base: String,
+    token: String,
+    json: bool,
+}
+
+impl Client {
+    fn new(remote: &Remote) -> anyhow::Result<Client> {
+        let token = remote
+            .token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| anyhow!("no token: pass --token or set BOARD_TOKEN"))?;
+        Ok(Client {
+            http: reqwest::Client::new(),
+            base: remote.url.trim_end_matches('/').to_owned(),
+            token,
+            json: remote.json,
+        })
+    }
+
+    /// Send one request. `None` for a 204; an [`ApiFailure`] for any
+    /// answer that is not a success.
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> anyhow::Result<Option<Value>> {
+        let mut request = self
+            .http
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(&self.token);
+        if !query.is_empty() {
+            request = request.query(query);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("could not reach the board at {}", self.base))?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        if status == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(ApiFailure::from_body(status, &bytes).into());
+        }
+        let value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("the board answered {status} with a body that is not JSON"))?;
+        Ok(Some(value))
+    }
+
+    /// Send a request that must answer with a body.
+    async fn fetch(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> anyhow::Result<Value> {
+        self.send(method, path, query, body)
+            .await?
+            .ok_or_else(|| anyhow!("the board answered with no body"))
+    }
+
+    /// Print the raw answer under `--json`, or the summary `human` makes of it.
+    fn print<T: DeserializeOwned>(
+        &self,
+        value: &Value,
+        human: impl FnOnce(T) -> String,
+    ) -> anyhow::Result<()> {
+        if self.json {
+            println!("{value}");
+        } else {
+            let parsed = T::deserialize(value).context("unexpected answer from the board")?;
+            let text = human(parsed);
+            print!("{text}");
+            if !text.ends_with('\n') {
+                println!();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn task_path(id: impl fmt::Display) -> String {
+    format!("/tasks/{id}")
+}
+
+fn lease_path(id: impl fmt::Display, action: &str) -> String {
+    format!("/leases/{id}/{action}")
+}
+
+/// What an accepted command did to its task, in one line.
+fn command_summary(verb: &str) -> impl FnOnce(CommandReply) -> String + '_ {
+    move |reply| match reply.task {
+        Some(task) => format!("{verb} {}", output::task_line(&task)),
+        None => verb.to_owned(),
+    }
+}
+
+// ---- board task ... ----------------------------------------------------------
+
+pub async fn task(args: TaskArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    match args.command {
+        TaskCommand::Create(create) => task_create(&client, create).await?,
+        TaskCommand::List { state, task_type } => {
+            let mut query = Vec::new();
+            if let Some(state) = &state {
+                query.push(("state", state.as_str()));
+            }
+            if let Some(task_type) = &task_type {
+                query.push(("type", task_type.as_str()));
+            }
+            let tasks = client.fetch(Method::GET, "/tasks", &query, None).await?;
+            client.print(&tasks, |tasks: Vec<Task>| output::task_table(&tasks))?;
+        }
+        TaskCommand::Show { id } => {
+            let task = client.fetch(Method::GET, &task_path(id), &[], None).await?;
+            client.print(&task, |task: Task| output::task_details(&task))?;
+        }
+        TaskCommand::Events { id } => {
+            let path = format!("{}/events", task_path(id));
+            let events = client.fetch(Method::GET, &path, &[], None).await?;
+            client.print(&events, |events: Vec<Event>| {
+                events
+                    .iter()
+                    .map(|e| output::event_line(e) + "\n")
+                    .collect()
+            })?;
+        }
+        TaskCommand::Update(update) => task_update(&client, update).await?,
+        TaskCommand::Cancel { id, reason } => {
+            let path = format!("{}/cancel", task_path(id));
+            let reply = client
+                .fetch(Method::POST, &path, &[], Some(json!({ "reason": reason })))
+                .await?;
+            client.print(&reply, command_summary("cancelled"))?;
+        }
+        TaskCommand::Comment { id, body } => {
+            let path = format!("{}/comments", task_path(id));
+            let reply = client
+                .fetch(Method::POST, &path, &[], Some(json!({ "body": body })))
+                .await?;
+            client.print(&reply, command_summary("commented on"))?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn inputs_object(inputs: &Inputs, mut base: Map<String, Value>) -> Value {
+    for (key, value) in inputs.pairs() {
+        base.insert(key.clone(), value.clone());
+    }
+    Value::Object(base)
+}
+
+async fn task_create(client: &Client, args: CreateArgs) -> anyhow::Result<()> {
+    let title = args.title.unwrap_or_else(|| {
+        let mut title = args.task_type.clone();
+        for (key, value) in args.inputs.pairs() {
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            title.push_str(&format!(" {key}={value}"));
+        }
+        title
+    });
+    let body = json!({
+        "task_type": args.task_type,
+        "title": title,
+        "inputs": inputs_object(&args.inputs, Map::new()),
+        "deps": args.deps,
+        "parent": args.parent,
+        "priority": args.priority,
+        "source": { "system": args.source },
+        "idempotency_key": args.idempotency_key,
+    });
+    let reply = client
+        .fetch(Method::POST, "/tasks", &[], Some(body))
+        .await?;
+    client.print(&reply, |reply: CommandReply| {
+        // A repeated idempotency key answers with the earlier task and no events.
+        let verb = if reply.events.is_empty() {
+            "existing"
+        } else {
+            "created"
+        };
+        command_summary(verb)(reply)
+    })
+}
+
+async fn task_update(client: &Client, args: UpdateArgs) -> anyhow::Result<()> {
+    if args.title.is_none() && args.priority.is_none() && args.inputs.is_empty() {
+        bail!("nothing to update: give --title, --priority, --input or --input-json");
+    }
+    let path = task_path(args.id);
+    let mut patch = Map::new();
+    let mut expected_version = args.expected_version;
+    if !args.inputs.is_empty() || expected_version.is_none() {
+        // Read the task to merge inputs into, or for the version to expect.
+        // If it changes before the update lands, the update is refused (409).
+        let current: Task =
+            serde_json::from_value(client.fetch(Method::GET, &path, &[], None).await?)
+                .context("unexpected answer from the board")?;
+        expected_version.get_or_insert(current.version);
+        if !args.inputs.is_empty() {
+            let base = match current.inputs {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            };
+            patch.insert("inputs".into(), inputs_object(&args.inputs, base));
+        }
+    }
+    if let Some(title) = args.title {
+        patch.insert("title".into(), Value::String(title));
+    }
+    if let Some(priority) = args.priority {
+        patch.insert("priority".into(), priority.into());
+    }
+    patch.insert("expected_version".into(), expected_version.into());
+    let reply = client
+        .fetch(Method::PATCH, &path, &[], Some(Value::Object(patch)))
+        .await?;
+    client.print(&reply, command_summary("updated"))
+}
+
+// ---- board claim | heartbeat | release | submit --------------------------------
+
+pub async fn claim(args: ClaimArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    let answer = match (&args.id, &args.task_type) {
+        (Some(id), _) => {
+            let path = format!("{}/claim", task_path(id));
+            client.send(Method::POST, &path, &[], None).await?
+        }
+        (None, Some(task_type)) => {
+            let body = json!({ "task_type": task_type });
+            client
+                .send(Method::POST, "/tasks/claim", &[], Some(body))
+                .await?
+        }
+        (None, None) => unreachable!("clap requires a task id or --type"),
+    };
+    let Some(reply) = answer else {
+        // 204: nothing of that type is queued. Not an error: a worker polls.
+        eprintln!("nothing to claim");
+        return Ok(ExitCode::SUCCESS);
+    };
+    client.print(&reply, |reply: CommandReply| match &reply.lease {
+        Some(lease) => output::lease_line(lease),
+        None => "claimed".to_owned(),
+    })?;
+    if args.hold {
+        let parsed: CommandReply =
+            serde_json::from_value(reply).context("unexpected answer from the board")?;
+        let lease = parsed
+            .lease
+            .ok_or_else(|| anyhow!("the claim answered with no lease"))?;
+        let claimed_at = parsed
+            .events
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::TaskClaimed { .. }))
+            .map(|e| e.at);
+        hold(&client, lease, claimed_at).await?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// How long to wait before the next heartbeat: a third of the lease's
+/// length, measured on the server's clock (expiry minus the last heartbeat,
+/// or minus the claim), so a skewed local clock does not matter.
+fn heartbeat_every(lease: &Lease, claimed_at: Option<OffsetDateTime>) -> Duration {
+    let from = lease.last_heartbeat.or(claimed_at);
+    let length: time::Duration =
+        from.map_or(time::Duration::seconds(3), |from| lease.expires_at - from);
+    let every = (length / 3_i32).max(time::Duration::milliseconds(100));
+    Duration::try_from(every).unwrap_or(Duration::from_secs(1))
+}
+
+/// Heartbeat until Ctrl-C, then release. A worker killed outright sends
+/// nothing: its lease runs out and the sweeper returns the task to the queue.
+async fn hold(
+    client: &Client,
+    mut lease: Lease,
+    claimed_at: Option<OffsetDateTime>,
+) -> anyhow::Result<()> {
+    let mut stop = pin!(tokio::signal::ctrl_c());
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(heartbeat_every(&lease, claimed_at)) => {
+                let reply = client
+                    .fetch(Method::POST, &lease_path(lease.id, "heartbeat"), &[], None)
+                    .await
+                    .context("heartbeat failed; the lease is lost")?;
+                let reply: CommandReply = serde_json::from_value(reply)
+                    .context("unexpected answer from the board")?;
+                if let Some(next) = reply.lease {
+                    lease = next;
+                }
+            }
+            _ = &mut stop => {
+                client
+                    .fetch(Method::POST, &lease_path(lease.id, "release"), &[], None)
+                    .await
+                    .context("release failed")?;
+                eprintln!("released lease {}", lease.id);
+                return Ok(());
+            }
+        }
+    }
+}
+
+pub async fn heartbeat(args: LeaseArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    let path = lease_path(args.lease, "heartbeat");
+    let reply = client.fetch(Method::POST, &path, &[], None).await?;
+    client.print(&reply, |reply: CommandReply| {
+        match (&reply.lease, &reply.task) {
+            (Some(lease), Some(task)) => {
+                format!("{}  ({})", output::lease_line(lease), task.state)
+            }
+            _ => "heartbeat".to_owned(),
+        }
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub async fn release(args: LeaseArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    let path = lease_path(args.lease, "release");
+    let reply = client.fetch(Method::POST, &path, &[], None).await?;
+    client.print(&reply, command_summary("released"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub async fn submit(args: SubmitArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    let result = match (args.result, &args.result_file) {
+        (Some(result), _) => result,
+        (None, Some(file)) => {
+            let text = std::fs::read_to_string(file)
+                .with_context(|| format!("{}: could not read", file.display()))?;
+            serde_json::from_str(&text)
+                .with_context(|| format!("{}: not valid JSON", file.display()))?
+        }
+        (None, None) => unreachable!("clap requires --result or --result-file"),
+    };
+    let path = lease_path(args.lease, "submit");
+    let reply = client
+        .fetch(Method::POST, &path, &[], Some(json!({ "result": result })))
+        .await?;
+    client.print(&reply, command_summary("submitted"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magent_core::{LeaseId, TaskId, WorkerId};
+    use time::macros::datetime;
+
+    fn lease(last: Option<OffsetDateTime>) -> Lease {
+        Lease {
+            id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse::<LeaseId>().unwrap(),
+            task: "01ARZ3NDEKTSV4RRFFQ69G5FAW".parse::<TaskId>().unwrap(),
+            worker: WorkerId::from("w"),
+            expires_at: datetime!(2026-12-08 10:05 UTC),
+            last_heartbeat: last,
+        }
+    }
+
+    #[test]
+    fn heartbeats_come_at_a_third_of_the_lease() {
+        let claimed = Some(datetime!(2026-12-08 10:00 UTC));
+        assert_eq!(
+            heartbeat_every(&lease(None), claimed),
+            Duration::from_secs(100)
+        );
+        let beat = Some(datetime!(2026-12-08 10:04 UTC));
+        assert_eq!(
+            heartbeat_every(&lease(beat), claimed),
+            Duration::from_secs(20)
+        );
+    }
+
+    #[test]
+    fn api_errors_read_the_error_body() {
+        let body = br#"{"error":{"rule":"version_conflict","reason":"stale","event":"E1"}}"#;
+        let failure = ApiFailure::from_body(StatusCode::CONFLICT, body);
+        assert_eq!(
+            failure.to_string(),
+            "409 version_conflict: stale (recorded as event E1)"
+        );
+        let failure = ApiFailure::from_body(StatusCode::BAD_GATEWAY, b"upstream down");
+        assert_eq!(failure.to_string(), "502 http: upstream down");
+    }
+}

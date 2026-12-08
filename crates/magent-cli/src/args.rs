@@ -1,0 +1,352 @@
+//! The command line, as clap parses it.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::{ArgGroup, Args, Parser, Subcommand};
+use magent_core::{LeaseId, TaskId};
+use serde_json::Value;
+
+/// A task board where agents and humans are interchangeable workers.
+#[derive(Debug, Parser)]
+#[command(name = "board", version)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Top,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Top {
+    /// Run the board: the HTTP API and the lease sweeper.
+    Serve(ServeArgs),
+    /// Create, read and change tasks.
+    Task(TaskArgs),
+    /// Claim a task, as an agent; prints the lease.
+    Claim(ClaimArgs),
+    /// Keep a lease alive; the first heartbeat starts the task.
+    Heartbeat(LeaseArgs),
+    /// Hand a claimed task back to the queue.
+    Release(LeaseArgs),
+    /// Submit a claimed task's result.
+    Submit(SubmitArgs),
+    /// Check the tasks table against the event log, or rebuild it.
+    Replay(ReplayArgs),
+}
+
+/// Where the board is and who is asking. Global, so it may come before or
+/// after the subcommand.
+#[derive(Debug, Clone, Args)]
+pub struct Remote {
+    /// The board's base URL.
+    #[arg(
+        long,
+        env = "BOARD_URL",
+        default_value = "http://127.0.0.1:7700",
+        global = true
+    )]
+    pub url: String,
+    /// Bearer token; in week 1, one listed in the server's tokens file.
+    #[arg(long, env = "BOARD_TOKEN", hide_env_values = true, global = true)]
+    pub token: Option<String>,
+    /// Print the API's JSON answer, one line, instead of a summary.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// The SQLite database file, created if missing.
+    #[arg(long, default_value = "board.sqlite")]
+    pub db: PathBuf,
+    /// The directory of task type policies.
+    #[arg(long, default_value = "policies")]
+    pub policies: PathBuf,
+    /// Dev workers to seed into the workers table.
+    #[arg(long, default_value = "fixtures/workers.dev.yaml")]
+    pub workers: PathBuf,
+    /// Dev bearer tokens and the actor each acts as.
+    #[arg(long, default_value = "fixtures/tokens.dev.yaml")]
+    pub tokens: PathBuf,
+    /// Address to listen on; port 0 picks a free one.
+    #[arg(long, default_value = "127.0.0.1:7700")]
+    pub addr: SocketAddr,
+    /// How often the lease sweeper looks for expired leases, in milliseconds.
+    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
+    pub sweep_ms: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    #[command(subcommand)]
+    pub command: TaskCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    /// Create a task.
+    Create(CreateArgs),
+    /// List tasks, oldest first.
+    List {
+        /// Only tasks in this state.
+        #[arg(long, value_parser = STATES)]
+        state: Option<String>,
+        /// Only tasks of this type.
+        #[arg(long = "type")]
+        task_type: Option<String>,
+    },
+    /// Show one task.
+    Show { id: TaskId },
+    /// Show a task's events, refusals included.
+    Events { id: TaskId },
+    /// Change a task's title, inputs or priority while it is not claimed.
+    Update(UpdateArgs),
+    /// Cancel a task that is not claimed.
+    Cancel {
+        id: TaskId,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Add a comment to a task.
+    Comment { id: TaskId, body: String },
+}
+
+const STATES: [&str; 7] = [
+    "blocked",
+    "queued",
+    "claimed",
+    "in_progress",
+    "awaiting_approval",
+    "done",
+    "cancelled",
+];
+
+#[derive(Debug, Args)]
+pub struct Inputs {
+    /// An input as a string: `--input range=v1.2..v1.3`. Repeatable.
+    #[arg(long = "input", value_name = "KEY=VALUE", value_parser = string_input)]
+    pub string_inputs: Vec<(String, Value)>,
+    /// An input as JSON: `--input-json langs='["fr","de"]'`. Repeatable.
+    #[arg(long = "input-json", value_name = "KEY=JSON", value_parser = json_input)]
+    pub json_inputs: Vec<(String, Value)>,
+}
+
+impl Inputs {
+    pub fn is_empty(&self) -> bool {
+        self.string_inputs.is_empty() && self.json_inputs.is_empty()
+    }
+
+    /// Every input, `--input` first, in the order given.
+    pub fn pairs(&self) -> impl Iterator<Item = &(String, Value)> {
+        self.string_inputs.iter().chain(&self.json_inputs)
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct CreateArgs {
+    /// The task type; names a policy file.
+    #[arg(long = "type")]
+    pub task_type: String,
+    /// Defaults to the type followed by the inputs.
+    #[arg(long)]
+    pub title: Option<String>,
+    #[command(flatten)]
+    pub inputs: Inputs,
+    /// Higher is claimed first within a type.
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    pub priority: i32,
+    /// A task that must be done first. Repeatable.
+    #[arg(long = "dep", value_name = "TASK")]
+    pub deps: Vec<TaskId>,
+    /// The pipeline task that spawned this one.
+    #[arg(long, value_name = "TASK")]
+    pub parent: Option<TaskId>,
+    /// A repeated key returns the task the first create made.
+    #[arg(long)]
+    pub idempotency_key: Option<String>,
+    /// The `source.system` recorded on the task.
+    #[arg(long, default_value = "cli")]
+    pub source: String,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    pub id: TaskId,
+    /// The version the change is based on; a stale one is refused (409).
+    /// Defaults to the version read just before the update.
+    #[arg(long)]
+    pub expected_version: Option<u64>,
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Inputs given here are merged into the task's current inputs.
+    #[command(flatten)]
+    pub inputs: Inputs,
+    #[arg(long, allow_negative_numbers = true)]
+    pub priority: Option<i32>,
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("target").required(true).args(["id", "task_type"])))]
+pub struct ClaimArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    /// Claim this task.
+    pub id: Option<TaskId>,
+    /// Or claim the next queued task of this type, highest priority first.
+    #[arg(long = "type")]
+    pub task_type: Option<String>,
+    /// Keep the lease alive with heartbeats until interrupted, then release
+    /// it. Starts the task with the first heartbeat.
+    #[arg(long)]
+    pub hold: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LeaseArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    pub lease: LeaseId,
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("payload").required(true).args(["result", "result_file"])))]
+pub struct SubmitArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    pub lease: LeaseId,
+    /// The result, as JSON; checked against the type's output schema.
+    #[arg(long, value_parser = json_value)]
+    pub result: Option<Value>,
+    /// Or read the result's JSON from a file.
+    #[arg(long)]
+    pub result_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("mode").required(true).args(["check", "rebuild"])))]
+pub struct ReplayArgs {
+    /// The SQLite database file.
+    #[arg(long, default_value = "board.sqlite")]
+    pub db: PathBuf,
+    /// Compare the tasks table with the fold of the log; exit 1 if they differ.
+    #[arg(long)]
+    pub check: bool,
+    /// Throw the tasks table away and fold it again from the log.
+    #[arg(long)]
+    pub rebuild: bool,
+}
+
+fn split(raw: &str) -> Result<(&str, &str), String> {
+    match raw.split_once('=') {
+        Some((key, value)) if !key.is_empty() => Ok((key, value)),
+        _ => Err(format!("expected KEY=VALUE, got {raw:?}")),
+    }
+}
+
+fn string_input(raw: &str) -> Result<(String, Value), String> {
+    let (key, value) = split(raw)?;
+    Ok((key.to_owned(), Value::String(value.to_owned())))
+}
+
+fn json_input(raw: &str) -> Result<(String, Value), String> {
+    let (key, value) = split(raw)?;
+    Ok((key.to_owned(), json_value(value)?))
+}
+
+fn json_value(raw: &str) -> Result<Value, String> {
+    serde_json::from_str(raw).map_err(|e| format!("not valid JSON: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use serde_json::json;
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn inputs_split_on_the_first_equals_sign() {
+        assert_eq!(
+            string_input("range=v1.2..v1.3").unwrap(),
+            ("range".to_owned(), json!("v1.2..v1.3"))
+        );
+        assert_eq!(
+            string_input("expr=a=b").unwrap(),
+            ("expr".to_owned(), json!("a=b"))
+        );
+        assert_eq!(string_input("empty=").unwrap().1, json!(""));
+        assert!(string_input("noequals").is_err());
+        assert!(string_input("=value").is_err());
+    }
+
+    #[test]
+    fn json_inputs_are_parsed() {
+        assert_eq!(
+            json_input(r#"langs=["fr","de"]"#).unwrap().1,
+            json!(["fr", "de"])
+        );
+        assert_eq!(json_input("n=3").unwrap().1, json!(3));
+        assert!(json_input("n=not json").is_err());
+    }
+
+    #[test]
+    fn claim_needs_a_task_or_a_type() {
+        assert!(Cli::try_parse_from(["board", "claim"]).is_err());
+        assert!(Cli::try_parse_from(["board", "claim", "--type", "t"]).is_ok());
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        assert!(Cli::try_parse_from(["board", "claim", id, "--type", "t"]).is_err());
+    }
+
+    #[test]
+    fn replay_needs_check_or_rebuild() {
+        assert!(Cli::try_parse_from(["board", "replay"]).is_err());
+        assert!(Cli::try_parse_from(["board", "replay", "--check"]).is_ok());
+        assert!(Cli::try_parse_from(["board", "replay", "--check", "--rebuild"]).is_err());
+    }
+
+    #[test]
+    fn remote_options_go_before_or_after_the_subcommand() {
+        let cli =
+            Cli::try_parse_from(["board", "task", "--json", "list", "--url", "http://x"]).unwrap();
+        let Top::Task(args) = cli.command else {
+            panic!("not a task command")
+        };
+        assert!(args.remote.json);
+        assert_eq!(args.remote.url, "http://x");
+    }
+
+    #[test]
+    fn create_takes_both_kinds_of_input_next_to_json_output() {
+        let cli = Cli::try_parse_from([
+            "board",
+            "task",
+            "create",
+            "--type",
+            "t",
+            "--input",
+            "a=1",
+            "--input-json",
+            "b=1",
+            "--json",
+        ])
+        .unwrap();
+        let Top::Task(TaskArgs {
+            remote,
+            command: TaskCommand::Create(create),
+        }) = cli.command
+        else {
+            panic!("not a create")
+        };
+        assert!(remote.json);
+        let inputs: Vec<_> = create.inputs.pairs().cloned().collect();
+        assert_eq!(
+            inputs,
+            [("a".to_owned(), json!("1")), ("b".to_owned(), json!(1))]
+        );
+    }
+}
