@@ -409,6 +409,7 @@ async fn the_projection_keeps_the_submission_and_the_feedback() {
         Command::Submit {
             lease,
             result: serde_json::json!({ "markdown": "# v1.3" }),
+            transcripts: Vec::new(),
         },
         worker.clone(),
     )

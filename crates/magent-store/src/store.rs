@@ -443,7 +443,8 @@ pub(crate) async fn update_task(
     }
 }
 
-/// Keep the leases table in step with the lease events.
+/// Keep the leases table in step with the lease events, and the
+/// transcripts table with `transcript_attached`.
 pub(crate) async fn sync_lease(
     tx: &mut Transaction<'static, Sqlite>,
     event: &Event,
@@ -484,6 +485,24 @@ pub(crate) async fn sync_lease(
                 .bind(lease.to_string())
                 .execute(&mut **tx)
                 .await?;
+        }
+        // D8: the confirmed transcript is no longer waiting on the submit.
+        EventKind::TranscriptAttached {
+            transcript, lease, ..
+        } => {
+            let done = sqlx::query(
+                "UPDATE transcripts SET attached_at = ?                  WHERE id = ? AND lease_id = ? AND attached_at IS NULL",
+            )
+            .bind(crate::rows::time_to_text(event.at)?)
+            .bind(transcript.to_string())
+            .bind(lease.to_string())
+            .execute(&mut **tx)
+            .await?;
+            if done.rows_affected() != 1 {
+                return Err(StoreError::InvalidAppend(
+                    "transcript_attached names no waiting upload of its lease",
+                ));
+            }
         }
         EventKind::TaskCreated { .. }
         | EventKind::TaskUpdated { .. }

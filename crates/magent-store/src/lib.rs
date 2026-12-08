@@ -49,9 +49,11 @@ mod error;
 mod replay;
 mod rows;
 mod store;
+mod transcripts;
 mod workers;
 
 pub use error::StoreError;
 pub use replay::{ProjectionDiff, Rebuilt};
 pub use store::{Appended, NewEvent, Store};
+pub use transcripts::{StoredTranscript, UploadGrant};
 pub use workers::{AppendedWorker, StoredToken, TokenOwner, WORKER_DISABLED};

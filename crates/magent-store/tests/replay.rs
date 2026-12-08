@@ -396,6 +396,7 @@ impl Session {
                     Command::Submit {
                         lease: self.lease(slot).await,
                         result: json!({ "ok": true }),
+                        transcripts: Vec::new(),
                     },
                     actor(who),
                 )

@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use magent_core::{
     Actor, ActorKind, ApplyError, Autonomy, ClaimTarget, Command, EventKind, Rejection, TaskPatch,
-    TaskState, WorkerId, apply, decide,
+    TaskState, TranscriptId, UploadedTranscript, WorkerId, apply, decide,
 };
 use serde_json::json;
 use time::Duration;
@@ -100,6 +100,7 @@ fn issue(b: &mut common::Board, cmd: Cmd) -> Result<Vec<EventKind>, Rejection> {
             Command::Submit {
                 lease,
                 result: json!({ "markdown": "x" }),
+                transcripts: Vec::new(),
             },
             agent(WORKER),
         ),
@@ -262,6 +263,7 @@ fn commands_on_a_missing_task_are_refused() {
         Command::Submit {
             lease: lease_id(1),
             result: json!({}),
+            transcripts: Vec::new(),
         },
         Command::ExpireLease { lease: lease_id(1) },
     ];
@@ -616,6 +618,7 @@ fn lease_commands_need_the_live_lease() {
             Command::Submit {
                 lease: wrong,
                 result: json!({}),
+                transcripts: Vec::new(),
             },
         ];
         for cmd in cmds {
@@ -654,6 +657,7 @@ fn an_expired_lease_cannot_be_used() {
             Command::Submit {
                 lease,
                 result: json!({}),
+                transcripts: Vec::new(),
             },
             agent(WORKER),
         )
@@ -704,6 +708,7 @@ fn submit_waits_for_approval_up_to_l2_and_is_done_from_l3() {
             Command::Submit {
                 lease,
                 result: json!({ "markdown": "# v1.3" }),
+                transcripts: Vec::new(),
             },
             ctx,
         )
@@ -1059,4 +1064,69 @@ fn rejection_rules_are_stable() {
         // The serialised tag matches the rule name.
         assert_eq!(serde_json::to_value(&rejection).unwrap()["rule"], rule);
     }
+}
+
+fn uploaded(n: u128, session: &str) -> UploadedTranscript {
+    UploadedTranscript {
+        id: TranscriptId(ulid(500 + n)),
+        session: session.into(),
+        bytes: 100 + n as u64,
+        sha256: "ab".repeat(32),
+        redactions: n as u64,
+    }
+}
+
+/// D8: a submit attaches the confirmed transcripts, each before the result,
+/// and refuses one that was not uploaded on the lease or is listed twice.
+#[test]
+fn submit_attaches_confirmed_transcripts() {
+    let mut b = board_in(InProgress);
+    let lease = b.lease_id();
+    let mut ctx = b.ctx(agent(WORKER));
+    ctx.transcripts = vec![uploaded(1, "s1"), uploaded(2, "s2")];
+    let submit = |transcripts: Vec<TranscriptId>| Command::Submit {
+        lease,
+        result: json!({ "markdown": "# v1.3" }),
+        transcripts,
+    };
+
+    let unknown = TranscriptId(ulid(999));
+    let err = decide(&submit(vec![unknown]), Some(b.task()), &ctx).unwrap_err();
+    assert_eq!(err.rule(), "invalid_input");
+    let one = uploaded(1, "s1").id;
+    let err = decide(&submit(vec![one, one]), Some(b.task()), &ctx).unwrap_err();
+    assert_eq!(err.rule(), "invalid_input");
+
+    let version = b.version();
+    let kinds = b.run_with(submit(vec![uploaded(2, "s2").id]), ctx).unwrap();
+    let names: Vec<&str> = kinds.iter().map(EventKind::name).collect();
+    assert_eq!(names, ["transcript_attached", "result_submitted"]);
+    assert!(matches!(
+        &kinds[0],
+        EventKind::TranscriptAttached { session, bytes: 102, redactions: 2, lease: l, .. }
+            if session == "s2" && *l == lease
+    ));
+    assert_eq!(b.state(), AwaitingApproval);
+    assert_eq!(b.version(), version + 2);
+}
+
+/// A transcript rides on a live claim only: the log refuses one after it.
+#[test]
+fn transcript_attached_applies_only_while_claimed() {
+    let b = board_in(AwaitingApproval);
+    let mut event = b.events.last().unwrap().clone();
+    event.version = Some(b.version() + 1);
+    event.kind = EventKind::TranscriptAttached {
+        transcript: TranscriptId(ulid(501)),
+        lease: lease_id(1),
+        session: "s1".into(),
+        bytes: 1,
+        sha256: String::new(),
+        redactions: 0,
+    };
+    let err = apply(Some(b.task().clone()), &event).unwrap_err();
+    assert!(
+        matches!(err, ApplyError::InvalidTransition { .. }),
+        "{err:?}"
+    );
 }

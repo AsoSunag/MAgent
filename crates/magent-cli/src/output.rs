@@ -16,6 +16,28 @@ pub struct CommandReply {
     /// After a claim or a heartbeat.
     #[serde(default)]
     pub lease: Option<Lease>,
+    /// After a person's claim: the claim's transcript upload token.
+    #[serde(default)]
+    pub upload: Option<UploadToken>,
+}
+
+/// The transcript upload token of a person's claim (D8).
+#[derive(Debug, Deserialize, Serialize)]
+pub struct UploadToken {
+    pub token: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+/// An uploaded transcript, as `GET /leases/{id}/transcripts` lists it.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TranscriptView {
+    pub id: magent_core::TranscriptId,
+    pub session: String,
+    pub bytes: u64,
+    pub redactions: u64,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub attached_at: Option<OffsetDateTime>,
 }
 
 /// The body of an accepted registry command.
@@ -241,6 +263,12 @@ pub fn event_line(event: &Event) -> String {
             "at {autonomy:?}{}",
             version_suffix(worker_version.as_deref())
         ),
+        EventKind::TranscriptAttached {
+            session,
+            bytes,
+            redactions,
+            ..
+        } => format!("session {session} ({bytes} bytes, {redactions} redacted)"),
         EventKind::ResultApproved { worker_version } => {
             format!("result{}", version_suffix(worker_version.as_deref()))
         }

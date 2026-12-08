@@ -229,6 +229,7 @@ fn claims_and_results_record_the_worker_version() {
             Command::Submit {
                 lease,
                 result: json!({"markdown": "# v1.4"}),
+                transcripts: Vec::new(),
             },
             ctx,
         )

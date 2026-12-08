@@ -231,6 +231,7 @@ pub fn board_in(state: TaskState) -> Board {
                 Command::Submit {
                     lease,
                     result: json!({ "markdown": "# v1.3" }),
+                    transcripts: Vec::new(),
                 },
                 ctx,
             )

@@ -6,6 +6,10 @@
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+# Their uploaded transcripts (board serve --data-dir).
+/board.data/
+# A claim context holds an upload token (board claim).
+.magent/
 
 # The week 1 database the 0002 migration test upgrades.
 !crates/magent-store/tests/fixtures/*.sqlite
