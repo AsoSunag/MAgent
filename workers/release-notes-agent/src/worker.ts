@@ -1,0 +1,222 @@
+// The worker loop: claim the next release-notes.draft, keep its lease alive,
+// draft the notes, submit them. A lease the board takes back (the task was
+// cancelled, or the lease expired) aborts the drafting run at once.
+
+import { setTimeout as sleep } from "node:timers/promises";
+
+import { BoardError, type BoardClient, type Claim } from "./client.js";
+import type { Drafter } from "./drafter.js";
+import { ReleaseNotesInputs, type TaskState } from "./schemas.js";
+
+export const TASK_TYPE = "release-notes.draft";
+
+/** Never heartbeat more often than this, whatever the lease. */
+const MIN_HEARTBEAT_MS = 100;
+
+export type Outcome =
+  /** Nothing was queued. */
+  | { kind: "idle" }
+  /** The notes were submitted; `state` is the task's state after it. */
+  | { kind: "submitted"; taskId: string; state: TaskState }
+  /** The board took the lease back; nothing was submitted. */
+  | { kind: "lost"; taskId: string; reason: string }
+  /** Drafting or submitting failed; the lease was released. */
+  | { kind: "failed"; taskId: string; error: unknown }
+  /** The worker was asked to stop; the lease was released. */
+  | { kind: "stopped"; taskId: string };
+
+export interface WorkerOptions {
+  client: BoardClient;
+  drafter: Drafter;
+  log?: (line: string) => void;
+}
+
+/** Claim and work at most one task. `stop` ends the work early. */
+export async function workOne(
+  options: WorkerOptions,
+  stop: AbortSignal = new AbortController().signal,
+): Promise<Outcome> {
+  const { client, drafter } = options;
+  const log = options.log ?? (() => undefined);
+
+  const claim = await client.claimNext(TASK_TYPE);
+  if (claim === null) return { kind: "idle" };
+  const { task, lease } = claim;
+  log(`claimed ${task.id} (lease ${lease.id}, ${claim.leaseMs} ms)`);
+
+  const keeper = new LeaseKeeper(client, claim, log);
+  await keeper.beat(); // the first heartbeat starts the task
+  const lostAtStart = keeper.lostReason();
+  if (lostAtStart !== undefined) return { kind: "lost", taskId: task.id, reason: lostAtStart };
+  keeper.start();
+
+  const signal = AbortSignal.any([keeper.lost, stop]);
+  try {
+    const inputs = ReleaseNotesInputs.parse(task.inputs);
+    const markdown = await drafter.draft({
+      taskId: task.id,
+      title: task.title,
+      range: inputs.range,
+      ...(task.feedback === undefined ? {} : { feedback: task.feedback }),
+      signal,
+    });
+    signal.throwIfAborted();
+    // No heartbeat may race the submit: the board would refuse it once the
+    // lease is closed, and that refusal is not a lost lease.
+    await keeper.stop();
+    const lostBeforeSubmit = keeper.lostReason();
+    if (lostBeforeSubmit !== undefined) {
+      return { kind: "lost", taskId: task.id, reason: lostBeforeSubmit };
+    }
+    const submitted = await client.submit(lease.id, { markdown });
+    const state = submitted.task?.state ?? "awaiting_approval";
+    log(`submitted ${task.id}: ${state}`);
+    return { kind: "submitted", taskId: task.id, state };
+  } catch (error) {
+    await keeper.stop();
+    const lost = keeper.lostReason();
+    if (lost !== undefined) {
+      log(`lost ${task.id}: ${lost}`);
+      return { kind: "lost", taskId: task.id, reason: lost };
+    }
+    if (error instanceof BoardError && error.leaseGone) {
+      const reason = `${error.status} ${error.rule}`;
+      log(`lost ${task.id}: ${reason}`);
+      return { kind: "lost", taskId: task.id, reason };
+    }
+    await releaseQuietly(client, lease.id, log);
+    if (stop.aborted) {
+      log(`stopped; released ${task.id}`);
+      return { kind: "stopped", taskId: task.id };
+    }
+    log(`failed ${task.id}: ${describe(error)}; released it`);
+    return { kind: "failed", taskId: task.id, error };
+  }
+}
+
+export interface RunOptions extends WorkerOptions {
+  /** How long to wait when nothing is queued. */
+  pollMs: number;
+  /** Work at most one task, then return. */
+  once?: boolean;
+}
+
+/** Work tasks until `stop` is aborted (or after one task with `once`). */
+export async function run(options: RunOptions, stop: AbortSignal): Promise<void> {
+  const log = options.log ?? (() => undefined);
+  let backoff = options.pollMs;
+  while (!stop.aborted) {
+    let outcome: Outcome;
+    try {
+      outcome = await workOne(options, stop);
+    } catch (error) {
+      // The board could not be reached, or refused the claim itself.
+      log(`claim failed: ${describe(error)}`);
+      if (error instanceof BoardError && (error.status === 401 || error.status === 403)) throw error;
+      outcome = { kind: "failed", taskId: "", error };
+    }
+    if (options.once === true && outcome.kind !== "idle") return;
+    if (outcome.kind === "failed") {
+      // Don't spin on a task that fails every time: wait longer each time.
+      await pause(backoff, stop);
+      backoff = Math.min(backoff * 2, 5 * 60_000);
+      continue;
+    }
+    backoff = options.pollMs;
+    if (outcome.kind === "idle") {
+      if (options.once === true) return;
+      await pause(options.pollMs, stop);
+    }
+  }
+}
+
+/** Heartbeats a lease every third of its length until stopped or lost. */
+class LeaseKeeper {
+  private readonly controller = new AbortController();
+  private readonly every: number;
+  private timer: NodeJS.Timeout | undefined;
+  private inFlight: Promise<void> = Promise.resolve();
+  private stopped = false;
+  private reason: string | undefined;
+
+  constructor(
+    private readonly client: BoardClient,
+    private readonly claim: Claim,
+    private readonly log: (line: string) => void,
+  ) {
+    this.every = Math.max(MIN_HEARTBEAT_MS, Math.floor(claim.leaseMs / 3));
+  }
+
+  /** Why the board took the lease back, once it has. */
+  lostReason(): string | undefined {
+    return this.reason;
+  }
+
+  /** Aborted when the board takes the lease back. */
+  get lost(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  async beat(): Promise<void> {
+    try {
+      await this.client.heartbeat(this.claim.lease.id);
+    } catch (error) {
+      if (error instanceof BoardError && error.leaseGone) {
+        this.lose(`${error.status} ${error.rule}`);
+      } else {
+        // A network error or a 5xx: try again at the next beat. The lease
+        // has two more beats' worth of time left.
+        this.log(`heartbeat failed, will retry: ${describe(error)}`);
+      }
+    }
+  }
+
+  start(): void {
+    if (this.stopped || this.reason !== undefined) return;
+    this.timer = setTimeout(() => {
+      this.inFlight = this.beat().then(() => {
+        this.start();
+      });
+    }, this.every);
+  }
+
+  /** Stop beating and wait for a beat in flight. */
+  async stop(): Promise<void> {
+    this.stopped = true;
+    clearTimeout(this.timer);
+    await this.inFlight;
+  }
+
+  private lose(reason: string): void {
+    if (this.reason !== undefined) return;
+    this.reason = reason;
+    this.stopped = true;
+    clearTimeout(this.timer);
+    this.controller.abort(new Error(`lease lost: ${reason}`));
+  }
+}
+
+async function releaseQuietly(
+  client: BoardClient,
+  lease: string,
+  log: (line: string) => void,
+): Promise<void> {
+  try {
+    await client.release(lease);
+  } catch (error) {
+    // The lease will expire on its own and the sweeper requeues the task.
+    log(`release failed: ${describe(error)}`);
+  }
+}
+
+async function pause(ms: number, stop: AbortSignal): Promise<void> {
+  try {
+    await sleep(ms, undefined, { signal: stop });
+  } catch {
+    // Stopped while waiting.
+  }
+}
+
+export function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
