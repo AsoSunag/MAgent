@@ -5,21 +5,30 @@ use ulid::Ulid;
 
 use crate::actor::Actor;
 use crate::command::Command;
-use crate::ids::{LeaseId, TaskId, WorkerId};
+use crate::ids::{LeaseId, TaskId, TokenId, WorkerId};
 use crate::task::{Autonomy, NewTask, TaskPatch, TaskState};
+use crate::worker::NewWorker;
 
 /// Payload schema version written into every new event.
 pub const EVENT_SCHEMA_VERSION: u16 = 1;
 
 /// One entry in the event log, the only source of truth.
+///
+/// The log holds two kinds of stream: one per task and one per worker. A
+/// task event names its task in `task_id`, a worker event its worker in
+/// `worker_id`; never both. `version` counts events within that one stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// Global order, assigned by the store on append.
     pub seq: i64,
     pub id: Ulid,
-    /// `None` only for a rejected create.
+    /// The task stream; `None` for a worker event and for a rejected create.
     pub task_id: Option<TaskId>,
-    /// The task's version after this event; `None` for `command_rejected`.
+    /// The worker stream; `None` for every task event. Absent from week 1
+    /// events, which read back as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<WorkerId>,
+    /// The stream's version after this event; `None` for `command_rejected`.
     pub version: Option<u64>,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
@@ -29,8 +38,25 @@ pub struct Event {
     pub kind: EventKind,
 }
 
-/// What happened. `apply` matches every variant, so adding one without
-/// handling it fails to compile.
+/// Which kind of stream an event belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Stream {
+    Task,
+    Worker,
+}
+
+impl Stream {
+    /// The name the store writes in its `stream` column.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stream::Task => "task",
+            Stream::Worker => "worker",
+        }
+    }
+}
+
+/// What happened. `apply` and `apply_worker` match every variant, so adding
+/// one without handling it fails to compile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
@@ -73,6 +99,28 @@ pub enum EventKind {
         /// the policy files of the day.
         autonomy: Autonomy,
     },
+    WorkerRegistered {
+        worker: NewWorker,
+    },
+    /// The whole new list, not a difference.
+    WorkerCapabilitiesChanged {
+        capabilities: Vec<String>,
+    },
+    WorkerDisabled {
+        reason: Option<String>,
+    },
+    WorkerEnabled,
+    /// The worker reported a version other than the registry's.
+    WorkerVersionChanged {
+        from: String,
+        to: String,
+    },
+    /// A new bearer token was issued for the worker, its first included;
+    /// every earlier token of the worker stops working in the same
+    /// transaction. Names the token by id: the secret is never logged.
+    WorkerTokenRotated {
+        token: TokenId,
+    },
     CommandRejected {
         command: Command,
         rule: String,
@@ -92,14 +140,55 @@ impl EventKind {
             EventKind::LeaseReleased { .. } => "lease_released",
             EventKind::LeaseExpired { .. } => "lease_expired",
             EventKind::ResultSubmitted { .. } => "result_submitted",
+            EventKind::WorkerRegistered { .. } => "worker_registered",
+            EventKind::WorkerCapabilitiesChanged { .. } => "worker_capabilities_changed",
+            EventKind::WorkerDisabled { .. } => "worker_disabled",
+            EventKind::WorkerEnabled => "worker_enabled",
+            EventKind::WorkerVersionChanged { .. } => "worker_version_changed",
+            EventKind::WorkerTokenRotated { .. } => "worker_token_rotated",
             EventKind::CommandRejected { .. } => "command_rejected",
         }
     }
 
-    /// Every event but `command_rejected` bumps the task's version by one,
+    /// The stream the event belongs to; `None` for `command_rejected`,
+    /// which may be written to either (or to none, for a refused create).
+    pub fn stream(&self) -> Option<Stream> {
+        match self {
+            EventKind::TaskCreated { .. }
+            | EventKind::TaskUpdated { .. }
+            | EventKind::TaskCancelled { .. }
+            | EventKind::CommentAdded { .. }
+            | EventKind::TaskClaimed { .. }
+            | EventKind::TaskStarted { .. }
+            | EventKind::LeaseReleased { .. }
+            | EventKind::LeaseExpired { .. }
+            | EventKind::ResultSubmitted { .. } => Some(Stream::Task),
+            EventKind::WorkerRegistered { .. }
+            | EventKind::WorkerCapabilitiesChanged { .. }
+            | EventKind::WorkerDisabled { .. }
+            | EventKind::WorkerEnabled
+            | EventKind::WorkerVersionChanged { .. }
+            | EventKind::WorkerTokenRotated { .. } => Some(Stream::Worker),
+            EventKind::CommandRejected { .. } => None,
+        }
+    }
+
+    /// Every event but `command_rejected` bumps its stream's version by one,
     /// `comment_added` included, so the version always equals the number of
-    /// task events in the log.
+    /// the stream's events in the log.
     pub fn bumps_version(&self) -> bool {
         !matches!(self, EventKind::CommandRejected { .. })
+    }
+}
+
+impl Event {
+    /// The stream this event was written to: the worker stream if it names
+    /// a worker, else the task stream (a rejected create names neither).
+    pub fn stream(&self) -> Stream {
+        if self.worker_id.is_some() {
+            Stream::Worker
+        } else {
+            Stream::Task
+        }
     }
 }

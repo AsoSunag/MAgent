@@ -31,9 +31,7 @@ pub fn lease_id(n: u128) -> LeaseId {
 }
 
 pub fn human() -> Actor {
-    Actor::Human {
-        id: "gautier".into(),
-    }
+    Actor::human("gautier")
 }
 
 pub fn agent(worker: &str) -> Actor {
@@ -173,6 +171,7 @@ impl Board {
             seq: self.events.len() as i64 + 1,
             id: ulid(10_000 + self.events.len() as u128),
             task_id,
+            worker_id: None,
             version,
             at,
             actor,

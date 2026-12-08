@@ -37,6 +37,11 @@ ulid_id!(
     /// Identifies one claim on a task, from claim to release, expiry or submit.
     LeaseId
 );
+ulid_id!(
+    /// Identifies one issued bearer token. The token itself is never stored
+    /// or logged; events name a token by this id only.
+    TokenId
+);
 
 /// Identifies a registered worker, such as `release-notes-agent`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

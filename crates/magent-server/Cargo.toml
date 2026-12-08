@@ -8,12 +8,14 @@ description = "The command handler, the HTTP API, the Clock and the lease sweepe
 
 [dependencies]
 axum.workspace = true
+getrandom.workspace = true
 magent-core.workspace = true
 magent-policy.workspace = true
 magent-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["time"] }
@@ -23,6 +25,7 @@ ulid.workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 insta.workspace = true
+sqlx.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tower.workspace = true

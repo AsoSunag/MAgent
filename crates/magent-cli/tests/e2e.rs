@@ -31,6 +31,8 @@ struct Board {
     child: Child,
     url: String,
     db: PathBuf,
+    /// The admin token the server printed at startup, if it printed one.
+    admin: Option<String>,
     /// Taken by `stop`, so the database outlives the server.
     dir: Option<TempDir>,
 }
@@ -53,21 +55,30 @@ impl Board {
             assert!(policy.contains(&format!("lease_seconds: {seconds}\n")));
         }
         std::fs::write(policies.join(file), policy).unwrap();
-        Board::serve(dir, &policies)
+        Board::serve(dir, &policies, true)
     }
 
-    fn serve(dir: TempDir, policies: &Path) -> Board {
+    /// Serve the database in `dir`, with the dev workers and tokens or
+    /// without (`--no-dev-fixtures`).
+    fn serve(dir: TempDir, policies: &Path, dev_fixtures: bool) -> Board {
         let db = dir.path().join("board.sqlite");
-        let mut child = Command::new(BOARD)
+        let mut command = Command::new(BOARD);
+        command
             .arg("serve")
             .arg("--db")
             .arg(&db)
             .arg("--policies")
-            .arg(policies)
-            .arg("--workers")
-            .arg(repo("fixtures/workers.dev.yaml"))
-            .arg("--tokens")
-            .arg(repo("fixtures/tokens.dev.yaml"))
+            .arg(policies);
+        if dev_fixtures {
+            command
+                .arg("--workers")
+                .arg(repo("fixtures/workers.dev.yaml"))
+                .arg("--tokens")
+                .arg(repo("fixtures/tokens.dev.yaml"));
+        } else {
+            command.arg("--no-dev-fixtures");
+        }
+        let mut child = command
             .args(["--addr", "127.0.0.1:0", "--sweep-ms", "100"])
             .env("RUST_LOG", "warn")
             .stdout(Stdio::null())
@@ -75,28 +86,36 @@ impl Board {
             .spawn()
             .unwrap();
         // Read stderr on a thread, so a full pipe never blocks the server,
-        // and pick the address out of the "serving" line.
+        // and pick the admin token and the address out of their lines. The
+        // admin line, when there is one, comes first.
         let stderr = child.stderr.take().unwrap();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 eprintln!("[serve] {line}");
-                if let Some(url) = line.strip_prefix("board: serving ") {
-                    let _ = tx.send(url.to_owned());
+                if line.starts_with("board: admin token") || line.starts_with("board: serving ") {
+                    let _ = tx.send(line);
                 }
             }
         });
-        let url = match rx.recv_timeout(PATIENCE) {
-            Ok(url) => url,
-            Err(_) => {
-                let _ = child.kill();
-                panic!("board serve did not start; see its [serve] output above");
+        let mut admin = None;
+        let url = loop {
+            match rx.recv_timeout(PATIENCE) {
+                Ok(line) => match line.strip_prefix("board: serving ") {
+                    Some(url) => break url.to_owned(),
+                    None => admin = line.rsplit(' ').next().map(str::to_owned),
+                },
+                Err(_) => {
+                    let _ = child.kill();
+                    panic!("board serve did not start; see its [serve] output above");
+                }
             }
         };
         Board {
             child,
             url,
             db,
+            admin,
             dir: Some(dir),
         }
     }
@@ -250,7 +269,7 @@ fn cli_task_lifecycle() {
     assert_eq!(task["source"]["system"], "cli");
     assert_eq!(
         task["created_by"],
-        json!({ "kind": "human", "id": "gautier" })
+        json!({ "kind": "human", "id": "gautier", "worker": "gautier" })
     );
     assert_eq!(task["version"], 1);
 
@@ -646,4 +665,59 @@ async fn drift(db: &Path, id: &str) {
         .await
         .unwrap();
     assert_eq!(done.rows_affected(), 1);
+}
+
+/// Week 2 T1.2 through the binary: the first `board serve` on a database
+/// prints one admin token, which works; a second start prints none, and
+/// the same token still works. Without the dev fixtures, the dev tokens
+/// are unknown (401).
+#[test]
+fn the_first_start_prints_one_admin_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let policies = repo("policies");
+    let board = Board::serve(dir, &policies, false);
+    let admin = board.admin.clone().expect("the first start prints a token");
+    assert!(admin.starts_with("mgt_"), "{admin}");
+    assert_eq!(admin.len(), "mgt_".len() + 64);
+
+    let (status, tasks) = board.http("GET", "/tasks", Some(&admin), None);
+    assert_eq!(status, 200);
+    assert_eq!(tasks, json!([]));
+    let (status, body) = board.http("GET", "/tasks", Some(HUMAN), None);
+    assert_eq!(status, 401, "{body}");
+
+    // The token is nowhere in the database: only its hash.
+    let (dir, db) = board.stop();
+    let bytes = std::fs::read(&db).unwrap();
+    let needle = admin.as_bytes();
+    assert!(!bytes.windows(needle.len()).any(|w| w == needle));
+
+    let again = Board::serve(dir, &policies, false);
+    assert_eq!(again.admin, None, "a second start prints no token");
+    let (status, _) = again.http("GET", "/tasks", Some(&admin), None);
+    assert_eq!(status, 200);
+}
+
+/// Week 2 T1.3 through the binary: a connector token creates tasks but
+/// may not claim them (403, recorded), and an unknown token is a 401.
+#[test]
+fn tokens_are_scoped_through_the_binary() {
+    let board = Board::start(None);
+    let id = create(&board, "v1.2..v1.3");
+    let out = board
+        .cli("dev-connector-github", &["claim", &id])
+        .assert()
+        .failure();
+    let err = stderr(&out);
+    assert!(err.contains("403 policy.scope"), "{err}");
+    let events = board.events(&id);
+    let last = events.last().unwrap();
+    assert_eq!(last["kind"]["rule"], "policy.scope");
+
+    let out = board
+        .cli("mgt_not-issued", &["task", "list"])
+        .assert()
+        .failure();
+    assert!(stderr(&out).contains("401"), "{}", stderr(&out));
+    board.replay_check().success();
 }

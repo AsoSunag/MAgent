@@ -8,15 +8,18 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
-use magent_core::{Actor, ClaimTarget, Command, WorkerId};
-use magent_server::{App, Config, FakeClock, Tokens, router};
+use magent_core::{Actor, ClaimTarget, Command, EventKind, TokenId, WorkerId};
+use magent_server::{App, Config, FakeClock, hash_token, router};
+use magent_store::NewEvent;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use time::OffsetDateTime;
 use tower::ServiceExt;
+use ulid::Ulid;
 
 const HUMAN: &str = "dev-human-gautier";
 const AGENT: &str = "dev-agent-release-notes";
+const CONNECTOR: &str = "dev-connector-github";
 
 fn repo(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -39,11 +42,11 @@ async fn api() -> Api {
         database: dir.path().join("board.sqlite"),
         policies: repo("policies"),
         workers: Some(repo("fixtures/workers.dev.yaml")),
+        tokens: Some(repo("fixtures/tokens.dev.yaml")),
     };
     let app = App::open(&config, clock).await.unwrap();
-    let tokens = Tokens::load(repo("fixtures/tokens.dev.yaml")).unwrap();
     Api {
-        router: router(app.clone(), tokens),
+        router: router(app.clone()),
         app,
         _dir: dir,
     }
@@ -339,7 +342,8 @@ async fn task_commands_work_over_http() {
     assert_eq!(created["task"]["version"], 1);
     assert_eq!(
         created["task"]["created_by"],
-        json!({"kind": "human", "id": "gautier"})
+        json!({"kind": "human", "id": "gautier", "worker": "gautier"}),
+        "the dev human token acts through the gautier worker"
     );
     assert_eq!(created["events"][0]["kind"]["type"], "task_created");
 
@@ -550,4 +554,105 @@ async fn error_body_shape() {
     assert!(response["error"]["event"].is_string());
     response["error"]["event"] = json!("[event id]");
     insta::assert_json_snapshot!(response);
+}
+
+/// Week 2 T1.3: a token the board revoked is refused like one it never
+/// issued, before any command runs.
+#[tokio::test]
+async fn a_revoked_token_is_401() {
+    let api = api().await;
+    let id = WorkerId::from("release-notes-agent");
+    let worker = api.app.store().worker(&id).await.unwrap().unwrap();
+    let rotate = NewEvent {
+        id: Ulid::generate(),
+        at: OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap(),
+        actor: Actor::System,
+        kind: EventKind::WorkerTokenRotated {
+            token: TokenId(Ulid::generate()),
+        },
+    };
+    api.app
+        .store()
+        .append_worker(&id, Some(&worker), vec![rotate], Some(&hash_token("fresh")))
+        .await
+        .unwrap();
+    let before = api.event_count().await;
+
+    let (status, body) = api.call(Method::GET, "/tasks", Some(AGENT), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["rule"], "unauthorized");
+    let claim = json!({"task_type": "release-notes.draft"});
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/tasks/claim",
+            Some(AGENT),
+            Some(claim.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(api.event_count().await, before, "a 401 writes nothing");
+
+    // The new token works, as the same agent.
+    let (status, _) = api
+        .call(Method::POST, "/tasks/claim", Some("fresh"), Some(claim))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// Week 2 T1.3: a known token outside its scope gets 403 and the refusal
+/// is in the log: a connector may create tasks but never claim one.
+#[tokio::test]
+async fn an_out_of_scope_call_is_403_and_recorded() {
+    let api = api().await;
+    let id = api.create().await;
+
+    let (status, body) = api
+        .call(
+            Method::POST,
+            &format!("/tasks/{id}/claim"),
+            Some(CONNECTOR),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["rule"], "policy.scope");
+    assert_eq!(body["error"]["reason"], "a connector token cannot claim");
+    let event_id = body["error"]["event"].as_str().unwrap().to_owned();
+
+    let (_, events) = api.get(&format!("/tasks/{id}/events")).await;
+    let refused = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == event_id.as_str())
+        .expect("the refusal is in the task's events");
+    assert_eq!(refused["kind"]["type"], "command_rejected");
+    assert_eq!(refused["kind"]["rule"], "policy.scope");
+    assert_eq!(
+        refused["actor"],
+        json!({"kind": "connector", "name": "github"})
+    );
+    assert!(refused["version"].is_null());
+
+    // Claiming the next task is refused the same way, empty queue or not,
+    // and names no task.
+    for _ in 0..2 {
+        let (status, body) = api
+            .call(
+                Method::POST,
+                "/tasks/claim",
+                Some(CONNECTOR),
+                Some(json!({"task_type": "release-notes.draft"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["rule"], "policy.scope");
+    }
+
+    // Inside its scope, the connector works as before.
+    let (status, _) = api
+        .call(Method::POST, "/tasks", Some(CONNECTOR), Some(new_task()))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
 }

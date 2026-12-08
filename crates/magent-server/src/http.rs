@@ -2,7 +2,7 @@
 //!
 //! Every command route builds a [`Command`] and passes it to [`App::handle`],
 //! so HTTP adds no rules of its own: it maps the bearer token to an actor and
-//! the outcome to a status code.
+//! a scope ([`App::authenticate`]), and the outcome to a status code.
 //!
 //! | Route                        | Does                                      |
 //! |------------------------------|-------------------------------------------|
@@ -23,26 +23,24 @@
 //! expiry), so a worker knows its lease id and when to heartbeat next.
 //!
 //! Errors are `{"error": {"rule", "reason", "event"?}}`: 400 for a malformed
-//! request or invalid inputs, 401 for a missing or unknown token, 403 when
-//! the actor may not issue the command, 404 for an unknown task, 409 for a
-//! stale `expected_version`, a task whose state forbids the command, or a
-//! lease that is not live. A refused command also names its
+//! request or invalid inputs, 401 for a missing, unknown or revoked token,
+//! 403 when the token's scope or the actor may not issue the command, 404
+//! for an unknown task, 409 for a stale `expected_version`, a task whose
+//! state forbids the command, or a lease that is not live. A refused command also names its
 //! `command_rejected` event.
-
-use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{FromRef, FromRequestParts, Path, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use magent_core::{
-    Actor, ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask, Rejection, Task,
-    TaskId, TaskPatch, TaskState, WorkerId,
+    ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask, Rejection, Task, TaskId,
+    TaskPatch, TaskState, WorkerId,
 };
 use magent_store::StoreError;
 use serde::de::DeserializeOwned;
@@ -51,28 +49,17 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use ulid::Ulid;
 
-use crate::app::{App, HandleError, Outcome, Refusal};
-use crate::tokens::Tokens;
+use crate::app::{App, HandleError, Outcome, Principal, Refusal};
 
 #[derive(Clone)]
 struct ApiState {
     app: App,
-    tokens: Arc<Tokens>,
 }
 
-impl FromRef<ApiState> for Arc<Tokens> {
-    fn from_ref(state: &ApiState) -> Self {
-        state.tokens.clone()
-    }
-}
-
-/// The task API, ready to serve. `tokens` maps each bearer token to the
-/// actor its requests act as.
-pub fn router(app: App, tokens: Tokens) -> Router {
-    let state = ApiState {
-        app,
-        tokens: Arc::new(tokens),
-    };
+/// The task API, ready to serve. Each request's bearer token is looked up
+/// in the board's tokens table ([`App::authenticate`]).
+pub fn router(app: App) -> Router {
+    let state = ApiState { app };
     Router::new()
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(show_task).patch(update_task))
@@ -89,30 +76,33 @@ pub fn router(app: App, tokens: Tokens) -> Router {
 
 // ---- auth ----------------------------------------------------------------
 
-/// The actor behind the request's bearer token.
-struct Caller(Actor);
+/// Who the request's bearer token speaks for. An unknown or revoked token,
+/// or none, is a 401 before any command runs.
+struct Caller(Principal);
 
-impl<S> FromRequestParts<S> for Caller
-where
-    Arc<Tokens>: FromRef<S>,
-    S: Send + Sync,
-{
+impl FromRequestParts<ApiState> for Caller {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let tokens = Arc::<Tokens>::from_ref(state);
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ApiState,
+    ) -> Result<Self, Self::Rejection> {
         let token = parts
             .headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim);
-        match token.and_then(|t| tokens.actor(t)) {
-            Some(actor) => Ok(Caller(actor.clone())),
+        let principal = match token {
+            Some(token) if !token.is_empty() => state.app.authenticate(token).await?,
+            _ => None,
+        };
+        match principal {
+            Some(principal) => Ok(Caller(principal)),
             None => Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
-                "a known bearer token is required",
+                "a valid bearer token is required",
             )),
         }
     }
@@ -372,11 +362,11 @@ pub fn refusal_status(refusal: &Refusal) -> StatusCode {
 /// status for an accepted command.
 async fn run(
     state: &ApiState,
-    actor: Actor,
+    principal: Principal,
     command: Command,
     success: StatusCode,
 ) -> Result<Response, ApiError> {
-    match state.app.handle(actor, command.clone()).await? {
+    match state.app.handle_as(principal, command.clone()).await? {
         Outcome::Accepted { events, task } => {
             let lease = match live_lease_of(&command, &events) {
                 Some(id) => state
@@ -424,16 +414,16 @@ fn live_lease_of(command: &Command, events: &[Event]) -> Option<LeaseId> {
 
 async fn create_task(
     State(state): State<ApiState>,
-    Caller(actor): Caller,
+    Caller(principal): Caller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let new: NewTask = parse(&body)?;
-    run(&state, actor, Command::Create(new), StatusCode::CREATED).await
+    run(&state, principal, Command::Create(new), StatusCode::CREATED).await
 }
 
 async fn update_task(
     State(state): State<ApiState>,
-    Caller(actor): Caller,
+    Caller(principal): Caller,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -447,12 +437,12 @@ async fn update_task(
         expected_version,
         patch,
     };
-    run(&state, actor, command, StatusCode::OK).await
+    run(&state, principal, command, StatusCode::OK).await
 }
 
 async fn cancel_task(
     State(state): State<ApiState>,
-    Caller(actor): Caller,
+    Caller(principal): Caller,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -464,7 +454,7 @@ async fn cancel_task(
     };
     run(
         &state,
-        actor,
+        principal,
         Command::Cancel { id, reason },
         StatusCode::OK,
     )
@@ -473,7 +463,7 @@ async fn cancel_task(
 
 async fn comment_task(
     State(state): State<ApiState>,
-    Caller(actor): Caller,
+    Caller(principal): Caller,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -481,7 +471,7 @@ async fn comment_task(
     let CommentBody { body } = parse(&body)?;
     run(
         &state,
-        actor,
+        principal,
         Command::Comment { id, body },
         StatusCode::CREATED,
     )
@@ -532,19 +522,19 @@ async fn task_events(
 
 async fn claim_next(
     State(state): State<ApiState>,
-    Caller(actor): Caller,
+    Caller(principal): Caller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let ClaimNextBody { task_type } = parse(&body)?;
     let command = Command::Claim {
         target: ClaimTarget::Next { task_type },
     };
-    run(&state, actor, command, StatusCode::CREATED).await
+    run(&state, principal, command, StatusCode::CREATED).await
 }
 
 async fn claim_task(
     State(state): State<ApiState>,
-    Caller(actor): Caller,
+    Caller(principal): Caller,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -553,34 +543,46 @@ async fn claim_task(
     let command = Command::Claim {
         target: ClaimTarget::Task { id },
     };
-    run(&state, actor, command, StatusCode::CREATED).await
+    run(&state, principal, command, StatusCode::CREATED).await
 }
 
 async fn heartbeat(
     State(state): State<ApiState>,
-    Caller(actor): Caller,
+    Caller(principal): Caller,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let lease = lease_id(&id)?;
     empty_body(&body)?;
-    run(&state, actor, Command::Heartbeat { lease }, StatusCode::OK).await
+    run(
+        &state,
+        principal,
+        Command::Heartbeat { lease },
+        StatusCode::OK,
+    )
+    .await
 }
 
 async fn release(
     State(state): State<ApiState>,
-    Caller(actor): Caller,
+    Caller(principal): Caller,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let lease = lease_id(&id)?;
     empty_body(&body)?;
-    run(&state, actor, Command::Release { lease }, StatusCode::OK).await
+    run(
+        &state,
+        principal,
+        Command::Release { lease },
+        StatusCode::OK,
+    )
+    .await
 }
 
 async fn submit(
     State(state): State<ApiState>,
-    Caller(actor): Caller,
+    Caller(principal): Caller,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -588,7 +590,7 @@ async fn submit(
     let SubmitBody { result } = parse(&body)?;
     run(
         &state,
-        actor,
+        principal,
         Command::Submit { lease, result },
         StatusCode::OK,
     )

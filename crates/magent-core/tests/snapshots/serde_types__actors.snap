@@ -1,0 +1,31 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: actors()
+---
+[
+  {
+    "kind": "human",
+    "id": "gautier"
+  },
+  {
+    "kind": "human",
+    "id": "gautier",
+    "worker": "gautier-cli"
+  },
+  {
+    "kind": "agent",
+    "worker": "release-notes-agent",
+    "version": "0.1.0"
+  },
+  {
+    "kind": "connector",
+    "name": "github"
+  },
+  {
+    "kind": "pipeline",
+    "task": "01M9AE35M00000000000000009"
+  },
+  {
+    "kind": "system"
+  }
+]

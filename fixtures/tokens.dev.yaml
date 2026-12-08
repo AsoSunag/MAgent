@@ -1,10 +1,13 @@
-# Dev bearer tokens for the HTTP API, until D5 issues scoped tokens from the
-# worker registry. Each token acts as one actor; none may act as system.
-# Not secrets: never reuse these outside local development.
+# Dev bearer tokens, each bound to one worker from workers.dev.yaml. At
+# startup the board stores a SHA-256 hash of each one not stored yet (a
+# worker_token_rotated event), never the token itself. The actor a request
+# acts as comes from the worker record: agent, human, or connector.
+# Not secrets: never reuse these outside local development. Day 2 retires
+# this file for `board worker register`, which prints a real token once.
 tokens:
   - token: dev-human-gautier
-    actor: { kind: human, id: gautier }
+    worker: gautier
   - token: dev-agent-release-notes
-    actor: { kind: agent, worker: release-notes-agent, version: "0.1.0" }
+    worker: release-notes-agent
   - token: dev-connector-github
-    actor: { kind: connector, name: github }
+    worker: github

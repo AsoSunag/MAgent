@@ -2,7 +2,8 @@
 //!
 //! Types for tasks, actors, commands and events, and the pure state machine:
 //! [`decide`] turns a command into events (or a [`Rejection`]) and [`apply`]
-//! folds one event into a task. Nothing here does I/O: storage, policy and
+//! folds one event into a task; [`apply_worker`] does the same for a worker's
+//! stream. Nothing here does I/O: storage, policy and
 //! HTTP live in other crates and call in.
 
 mod actor;
@@ -15,8 +16,8 @@ mod worker;
 
 pub use actor::{Actor, ActorKind};
 pub use command::{ClaimTarget, Command};
-pub use event::{EVENT_SCHEMA_VERSION, Event, EventKind};
-pub use ids::{LeaseId, TaskId, WorkerId};
-pub use machine::{ApplyError, Ctx, LiveLease, Rejection, TypePolicy, apply, decide};
+pub use event::{EVENT_SCHEMA_VERSION, Event, EventKind, Stream};
+pub use ids::{LeaseId, TaskId, TokenId, WorkerId};
+pub use machine::{ApplyError, Ctx, LiveLease, Rejection, TypePolicy, apply, apply_worker, decide};
 pub use task::{Autonomy, NewTask, Source, Task, TaskPatch, TaskState};
-pub use worker::{Worker, WorkerStatus};
+pub use worker::{NewWorker, Worker, WorkerKind, WorkerStatus};

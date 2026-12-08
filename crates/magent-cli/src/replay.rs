@@ -24,24 +24,48 @@ pub async fn replay(args: ReplayArgs) -> anyhow::Result<ExitCode> {
         let diff = store.check_projection().await?;
         if diff.is_empty() {
             let tasks = store.replay().await?.len();
-            println!("ok: the tasks table matches the event log ({tasks} tasks)");
+            let workers = store.replay_workers().await?.len();
+            println!(
+                "ok: the tasks and workers tables match the event log \n                 ({tasks} tasks, {workers} workers)"
+            );
             ExitCode::SUCCESS
         } else {
+            let ids = |ids: &[_]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let workers = |ids: &[magent_core::WorkerId]| {
+                ids.iter()
+                    .map(|id| format!("worker {id}"))
+                    .collect::<Vec<_>>()
+            };
             for (what, ids) in [
-                ("missing (in the log, not the table)", &diff.missing),
-                ("extra (in the table, not the log)", &diff.extra),
-                ("changed (differs from the log)", &diff.changed),
+                ("missing (in the log, not the table)", ids(&diff.missing)),
+                ("extra (in the table, not the log)", ids(&diff.extra)),
+                ("changed (differs from the log)", ids(&diff.changed)),
+                (
+                    "missing (in the log, not the table)",
+                    workers(&diff.missing_workers),
+                ),
+                (
+                    "extra (in the table, not the log)",
+                    workers(&diff.extra_workers),
+                ),
+                (
+                    "changed (differs from the log)",
+                    workers(&diff.changed_workers),
+                ),
             ] {
                 for id in ids {
                     println!("{what}: {id}");
                 }
             }
-            eprintln!("error: the tasks table does not match the event log");
+            eprintln!("error: the projection does not match the event log");
             ExitCode::FAILURE
         }
     } else {
-        let tasks = store.rebuild_projection().await?;
-        println!("rebuilt the tasks table from the event log ({tasks} tasks)");
+        let rebuilt = store.rebuild_projection().await?;
+        println!(
+            "rebuilt the tasks and workers tables from the event log \n             ({} tasks, {} workers)",
+            rebuilt.tasks, rebuilt.workers
+        );
         ExitCode::SUCCESS
     };
     store.close().await;

@@ -45,7 +45,7 @@ pub struct Remote {
         global = true
     )]
     pub url: String,
-    /// Bearer token; in week 1, one listed in the server's tokens file.
+    /// Bearer token: the admin token `board serve` printed, or a worker's.
     #[arg(long, env = "BOARD_TOKEN", hide_env_values = true, global = true)]
     pub token: Option<String>,
     /// Print the API's JSON answer, one line, instead of a summary.
@@ -61,12 +61,16 @@ pub struct ServeArgs {
     /// The directory of task type policies.
     #[arg(long, default_value = "policies")]
     pub policies: PathBuf,
-    /// Dev workers to seed into the workers table.
+    /// Dev workers, registered at startup if not registered yet.
     #[arg(long, default_value = "fixtures/workers.dev.yaml")]
     pub workers: PathBuf,
-    /// Dev bearer tokens and the actor each acts as.
+    /// Dev bearer tokens, each issued to its worker at startup if not yet.
     #[arg(long, default_value = "fixtures/tokens.dev.yaml")]
     pub tokens: PathBuf,
+    /// Register no dev workers and issue no dev tokens: start with the admin
+    /// token alone.
+    #[arg(long, conflicts_with_all = ["workers", "tokens"])]
+    pub no_dev_fixtures: bool,
     /// Address to listen on; port 0 picks a free one.
     #[arg(long, default_value = "127.0.0.1:7700")]
     pub addr: SocketAddr,

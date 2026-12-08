@@ -1,6 +1,10 @@
-//! SQLite event log, the `tasks` projection and `rebuild_projection()`.
+//! SQLite event log, the `tasks` and `workers` projections and
+//! `rebuild_projection()`.
 //!
-//! The event log is the only source of truth. [`Store::append`] writes new
+//! The event log is the only source of truth. It holds one stream per task
+//! and one per worker; [`Store::append_worker`] is the worker streams'
+//! [`Store::append`], and the `tokens` table (hashes only) follows their
+//! `worker_token_rotated` events. [`Store::append`] writes new
 //! events and the task's new projection row in one transaction, guarded by
 //! `UNIQUE(task_id, version)`; [`Store::rebuild_projection`] folds the whole
 //! log back into the `tasks` table with the same [`magent_core::apply`] the
@@ -20,11 +24,34 @@ macro_rules! select_tasks {
     };
 }
 
+/// A `SELECT` of every `events` column, in `EventRow` order, then `$tail`.
+macro_rules! select_events {
+    ($tail:literal) => {
+        concat!(
+            "SELECT seq, id, stream, stream_id, version, kind, schema, payload, actor, at ",
+            "FROM events ",
+            $tail
+        )
+    };
+}
+
+/// A `SELECT` of every `workers` column, in `WorkerRow` order, then `$tail`.
+macro_rules! select_workers {
+    ($tail:literal) => {
+        concat!(
+            "SELECT id, kind, owner, capabilities, version, status, revision FROM workers ",
+            $tail
+        )
+    };
+}
+
 mod error;
 mod replay;
 mod rows;
 mod store;
+mod workers;
 
 pub use error::StoreError;
-pub use replay::ProjectionDiff;
+pub use replay::{ProjectionDiff, Rebuilt};
 pub use store::{Appended, NewEvent, Store};
+pub use workers::{AppendedWorker, StoredToken, TokenOwner};

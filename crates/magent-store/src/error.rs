@@ -1,4 +1,4 @@
-use magent_core::{ApplyError, LeaseId, TaskId};
+use magent_core::{ApplyError, LeaseId, TaskId, WorkerId};
 
 /// Why a store call failed.
 #[derive(Debug, thiserror::Error)]
@@ -16,6 +16,14 @@ pub enum StoreError {
     LeaseTaken { task: TaskId },
     #[error("lease {lease} is not live")]
     NoSuchLease { lease: LeaseId },
+    /// Another writer appended to the worker after the caller read it.
+    #[error("worker {worker} changed since it was read")]
+    WorkerConflict { worker: WorkerId },
+    #[error("worker {worker} is already registered")]
+    WorkerExists { worker: WorkerId },
+    /// The token hash is already on record: the same secret twice.
+    #[error("this token is already issued")]
+    TokenTaken,
     /// The caller passed events that cannot follow the task they read.
     #[error("events do not apply to the task: {0}")]
     Apply(#[from] ApplyError),

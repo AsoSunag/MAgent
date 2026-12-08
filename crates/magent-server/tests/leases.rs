@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use magent_core::{
-    Actor, ClaimTarget, Command, Event, EventKind, LeaseId, NewTask, Source, Task, TaskId,
-    TaskState, Worker, WorkerId, WorkerStatus,
+    Actor, ClaimTarget, Command, Event, EventKind, LeaseId, NewTask, NewWorker, Source, Task,
+    TaskId, TaskState, WorkerId, WorkerKind,
 };
 use magent_server::{App, Config, FakeClock, Outcome, Refusal, Sweep, spawn_sweeper};
 use serde_json::json;
@@ -46,6 +46,7 @@ async fn open(dir: TempDir, policies: PathBuf) -> Harness {
         database: dir.path().join("board.sqlite"),
         policies,
         workers: Some(repo("fixtures/workers.dev.yaml")),
+        tokens: Some(repo("fixtures/tokens.dev.yaml")),
     };
     let app = App::open(&config, clock.clone()).await.expect("app starts");
     Harness {
@@ -56,9 +57,7 @@ async fn open(dir: TempDir, policies: PathBuf) -> Harness {
 }
 
 fn human() -> Actor {
-    Actor::Human {
-        id: "gautier".to_owned(),
-    }
+    Actor::human("gautier")
 }
 
 fn agent(worker: &str) -> Actor {
@@ -151,17 +150,16 @@ async fn only_one_worker_holds_a_claim() {
     std::fs::write(policies.join("release-notes.draft.yaml"), open_policy).unwrap();
     let h = open(dir, policies).await;
 
-    let workers: Vec<Worker> = (0..CLAIMERS)
-        .map(|n| Worker {
+    let workers: Vec<NewWorker> = (0..CLAIMERS)
+        .map(|n| NewWorker {
             id: WorkerId(format!("agent-{n:02}")),
-            kind: "agent".to_owned(),
+            kind: WorkerKind::Agent,
             owner: "gautier".to_owned(),
             capabilities: vec![TYPE.to_owned()],
             version: "0.1.0".to_owned(),
-            status: WorkerStatus::Active,
         })
         .collect();
-    h.app.store().upsert_workers(&workers).await.unwrap();
+    h.app.seed_workers(&workers).await.unwrap();
     let task = h.create().await;
 
     let barrier = Arc::new(tokio::sync::Barrier::new(CLAIMERS));

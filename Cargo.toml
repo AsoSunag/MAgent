@@ -28,6 +28,9 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 # No default features: no HTTP or file $ref resolution, so a schema never fetches anything.
 jsonschema = { version = "0.65", default-features = false }
 serde-saphyr = "3.0"
+# Bearer tokens: random bytes from the OS, stored only as a SHA-256 hash.
+getrandom = "0.4"
+sha2 = "0.11"
 tokio = { version = "1.54", features = ["rt", "macros", "sync"] }
 # HTTP/1 JSON API only: no WebSockets, forms or multipart.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }

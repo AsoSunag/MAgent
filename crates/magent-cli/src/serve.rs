@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use magent_server::{App, Config, SystemClock, Tokens, router, spawn_sweeper};
+use magent_server::{App, Config, SystemClock, router, spawn_sweeper};
 use tracing_subscriber::EnvFilter;
 
 use crate::args::ServeArgs;
@@ -20,12 +20,12 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
         .init();
 
     // Every file is checked before the database is opened or the port bound,
-    // so a broken policy, fixture or tokens file stops the server at once.
-    let tokens = Tokens::load(&args.tokens).context("tokens file")?;
+    // so a broken policy or fixture stops the server at once.
     let config = Config {
         database: args.db.clone(),
         policies: args.policies.clone(),
-        workers: Some(args.workers.clone()),
+        workers: (!args.no_dev_fixtures).then(|| args.workers.clone()),
+        tokens: (!args.no_dev_fixtures).then(|| args.tokens.clone()),
     };
     let app = App::open(&config, Arc::new(SystemClock))
         .await
@@ -35,12 +35,18 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
         .with_context(|| format!("could not listen on {}", args.addr))?;
     let addr = listener.local_addr()?;
 
+    // The first start on a database issues the admin token. It is shown
+    // here once and never again: the board keeps only its hash.
+    if let Some(token) = app.bootstrap_admin().await.context("admin token")? {
+        eprintln!("board: admin token (shown once, keep it safe): {token}");
+    }
+
     let sweeper = spawn_sweeper(app.clone(), Duration::from_millis(args.sweep_ms));
     // A plain line, not a log record: scripts and the end-to-end tests read
     // the port from it when started with port 0.
     eprintln!("board: serving http://{addr}");
 
-    let served = axum::serve(listener, router(app.clone(), tokens))
+    let served = axum::serve(listener, router(app.clone()))
         .with_graceful_shutdown(async {
             // If the signal handler cannot be installed, serve until killed.
             if tokio::signal::ctrl_c().await.is_err() {

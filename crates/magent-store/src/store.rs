@@ -2,8 +2,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use magent_core::{
-    Actor, EVENT_SCHEMA_VERSION, Event, EventKind, LeaseId, LiveLease, Task, TaskId, Worker,
-    WorkerId, apply,
+    Actor, EVENT_SCHEMA_VERSION, Event, EventKind, LeaseId, LiveLease, Task, TaskId, WorkerId,
+    apply,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Sqlite, SqlitePool, Transaction};
@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 use ulid::Ulid;
 
 use crate::error::{StoreError, unique_violation};
-use crate::rows::{EventInsert, EventRow, LeaseRow, TaskRow, WorkerRow, time_to_ns, version_to_db};
+use crate::rows::{EventInsert, EventRow, LeaseRow, TaskRow, time_to_ns, version_to_db};
 
 /// An event the caller decided on, before the store gives it a sequence
 /// number and a version.
@@ -119,6 +119,7 @@ impl Store {
                 seq: 0,
                 id: new.id,
                 task_id,
+                worker_id: None,
                 version,
                 at: new.at,
                 actor: new.actor,
@@ -135,7 +136,11 @@ impl Store {
 
         let mut tx = self.write.begin_with("BEGIN IMMEDIATE").await?;
         for (event, insert) in folded.iter_mut().zip(&inserts) {
-            event.seq = insert_event(&mut tx, insert, task_id).await?;
+            event.seq = insert_event(&mut tx, insert, || match task_id {
+                Some(task) => StoreError::VersionConflict { task },
+                None => StoreError::InvalidAppend("a versioned task event needs a task_id"),
+            })
+            .await?;
         }
         let changed = folded.iter().any(|e| e.kind.bumps_version());
         if let (true, Some(after)) = (changed, &task) {
@@ -219,12 +224,33 @@ impl Store {
         .transpose()
     }
 
-    /// The whole log, in append order.
+    /// The task streams' events, refusals of task commands included, in
+    /// append order. Worker events are left out: see [`Store::log`].
     pub async fn events(&self) -> Result<Vec<Event>, StoreError> {
-        sqlx::query_as::<_, EventRow>(
-            "SELECT seq, id, task_id, version, kind, schema, payload, actor, at \
-             FROM events ORDER BY seq",
-        )
+        sqlx::query_as::<_, EventRow>(select_events!("WHERE stream = 'task' ORDER BY seq"))
+            .fetch_all(&self.read)
+            .await?
+            .into_iter()
+            .map(Event::try_from)
+            .collect()
+    }
+
+    /// The whole log, task and worker streams together, in append order.
+    pub async fn log(&self) -> Result<Vec<Event>, StoreError> {
+        sqlx::query_as::<_, EventRow>(select_events!("ORDER BY seq"))
+            .fetch_all(&self.read)
+            .await?
+            .into_iter()
+            .map(Event::try_from)
+            .collect()
+    }
+
+    /// One worker's events, in append order.
+    pub async fn worker_events(&self, id: &WorkerId) -> Result<Vec<Event>, StoreError> {
+        sqlx::query_as::<_, EventRow>(select_events!(
+            "WHERE stream = 'worker' AND stream_id = ? ORDER BY seq"
+        ))
+        .bind(id.as_str())
         .fetch_all(&self.read)
         .await?
         .into_iter()
@@ -234,10 +260,9 @@ impl Store {
 
     /// One task's events, in append order.
     pub async fn task_events(&self, id: TaskId) -> Result<Vec<Event>, StoreError> {
-        sqlx::query_as::<_, EventRow>(
-            "SELECT seq, id, task_id, version, kind, schema, payload, actor, at \
-             FROM events WHERE task_id = ? ORDER BY seq",
-        )
+        sqlx::query_as::<_, EventRow>(select_events!(
+            "WHERE stream = 'task' AND stream_id = ? ORDER BY seq"
+        ))
         .bind(id.to_string())
         .fetch_all(&self.read)
         .await?
@@ -292,47 +317,6 @@ impl Store {
         .map(|(_, lease)| lease))
     }
 
-    /// Insert workers, or refresh their details, in one transaction. Used to
-    /// seed the table from the dev fixture until D5 adds the registry.
-    ///
-    /// A new worker takes its status from the list; a worker already in the
-    /// table keeps its stored status, so a restart never re-enables a
-    /// disabled worker. Workers not in the list are left as they are.
-    pub async fn upsert_workers(&self, workers: &[Worker]) -> Result<(), StoreError> {
-        let mut tx = self.write.begin_with("BEGIN IMMEDIATE").await?;
-        for worker in workers {
-            let row = WorkerRow::from(worker);
-            sqlx::query(
-                "INSERT INTO workers (id, kind, owner, capabilities, version, status) \
-                 VALUES (?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, owner = excluded.owner, \
-                 capabilities = excluded.capabilities, version = excluded.version",
-            )
-            .bind(&row.id)
-            .bind(&row.kind)
-            .bind(&row.owner)
-            .bind(&row.capabilities)
-            .bind(&row.version)
-            .bind(&row.status)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// A registered worker by id.
-    pub async fn worker(&self, id: &WorkerId) -> Result<Option<Worker>, StoreError> {
-        sqlx::query_as::<_, WorkerRow>(
-            "SELECT id, kind, owner, capabilities, version, status FROM workers WHERE id = ?",
-        )
-        .bind(id.as_str())
-        .fetch_optional(&self.read)
-        .await?
-        .map(Worker::try_from)
-        .transpose()
-    }
-
     pub(crate) fn write_pool(&self) -> &SqlitePool {
         &self.write
     }
@@ -342,17 +326,20 @@ impl Store {
     }
 }
 
-async fn insert_event(
+/// Insert one event. `conflict` is the error for a version another writer
+/// already took in the same stream.
+pub(crate) async fn insert_event(
     tx: &mut Transaction<'static, Sqlite>,
     row: &EventInsert,
-    task_id: Option<TaskId>,
+    conflict: impl FnOnce() -> StoreError,
 ) -> Result<i64, StoreError> {
     sqlx::query_scalar(
-        "INSERT INTO events (id, task_id, version, kind, schema, payload, actor, at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq",
+        "INSERT INTO events (id, stream, stream_id, version, kind, schema, payload, actor, at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq",
     )
     .bind(&row.id)
-    .bind(&row.task_id)
+    .bind(row.stream.as_str())
+    .bind(&row.stream_id)
     .bind(row.version)
     .bind(row.kind)
     .bind(row.schema)
@@ -361,10 +348,8 @@ async fn insert_event(
     .bind(&row.at)
     .fetch_one(&mut **tx)
     .await
-    .map_err(|err| match (unique_violation(&err), task_id) {
-        (Some(c), Some(task)) if c.contains("events.version") => {
-            StoreError::VersionConflict { task }
-        }
+    .map_err(|err| match unique_violation(&err) {
+        Some(c) if c.contains("events.version") => conflict(),
         _ => err.into(),
     })
 }
@@ -483,6 +468,13 @@ async fn sync_lease(
         | EventKind::CommentAdded { .. }
         | EventKind::TaskStarted { .. }
         | EventKind::CommandRejected { .. } => {}
+        // append() folds with apply(), which refuses worker events.
+        EventKind::WorkerRegistered { .. }
+        | EventKind::WorkerCapabilitiesChanged { .. }
+        | EventKind::WorkerDisabled { .. }
+        | EventKind::WorkerEnabled
+        | EventKind::WorkerVersionChanged { .. }
+        | EventKind::WorkerTokenRotated { .. } => {}
     }
     Ok(())
 }
