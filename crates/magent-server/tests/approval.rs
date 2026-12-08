@@ -310,3 +310,64 @@ async fn rejected_result_returns_to_queue_with_feedback() {
     api.refused(refusal, StatusCode::NOT_FOUND, "task_not_found");
     api.assert_projection_exact().await;
 }
+
+impl Api {
+    /// The inbox of `token`: the ids it may claim and review, in order.
+    async fn inbox(&self, token: &str) -> (Vec<String>, Vec<String>) {
+        let (status, body) = self.call(Method::GET, "/inbox", token, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ids = |list: &Value| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        (ids(&body["claim"]), ids(&body["review"]))
+    }
+}
+
+/// T4.1: the inbox offers exactly what the board would allow: queued tasks
+/// the worker may claim (both sides of the claim check), and results the
+/// person may review (never their own), newest first.
+#[tokio::test]
+async fn inbox_lists_what_the_token_may_claim_and_review() {
+    let api = api().await;
+    let by_agent = api.create().await;
+    api.submit(&by_agent, &api.tokens.agent).await;
+    let by_desk = api.create().await;
+    api.submit(&by_desk, &api.desk).await;
+    let queued = api.create().await;
+    let newer = api.create().await;
+    let none = || (Vec::<String>::new(), Vec::<String>::new());
+
+    // The agent may claim both queued tasks and reviews nothing.
+    assert_eq!(
+        api.inbox(&api.tokens.agent).await,
+        (vec![newer.clone(), queued.clone()], vec![])
+    );
+    // gautier at the desk may claim them too, and review the agent's result
+    // but not the one he submitted.
+    assert_eq!(
+        api.inbox(&api.desk).await,
+        (vec![newer.clone(), queued.clone()], vec![by_agent.clone()])
+    );
+    // The same person through a record that cannot claim.
+    assert_eq!(
+        api.inbox(&api.tokens.human).await,
+        (vec![], vec![by_agent.clone()])
+    );
+    // dana claims nothing (no capability) and reviews both, newest first.
+    assert_eq!(
+        api.inbox(&api.dana).await,
+        (vec![], vec![by_desk.clone(), by_agent.clone()])
+    );
+    // A copilot or a connector has nothing to do here.
+    assert_eq!(api.inbox(&api.copilot).await, none());
+    assert_eq!(api.inbox(&api.tokens.connector).await, none());
+
+    // Once reviewed, a result leaves every inbox.
+    let (status, _) = api.approve(&by_desk, &api.dana).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(api.inbox(&api.dana).await, (vec![], vec![by_agent]));
+}
