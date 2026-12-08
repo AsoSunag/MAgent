@@ -1,4 +1,6 @@
-use magent_core::{Actor, ActorKind, Command, EventKind, Task, TaskPatch, Worker, WorkerStatus};
+use magent_core::{
+    Actor, ActorKind, Command, EventKind, Task, TaskPatch, Worker, WorkerKind, WorkerStatus,
+};
 
 use crate::policy::Policy;
 
@@ -46,6 +48,10 @@ pub enum DenyRule {
     Scope,
     /// Update or cancel by someone other than the task's creator or an admin.
     NotCreator,
+    /// Approve or reject by the actor who submitted the result.
+    SelfApproval,
+    /// The type's `approve.workers` does not list the reviewer's worker.
+    NotApprover,
 }
 
 impl DenyRule {
@@ -62,6 +68,8 @@ impl DenyRule {
             DenyRule::OutputSchema => "policy.output_schema",
             DenyRule::Scope => "policy.scope",
             DenyRule::NotCreator => "policy.not_creator",
+            DenyRule::SelfApproval => "policy.self_approval",
+            DenyRule::NotApprover => "policy.approve_workers",
         }
     }
 
@@ -255,6 +263,7 @@ fn check(
         | Command::Release { .. }
         | Command::Submit { .. } => &policy.claim().kinds,
         Command::ExpireLease { .. } => &[ActorKind::System],
+        Command::Approve { .. } | Command::Reject { .. } => &policy.approve().kinds,
         // check_scope keeps these to admins; they name no task type.
         Command::RegisterWorker(_)
         | Command::ChangeCapabilities { .. }
@@ -293,6 +302,10 @@ fn check(
             }),
             None => Ok(()),
         },
+        Command::Approve { .. } | Command::Reject { .. } => {
+            let task = task.expect("a task command reaches here with its task");
+            check_review(command, actor, scope, task, policy, worker)
+        }
         // Update and cancel returned after the creator check.
         Command::Update { .. }
         | Command::Cancel { .. }
@@ -358,6 +371,56 @@ fn check_claim(policy: &Policy, worker: &Worker) -> Result<(), Denial> {
             format!(
                 "worker {} does not list {task_type} in its capabilities",
                 worker.id
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The approval gate, past the actor kind: a person, not through a copilot
+/// worker; never the one who submitted the result; and, when the policy
+/// lists reviewers, one of them (an admin is always one).
+fn check_review(
+    command: &Command,
+    actor: &Actor,
+    scope: Scope,
+    task: &Task,
+    policy: &Policy,
+    worker: Option<&Worker>,
+) -> Result<(), Denial> {
+    let task_type = policy.task_type();
+    if let Some(worker) = worker
+        && worker.kind == WorkerKind::Copilot
+    {
+        return Err(Denial::new(
+            DenyRule::ActorKind,
+            format!(
+                "a person must {} {task_type} results themselves, not through copilot worker {}",
+                command.name(),
+                worker.id
+            ),
+        ));
+    }
+    if let Some(submission) = &task.submission
+        && submission.by.same_principal(actor)
+    {
+        return Err(Denial::new(
+            DenyRule::SelfApproval,
+            format!("the submitter of a result cannot {} it", command.name()),
+        ));
+    }
+    if scope == Scope::Admin {
+        return Ok(());
+    }
+    if let Some(allowed) = &policy.approve().workers
+        && !worker.is_some_and(|w| allowed.contains(&w.id))
+    {
+        let who = worker.map_or_else(|| "this actor".to_owned(), |w| format!("worker {}", w.id));
+        return Err(Denial::new(
+            DenyRule::NotApprover,
+            format!(
+                "the {task_type} policy does not let {who} {}",
+                command.name()
             ),
         ));
     }

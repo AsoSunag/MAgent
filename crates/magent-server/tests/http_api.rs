@@ -194,8 +194,8 @@ async fn repeated_idempotency_key_returns_existing() {
     assert_eq!(tasks.as_array().unwrap().len(), 1);
 }
 
-/// D4: a claimed task cannot be updated (or cancelled): 409, and the task
-/// stays as it was.
+/// D4: a claimed task cannot be updated: 409, and the task stays as it
+/// was. (Since change C it can be cancelled: see leases.rs.)
 #[tokio::test]
 async fn claimed_task_cannot_be_updated() {
     let api = api().await;
@@ -223,10 +223,6 @@ async fn claimed_task_cannot_be_updated() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     let events = api.app.store().events().await.unwrap();
     assert_refused(&events, &body, "invalid_state");
-
-    let (status, body) = api.post(&format!("/tasks/{id}/cancel"), json!({})).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["error"]["rule"], "invalid_state");
 
     let (_, after) = api.get(&format!("/tasks/{id}")).await;
     assert_eq!(after, held);

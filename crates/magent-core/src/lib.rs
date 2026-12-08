@@ -21,5 +21,5 @@ pub use ids::{LeaseId, TaskId, TokenId, WorkerId};
 pub use machine::{
     ApplyError, Ctx, LiveLease, Rejection, TypePolicy, apply, apply_worker, decide, decide_worker,
 };
-pub use task::{Autonomy, NewTask, Source, Task, TaskPatch, TaskState};
+pub use task::{Autonomy, NewTask, Source, Submission, Task, TaskPatch, TaskState};
 pub use worker::{NewWorker, Worker, WorkerKind, WorkerStatus};

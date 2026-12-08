@@ -497,3 +497,101 @@ async fn the_repo_policy_keeps_claims_to_its_agent() {
     let (refusal, _) = refused(h.app.handle(person, claim(task.id)).await.unwrap());
     assert_eq!(refusal.rule(), "policy.actor_kind");
 }
+
+/// Change C (week 2): the creator cancels a task an agent holds. One
+/// `task_cancelled` names the lease, the lease row goes in the same append,
+/// and the agent's next heartbeat, release or submit on that lease is
+/// refused as gone (410), filed under the cancelled task. The sweeper has
+/// nothing left to expire.
+#[tokio::test]
+async fn cancelling_claimed_task_ends_lease() {
+    let h = harness().await;
+    let task = h.create().await;
+    let lease = h.claim(task.id).await;
+    // A first heartbeat: in progress, as a working agent would be.
+    accepted(
+        h.app
+            .handle(agent(AGENT), Command::Heartbeat { lease })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(h.task(task.id).await.state, TaskState::InProgress);
+
+    let cancel = Command::Cancel {
+        id: task.id,
+        reason: Some("superseded by v1.4".to_owned()),
+    };
+    let (events, cancelled) = accepted(h.app.handle(human(), cancel).await.unwrap());
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].kind,
+        EventKind::TaskCancelled {
+            reason: Some("superseded by v1.4".to_owned()),
+            lease: Some(lease),
+        }
+    );
+    let cancelled = cancelled.unwrap();
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+    assert_eq!(cancelled.holder, None);
+    assert_eq!(h.app.store().lease(lease).await.unwrap(), None);
+    assert_eq!(h.app.store().task_lease(task.id).await.unwrap(), None);
+
+    for command in [
+        Command::Heartbeat { lease },
+        Command::Release { lease },
+        Command::Submit {
+            lease,
+            result: json!({"markdown": "# v1.3"}),
+        },
+    ] {
+        let (refusal, event) = refused(h.app.handle(agent(AGENT), command.clone()).await.unwrap());
+        assert_eq!(refusal.rule(), "lease_cancelled", "{command:?}");
+        assert_eq!(
+            magent_server::refusal_status(&refusal),
+            axum::http::StatusCode::GONE
+        );
+        match &event.kind {
+            EventKind::CommandRejected { reason, .. } => {
+                assert!(reason.contains("cancelled"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(event.task_id, Some(task.id), "filed under the task");
+        assert_eq!(event.version, None);
+    }
+    assert_eq!(h.task(task.id).await, cancelled, "refusals change nothing");
+
+    // Nothing for the sweeper: the lease went with the task.
+    h.clock.advance(LEASE + Duration::seconds(1));
+    let swept = h.app.sweep().await.unwrap();
+    assert_eq!(swept, Sweep::default());
+    h.assert_projection_exact().await;
+}
+
+/// Change C keeps change B: only the creator or an admin cancels a claimed
+/// task. The holder itself cannot cancel its way out; it releases.
+#[tokio::test]
+async fn only_the_creator_or_an_admin_cancels_a_claimed_task() {
+    let h = harness().await;
+    let task = h.create().await;
+    let lease = h.claim(task.id).await;
+    let cancel = Command::Cancel {
+        id: task.id,
+        reason: None,
+    };
+    let (refusal, _) = refused(h.app.handle(agent(AGENT), cancel.clone()).await.unwrap());
+    assert_eq!(refusal.rule(), "policy.not_creator");
+    assert!(h.app.store().lease(lease).await.unwrap().is_some());
+
+    let (events, _) = accepted(
+        h.app
+            .handle_as(magent_server::Principal::admin(), cancel)
+            .await
+            .unwrap(),
+    );
+    assert!(matches!(
+        events[0].kind,
+        EventKind::TaskCancelled { lease: Some(l), .. } if l == lease
+    ));
+    h.assert_projection_exact().await;
+}

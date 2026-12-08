@@ -165,7 +165,8 @@ impl Board {
             }
             EventKind::LeaseReleased { .. }
             | EventKind::LeaseExpired { .. }
-            | EventKind::ResultSubmitted { .. } => self.lease = None,
+            | EventKind::ResultSubmitted { .. }
+            | EventKind::TaskCancelled { .. } => self.lease = None,
             _ => {}
         }
         let event = Event {

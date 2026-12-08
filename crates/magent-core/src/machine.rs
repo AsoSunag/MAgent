@@ -12,7 +12,7 @@ use crate::actor::{ADMIN_ID, Actor, ActorKind};
 use crate::command::{ClaimTarget, Command};
 use crate::event::{Event, EventKind, Stream};
 use crate::ids::{LeaseId, TaskId, TokenId, WorkerId};
-use crate::task::{Autonomy, NewTask, Task, TaskPatch, TaskState};
+use crate::task::{Autonomy, NewTask, Submission, Task, TaskPatch, TaskState};
 use crate::worker::{NewWorker, Worker, WorkerKind, WorkerStatus};
 
 /// The live lease on a task, read from the leases table by the handler.
@@ -104,6 +104,10 @@ pub enum Rejection {
     LeaseExpired { lease: LeaseId },
     #[error("lease {lease} has not expired yet")]
     LeaseNotExpired { lease: LeaseId },
+    /// The lease ended because its task was cancelled (change C). HTTP
+    /// answers 410 Gone: the work is no longer wanted.
+    #[error("lease {lease} ended: its task was cancelled")]
+    LeaseCancelled { lease: LeaseId },
     #[error("worker not found")]
     WorkerNotFound,
     #[error("{command} is not allowed while the worker is {}", status.as_str())]
@@ -126,6 +130,7 @@ impl Rejection {
             Rejection::NotLeaseHolder => "not_lease_holder",
             Rejection::LeaseExpired { .. } => "lease_expired",
             Rejection::LeaseNotExpired { .. } => "lease_not_expired",
+            Rejection::LeaseCancelled { .. } => "lease_cancelled",
             Rejection::WorkerNotFound => "worker_not_found",
             Rejection::WorkerState { .. } => "invalid_state",
         }
@@ -191,10 +196,42 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
                 patch: patch.clone(),
             }])
         }
+        // Change C: a claimed or in-progress task may be cancelled too; the
+        // event names the lease it ends, and the store drops the lease row.
         Command::Cancel { reason, .. } => {
-            require_state(cmd, task, &[TaskState::Blocked, TaskState::Queued])?;
+            require_state(
+                cmd,
+                task,
+                &[
+                    TaskState::Blocked,
+                    TaskState::Queued,
+                    TaskState::Claimed,
+                    TaskState::InProgress,
+                ],
+            )?;
+            let lease = match task.state {
+                TaskState::Claimed | TaskState::InProgress => ctx.lease.as_ref().map(|l| l.lease),
+                _ => None,
+            };
             Ok(vec![EventKind::TaskCancelled {
                 reason: reason.clone(),
+                lease,
+            }])
+        }
+        Command::Approve { .. } => {
+            require_state(cmd, task, &[TaskState::AwaitingApproval])?;
+            Ok(vec![EventKind::ResultApproved {
+                worker_version: submitted_version(task),
+            }])
+        }
+        Command::Reject { feedback, .. } => {
+            require_state(cmd, task, &[TaskState::AwaitingApproval])?;
+            if feedback.trim().is_empty() {
+                return Err(invalid("a rejection needs feedback"));
+            }
+            Ok(vec![EventKind::ResultRejected {
+                feedback: feedback.clone(),
+                worker_version: submitted_version(task),
             }])
         }
         Command::Comment { body, .. } => {
@@ -274,6 +311,13 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         | Command::EnableWorker { .. }
         | Command::RotateToken { .. } => unreachable!("refused above"),
     }
+}
+
+/// The version of the worker whose result awaits approval.
+fn submitted_version(task: &Task) -> Option<String> {
+    task.submission
+        .as_ref()
+        .and_then(|s| s.worker_version.clone())
 }
 
 /// Decide what a registry command does to a worker: the worker stream's
@@ -489,9 +533,14 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
             from(&[Blocked, Queued])?;
             apply_patch(&mut task, patch);
         }
-        EventKind::TaskCancelled { .. } => {
-            from(&[Blocked, Queued])?;
+        EventKind::TaskCancelled { lease, .. } => {
+            if lease.is_some() {
+                from(&[Claimed, InProgress])?;
+            } else {
+                from(&[Blocked, Queued])?;
+            }
             task.state = Cancelled;
+            task.holder = None;
         }
         EventKind::CommentAdded { .. } => {}
         EventKind::TaskClaimed { worker, .. } => {
@@ -508,14 +557,38 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
             task.state = Queued;
             task.holder = None;
         }
-        EventKind::ResultSubmitted { autonomy, .. } => {
+        EventKind::ResultSubmitted {
+            autonomy,
+            worker_version,
+            ..
+        } => {
             from(&[Claimed, InProgress])?;
+            let worker = task.holder.take().ok_or(ApplyError::InvalidTransition {
+                event: name,
+                state: task.state,
+            })?;
             task.state = if autonomy.requires_approval() {
                 AwaitingApproval
             } else {
                 Done
             };
-            task.holder = None;
+            task.submission = Some(Submission {
+                by: event.actor.clone(),
+                worker,
+                worker_version: worker_version.clone(),
+            });
+        }
+        EventKind::ResultApproved { .. } => {
+            from(&[AwaitingApproval])?;
+            task.state = Done;
+        }
+        // A rejected result goes back to the queue with the reviewer's
+        // feedback on the task; the submission is forgotten (the log keeps it).
+        EventKind::ResultRejected { feedback, .. } => {
+            from(&[AwaitingApproval])?;
+            task.state = Queued;
+            task.feedback = Some(feedback.clone());
+            task.submission = None;
         }
         EventKind::WorkerRegistered { .. }
         | EventKind::WorkerCapabilitiesChanged { .. }
@@ -624,6 +697,8 @@ pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Work
         | EventKind::LeaseReleased { .. }
         | EventKind::LeaseExpired { .. }
         | EventKind::ResultSubmitted { .. }
+        | EventKind::ResultApproved { .. }
+        | EventKind::ResultRejected { .. }
         // Handled before the version check.
         | EventKind::WorkerRegistered { .. }
         | EventKind::CommandRejected { .. } => unreachable!("handled above"),
@@ -679,6 +754,8 @@ fn created(id: TaskId, new: &NewTask, state: TaskState, created_by: Actor) -> Ta
         idempotency_key: new.idempotency_key.clone(),
         created_by,
         holder: None,
+        submission: None,
+        feedback: None,
         version: 1,
     }
 }

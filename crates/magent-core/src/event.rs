@@ -70,6 +70,11 @@ pub enum EventKind {
     },
     TaskCancelled {
         reason: Option<String>,
+        /// The lease the cancel ended, when the task was claimed or in
+        /// progress (change C). Its holder's next heartbeat, release or
+        /// submit is answered 410 Gone. Absent from week 1 events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease: Option<LeaseId>,
     },
     CommentAdded {
         body: String,
@@ -108,6 +113,19 @@ pub enum EventKind {
         autonomy: Autonomy,
         /// The submitting worker's version, for per-version reports (D11).
         /// Absent from week 1 events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_version: Option<String>,
+    },
+    /// A human accepted the result: the task is done.
+    ResultApproved {
+        /// The version of the worker whose result this was (D11).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_version: Option<String>,
+    },
+    /// A human sent the result back with feedback: the task is queued again.
+    ResultRejected {
+        feedback: String,
+        /// The version of the worker whose result this was (D11).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worker_version: Option<String>,
     },
@@ -152,6 +170,8 @@ impl EventKind {
             EventKind::LeaseReleased { .. } => "lease_released",
             EventKind::LeaseExpired { .. } => "lease_expired",
             EventKind::ResultSubmitted { .. } => "result_submitted",
+            EventKind::ResultApproved { .. } => "result_approved",
+            EventKind::ResultRejected { .. } => "result_rejected",
             EventKind::WorkerRegistered { .. } => "worker_registered",
             EventKind::WorkerCapabilitiesChanged { .. } => "worker_capabilities_changed",
             EventKind::WorkerDisabled { .. } => "worker_disabled",
@@ -174,7 +194,9 @@ impl EventKind {
             | EventKind::TaskStarted { .. }
             | EventKind::LeaseReleased { .. }
             | EventKind::LeaseExpired { .. }
-            | EventKind::ResultSubmitted { .. } => Some(Stream::Task),
+            | EventKind::ResultSubmitted { .. }
+            | EventKind::ResultApproved { .. }
+            | EventKind::ResultRejected { .. } => Some(Stream::Task),
             EventKind::WorkerRegistered { .. }
             | EventKind::WorkerCapabilitiesChanged { .. }
             | EventKind::WorkerDisabled { .. }

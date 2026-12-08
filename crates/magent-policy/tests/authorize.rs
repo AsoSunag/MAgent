@@ -2,8 +2,8 @@
 //! inputs and results against their schemas.
 
 use magent_core::{
-    Actor, ClaimTarget, Command, EventKind, LeaseId, NewTask, NewWorker, Source, Task, TaskId,
-    TaskPatch, TaskState, Worker, WorkerId, WorkerKind, WorkerStatus,
+    Actor, ClaimTarget, Command, EventKind, LeaseId, NewTask, NewWorker, Source, Submission, Task,
+    TaskId, TaskPatch, TaskState, Worker, WorkerId, WorkerKind, WorkerStatus,
 };
 use magent_policy::{
     Decision, Denial, DenyRule, Policy, Scope, authorize, authorize_as, check_scope,
@@ -71,6 +71,8 @@ fn task(state: TaskState) -> Task {
         idempotency_key: None,
         created_by: human(),
         holder: None,
+        submission: None,
+        feedback: None,
         version: 1,
     }
 }
@@ -648,4 +650,199 @@ fn a_human_with_a_worker_needs_it_registered_and_active() {
     );
     // A person with no worker record behind them is not checked for one.
     assert!(authorize(&comment, &human(), Some(&task), &policy, None).is_allowed());
+}
+
+// --- the approval gate ---
+
+/// A task whose result, from `by` through `worker`, awaits approval.
+fn awaiting(by: Actor, worker: &str) -> Task {
+    Task {
+        submission: Some(Submission {
+            by,
+            worker: WorkerId::from(worker),
+            worker_version: Some("1".to_owned()),
+        }),
+        ..task(TaskState::AwaitingApproval)
+    }
+}
+
+fn reviews(task: &Task) -> [Command; 2] {
+    [
+        Command::Approve { id: task.id },
+        Command::Reject {
+            id: task.id,
+            feedback: "more detail".to_owned(),
+        },
+    ]
+}
+
+fn person(id: &str, kind: WorkerKind) -> Worker {
+    Worker {
+        kind,
+        owner: id.to_owned(),
+        ..worker(&format!("{id}-cli"), &[])
+    }
+}
+
+#[test]
+fn a_policy_without_an_approve_block_lets_any_person_review() {
+    let policy = policy();
+    assert_eq!(policy.approve().kinds, vec![magent_core::ActorKind::Human]);
+    assert_eq!(policy.approve().workers, None);
+    let agent_worker = worker("listed-capable", &["notes"]);
+    let task = awaiting(agent(&agent_worker), "listed-capable");
+    let reviewer = person("dana", WorkerKind::Human);
+    for command in reviews(&task) {
+        assert!(
+            authorize(
+                &command,
+                &reviewer.actor(),
+                Some(&task),
+                &policy,
+                Some(&reviewer)
+            )
+            .is_allowed(),
+            "{command:?}"
+        );
+    }
+}
+
+#[test]
+fn models_and_intakes_never_review() {
+    let policy = policy();
+    let agent_worker = worker("listed-capable", &["notes"]);
+    let other = worker("listed-incapable", &["notes"]);
+    let task = awaiting(agent(&agent_worker), "listed-capable");
+    for command in reviews(&task) {
+        // Another model is refused by kind, like the submitter itself.
+        denied(
+            authorize(&command, &agent(&other), Some(&task), &policy, Some(&other)),
+            DenyRule::ActorKind,
+        );
+        denied(
+            authorize(
+                &command,
+                &Actor::Pipeline {
+                    task: TaskId(Ulid::from_parts(1, 2)),
+                },
+                Some(&task),
+                &policy,
+                None,
+            ),
+            DenyRule::ActorKind,
+        );
+        // A connector token cannot even ask.
+        denied(
+            match check_scope(Scope::Connector, &command) {
+                Ok(()) => Decision::Allow,
+                Err(denial) => Decision::Deny(denial),
+            },
+            DenyRule::Scope,
+        );
+        // A person acting through a copilot worker reviews in person.
+        let copilot = person("dana", WorkerKind::Copilot);
+        let denial = denied(
+            authorize(
+                &command,
+                &copilot.actor(),
+                Some(&task),
+                &policy,
+                Some(&copilot),
+            ),
+            DenyRule::ActorKind,
+        );
+        assert!(denial.reason.contains("copilot"), "{}", denial.reason);
+    }
+}
+
+#[test]
+fn the_submitter_never_reviews_its_own_result() {
+    let policy = policy();
+    // A human who claimed and submitted, through any of their workers.
+    let cli = person("gautier", WorkerKind::Human);
+    let task = awaiting(cli.actor(), "gautier-cli");
+    let laptop = Worker {
+        id: WorkerId::from("gautier-laptop"),
+        ..cli.clone()
+    };
+    for command in reviews(&task) {
+        for (actor, record, scope) in [
+            (cli.actor(), Some(&cli), Scope::Worker),
+            (laptop.actor(), Some(&laptop), Scope::Worker),
+            // Not even an admin token acting as that person.
+            (Actor::human("gautier"), None, Scope::Admin),
+        ] {
+            let denial = denied(
+                authorize_as(&command, &actor, scope, Some(&task), &policy, record),
+                DenyRule::SelfApproval,
+            );
+            assert_eq!(denial.rule.as_str(), "policy.self_approval");
+        }
+        // Someone else may.
+        let dana = person("dana", WorkerKind::Human);
+        assert!(authorize(&command, &dana.actor(), Some(&task), &policy, Some(&dana)).is_allowed());
+    }
+}
+
+#[test]
+fn approve_workers_limits_who_reviews() {
+    let yaml = NOTES.replace(
+        "lease_seconds: 60",
+        "approve:\n  kinds: [human]\n  workers: [dana-cli]\nlease_seconds: 60",
+    );
+    let policy = Policy::from_yaml(&yaml).expect("policy with approve block loads");
+    let agent_worker = worker("listed-capable", &["notes"]);
+    let task = awaiting(agent(&agent_worker), "listed-capable");
+    let dana = person("dana", WorkerKind::Human);
+    let sam = person("sam", WorkerKind::Human);
+    for command in reviews(&task) {
+        assert!(authorize(&command, &dana.actor(), Some(&task), &policy, Some(&dana)).is_allowed());
+        let denial = denied(
+            authorize(&command, &sam.actor(), Some(&task), &policy, Some(&sam)),
+            DenyRule::NotApprover,
+        );
+        assert_eq!(denial.rule.as_str(), "policy.approve_workers");
+        // The admin reviews whatever the list says.
+        assert!(
+            authorize_as(
+                &command,
+                &Actor::human("admin"),
+                Scope::Admin,
+                Some(&task),
+                &policy,
+                None
+            )
+            .is_allowed()
+        );
+    }
+}
+
+#[test]
+fn the_loader_keeps_approval_to_people() {
+    for (block, want) in [
+        (
+            "approve:\n  kinds: [agent]",
+            "approve.kinds: only humans can approve, found agent",
+        ),
+        (
+            "approve:\n  kinds: [pipeline]",
+            "approve.kinds: only humans can approve, found pipeline",
+        ),
+        (
+            "approve:\n  kinds: [connector]",
+            "approve.kinds: only humans can approve, found connector",
+        ),
+        (
+            "approve:\n  kinds: []",
+            "approve.kinds: must name at least one",
+        ),
+        (
+            "approve:\n  workers: []",
+            "approve.workers: must name at least one worker",
+        ),
+    ] {
+        let yaml = NOTES.replace("lease_seconds: 60", &format!("{block}\nlease_seconds: 60"));
+        let err = Policy::from_yaml(&yaml).expect_err(block);
+        assert!(err.contains(want), "{block}: {err}");
+    }
 }

@@ -137,7 +137,11 @@ pub fn event_line(event: &Event) -> String {
     let detail = match &event.kind {
         EventKind::TaskCreated { state, .. } => format!("as {state}"),
         EventKind::TaskUpdated { patch } => serde_json::to_string(patch).unwrap_or_default(),
-        EventKind::TaskCancelled { reason } => opt(reason.clone()),
+        EventKind::TaskCancelled {
+            reason,
+            lease: Some(lease),
+        } => format!("{}, ended lease {lease}", opt(reason.clone())),
+        EventKind::TaskCancelled { reason, .. } => opt(reason.clone()),
         EventKind::CommentAdded { body } => body.clone(),
         EventKind::TaskClaimed {
             worker,
@@ -162,6 +166,16 @@ pub fn event_line(event: &Event) -> String {
             ..
         } => format!(
             "at {autonomy:?}{}",
+            version_suffix(worker_version.as_deref())
+        ),
+        EventKind::ResultApproved { worker_version } => {
+            format!("result{}", version_suffix(worker_version.as_deref()))
+        }
+        EventKind::ResultRejected {
+            feedback,
+            worker_version,
+        } => format!(
+            "result{}: {feedback}",
             version_suffix(worker_version.as_deref())
         ),
         EventKind::WorkerRegistered { worker } => format!(

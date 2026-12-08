@@ -73,6 +73,11 @@ fn commands() -> Vec<Command> {
             result: json!({ "markdown": "# v1.3" }),
         },
         Command::ExpireLease { lease },
+        Command::Approve { id },
+        Command::Reject {
+            id,
+            feedback: "Group the fixes by component".into(),
+        },
     ]
 }
 
@@ -92,6 +97,7 @@ fn event_kinds() -> Vec<EventKind> {
         },
         EventKind::TaskCancelled {
             reason: Some("duplicate".into()),
+            lease: None,
         },
         EventKind::CommentAdded {
             body: "Ship it".into(),
@@ -115,6 +121,13 @@ fn event_kinds() -> Vec<EventKind> {
             lease,
             result: json!({ "markdown": "# v1.3" }),
             autonomy: Autonomy::L2,
+            worker_version: Some("1.4.0".into()),
+        },
+        EventKind::ResultApproved {
+            worker_version: Some("1.4.0".into()),
+        },
+        EventKind::ResultRejected {
+            feedback: "Group the fixes by component".into(),
             worker_version: Some("1.4.0".into()),
         },
         Rejection::VersionConflict {
@@ -221,9 +234,16 @@ fn task_types_round_trip() {
         idempotency_key: Some("cli-123".into()),
         created_by: human(),
         holder: Some(WorkerId::from(WORKER)),
+        submission: None,
+        feedback: Some("Group the fixes by component".into()),
         version: 2,
     };
     round_trip(&task);
+    round_trip(&magent_core::Submission {
+        by: human(),
+        worker: WorkerId::from(WORKER),
+        worker_version: Some("1.4.0".into()),
+    });
 }
 
 #[test]
@@ -274,6 +294,7 @@ fn rejections_round_trip() {
         Rejection::NotLeaseHolder,
         Rejection::LeaseExpired { lease },
         Rejection::LeaseNotExpired { lease },
+        Rejection::LeaseCancelled { lease },
     ];
     for rejection in all {
         round_trip(&rejection);
@@ -297,11 +318,23 @@ fn events_round_trip() {
 #[test]
 fn event_json_is_frozen() {
     let kinds = event_kinds();
-    assert_eq!(kinds.len(), 10, "one snapshot per event kind");
+    assert_eq!(kinds.len(), 12, "one snapshot per event kind");
     for (n, kind) in kinds.into_iter().enumerate() {
         let name = kind.name();
         insta::assert_json_snapshot!(name, event(n as u64 + 1, kind));
     }
+    // Change C: cancelling a claimed task names the lease it ends.
+    let lease = lease_id(1);
+    insta::assert_json_snapshot!(
+        "task_cancelled_with_lease",
+        event(
+            3,
+            EventKind::TaskCancelled {
+                reason: Some("no longer needed".into()),
+                lease: Some(lease),
+            }
+        )
+    );
 }
 
 #[test]

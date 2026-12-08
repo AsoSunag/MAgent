@@ -153,8 +153,9 @@ async fn concurrent_creates_with_one_key_make_one_task() {
     assert!(app.store().check_projection().await.unwrap().is_empty());
 }
 
-/// D4: a claimed task is frozen: no update or cancel until it is released.
-/// Comments still go through: they do not change the task's fields.
+/// D4: a claimed task is frozen: no update until it is released. Comments
+/// still go through: they do not change the task's fields. A cancel ends
+/// the claim (change C, after the comment here; see leases.rs).
 #[tokio::test]
 async fn a_claimed_task_takes_comments_but_no_changes() {
     let (app, _dir) = app().await;
@@ -173,15 +174,9 @@ async fn a_claimed_task_takes_comments_but_no_changes() {
             ..TaskPatch::default()
         },
     };
-    let cancel = Command::Cancel {
-        id: task.id,
-        reason: None,
-    };
-    for command in [update, cancel] {
-        match app.handle(human(), command).await.unwrap() {
-            Outcome::Refused { refusal, .. } => assert_eq!(refusal.rule(), "invalid_state"),
-            other => panic!("{other:?}"),
-        }
+    match app.handle(human(), update).await.unwrap() {
+        Outcome::Refused { refusal, .. } => assert_eq!(refusal.rule(), "invalid_state"),
+        other => panic!("{other:?}"),
     }
     let comment = Command::Comment {
         id: task.id,

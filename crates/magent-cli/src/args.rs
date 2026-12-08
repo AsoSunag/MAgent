@@ -99,7 +99,7 @@ pub enum TaskCommand {
     Events { id: TaskId },
     /// Change a task's title, inputs or priority while it is not claimed.
     Update(UpdateArgs),
-    /// Cancel a task that is not claimed.
+    /// Cancel a task; a claimed one loses its lease.
     Cancel {
         id: TaskId,
         #[arg(long)]

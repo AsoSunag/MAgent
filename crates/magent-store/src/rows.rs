@@ -30,6 +30,8 @@ pub(crate) struct TaskRow {
     pub idempotency_key: Option<String>,
     pub created_by: String,
     pub holder: Option<String>,
+    pub submission: Option<String>,
+    pub feedback: Option<String>,
     pub version: i64,
 }
 
@@ -132,6 +134,8 @@ impl From<&Task> for TaskRow {
             idempotency_key: task.idempotency_key.clone(),
             created_by: json(&task.created_by),
             holder: task.holder.as_ref().map(|h| h.to_string()),
+            submission: task.submission.as_ref().map(json),
+            feedback: task.feedback.clone(),
             version: version_to_db(task.version),
         }
     }
@@ -156,6 +160,12 @@ impl TryFrom<TaskRow> for Task {
             idempotency_key: row.idempotency_key,
             created_by: from_json(T, "created_by", &row.created_by)?,
             holder: row.holder.map(WorkerId),
+            submission: row
+                .submission
+                .as_deref()
+                .map(|s| from_json(T, "submission", s))
+                .transpose()?,
+            feedback: row.feedback,
             version: version_from_db(T, row.version)?,
         })
     }

@@ -24,9 +24,11 @@ enum Cmd {
     Release,
     Submit,
     Expire,
+    Approve,
+    Reject,
 }
 
-const COMMANDS: [Cmd; 8] = [
+const COMMANDS: [Cmd; 10] = [
     Cmd::Update,
     Cmd::Cancel,
     Cmd::Comment,
@@ -35,19 +37,24 @@ const COMMANDS: [Cmd; 8] = [
     Cmd::Release,
     Cmd::Submit,
     Cmd::Expire,
+    Cmd::Approve,
+    Cmd::Reject,
 ];
 
 /// The state a command leads to from `from`, or `None` when it is refused.
 fn expected(cmd: Cmd, from: TaskState) -> Option<TaskState> {
     match (cmd, from) {
         (Cmd::Update, Blocked | Queued) => Some(from),
-        (Cmd::Cancel, Blocked | Queued) => Some(Cancelled),
+        // Change C: cancel also ends a claim.
+        (Cmd::Cancel, Blocked | Queued | Claimed | InProgress) => Some(Cancelled),
         (Cmd::Comment, _) => Some(from),
         (Cmd::Claim, Queued) => Some(Claimed),
         (Cmd::Heartbeat, Claimed | InProgress) => Some(InProgress),
         (Cmd::Release, Claimed | InProgress) => Some(Queued),
         (Cmd::Submit, Claimed | InProgress) => Some(AwaitingApproval),
         (Cmd::Expire, Claimed | InProgress) => Some(Queued),
+        (Cmd::Approve, AwaitingApproval) => Some(Done),
+        (Cmd::Reject, AwaitingApproval) => Some(Queued),
         _ => None,
     }
 }
@@ -101,6 +108,14 @@ fn issue(b: &mut common::Board, cmd: Cmd) -> Result<Vec<EventKind>, Rejection> {
             ctx.now = T0 + Duration::seconds(LEASE_SECONDS + 1);
             b.run_with(Command::ExpireLease { lease }, ctx)
         }
+        Cmd::Approve => b.run(Command::Approve { id }, human()),
+        Cmd::Reject => b.run(
+            Command::Reject {
+                id,
+                feedback: "more detail".into(),
+            },
+            human(),
+        ),
     }
 }
 
@@ -360,7 +375,7 @@ fn update_refuses_an_empty_patch_or_blank_title() {
 }
 
 #[test]
-fn claimed_task_cannot_be_updated_or_cancelled() {
+fn claimed_task_cannot_be_updated_but_can_be_cancelled() {
     for state in [Claimed, InProgress, AwaitingApproval, Done, Cancelled] {
         let mut b = board_in(state);
         let (id, version) = (b.id, b.version());
@@ -381,13 +396,90 @@ fn claimed_task_cannot_be_updated_or_cancelled() {
             "invalid_state",
             "update in {state}"
         );
+        // Change C: a claim no longer blocks a cancel; the event names the
+        // lease it ends. Once a result is in, or the task is over, it does.
+        let lease = b.lease.as_ref().map(|l| l.lease);
         let cancel = b.run(Command::Cancel { id, reason: None }, human());
-        assert_eq!(
-            cancel.unwrap_err().rule(),
-            "invalid_state",
-            "cancel in {state}"
-        );
+        match state {
+            Claimed | InProgress => {
+                assert!(lease.is_some());
+                assert_eq!(
+                    cancel.unwrap(),
+                    vec![EventKind::TaskCancelled {
+                        reason: None,
+                        lease
+                    }],
+                    "cancel in {state}"
+                );
+                assert_eq!(b.state(), Cancelled);
+                assert_eq!(b.task().holder, None, "the claim ends with the task");
+            }
+            _ => assert_eq!(
+                cancel.unwrap_err().rule(),
+                "invalid_state",
+                "cancel in {state}"
+            ),
+        }
     }
+}
+
+// --- approval ---
+
+#[test]
+fn submission_is_recorded_for_the_approval_gate() {
+    let b = board_in(AwaitingApproval);
+    let submission = b.task().submission.as_ref().expect("submission recorded");
+    assert_eq!(submission.by, agent(WORKER));
+    assert_eq!(submission.worker, WorkerId::from(WORKER));
+    assert_eq!(b.task().holder, None);
+}
+
+#[test]
+fn approve_finishes_the_task_and_names_the_worker_version() {
+    let mut b = board_in(AwaitingApproval);
+    let mut task = b.task.take().unwrap();
+    task.submission.as_mut().unwrap().worker_version = Some("1.4.0".into());
+    b.task = Some(task);
+    let kinds = b.run(Command::Approve { id: b.id }, human()).unwrap();
+    assert_eq!(
+        kinds,
+        vec![EventKind::ResultApproved {
+            worker_version: Some("1.4.0".into())
+        }]
+    );
+    assert_eq!(b.state(), Done);
+}
+
+#[test]
+fn reject_requeues_with_feedback_and_needs_it() {
+    let mut b = board_in(AwaitingApproval);
+    let id = b.id;
+    let blank = b.run(
+        Command::Reject {
+            id,
+            feedback: "  ".into(),
+        },
+        human(),
+    );
+    assert_eq!(blank.unwrap_err().rule(), "invalid_input");
+    assert_eq!(b.state(), AwaitingApproval);
+
+    b.run(
+        Command::Reject {
+            id,
+            feedback: "Group the fixes by component".into(),
+        },
+        human(),
+    )
+    .unwrap();
+    let task = b.task();
+    assert_eq!(task.state, Queued);
+    assert_eq!(
+        task.feedback.as_deref(),
+        Some("Group the fixes by component")
+    );
+    assert_eq!(task.submission, None);
+    assert_eq!(task.holder, None);
 }
 
 // --- comment ---
