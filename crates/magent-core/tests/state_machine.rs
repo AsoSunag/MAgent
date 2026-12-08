@@ -165,6 +165,31 @@ fn create_with_unmet_deps_is_blocked() {
 }
 
 #[test]
+fn create_with_deps_is_blocked_unless_the_caller_checked_them() {
+    // `Ctx::new` starts with deps_met false: deps nobody checked block.
+    let mut new = new_task();
+    new.deps = vec![task_id(7)];
+    let mut b = Board::new();
+    b.run(Command::Create(new.clone()), human()).unwrap();
+    assert_eq!(b.state(), Blocked);
+
+    let mut b = Board::new();
+    let mut ctx = b.ctx(human());
+    ctx.deps_met = true;
+    b.run_with(Command::Create(new), ctx).unwrap();
+    assert_eq!(b.state(), Queued);
+}
+
+#[test]
+fn create_without_deps_is_queued_whatever_deps_met_says() {
+    let mut b = Board::new();
+    let mut ctx = b.ctx(human());
+    ctx.deps_met = false;
+    b.run_with(Command::Create(new_task()), ctx).unwrap();
+    assert_eq!(b.state(), Queued);
+}
+
+#[test]
 fn create_on_an_existing_task_is_refused() {
     let b = board_in(Queued);
     let ctx = b.ctx(human());
@@ -453,7 +478,7 @@ fn only_agents_can_claim() {
 fn claim_needs_a_positive_lease() {
     let b = board_in(Queued);
     let mut ctx = b.ctx(agent(WORKER));
-    ctx.lease_seconds = 0;
+    ctx.policy.lease_seconds = 0;
     let cmd = Command::Claim {
         target: ClaimTarget::Task { id: b.id },
     };
@@ -580,7 +605,7 @@ fn submit_waits_for_approval_up_to_l2_and_is_done_from_l3() {
     for (autonomy, state) in cases {
         let mut b = board_in(InProgress);
         let mut ctx = b.ctx(agent(WORKER));
-        ctx.autonomy = autonomy;
+        ctx.policy.autonomy = autonomy;
         let lease = b.lease_id();
         b.run_with(
             Command::Submit {
