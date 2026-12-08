@@ -14,6 +14,12 @@ use ulid::Ulid;
 
 use crate::clock::Clock;
 
+/// How many times [`App::handle`] runs a command that keeps losing races to
+/// other writers on the same task. A lost race is decided again against the
+/// task as the winner left it, which usually refuses or succeeds at once, so
+/// a second attempt is nearly always the last.
+pub const MAX_ATTEMPTS: usize = 5;
+
 /// Where the server finds its files.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -40,10 +46,12 @@ pub enum StartError {
 /// normal [`Outcome`] and is recorded in the log.
 #[derive(Debug, thiserror::Error)]
 pub enum HandleError {
-    /// Another writer got to the task first ([`StoreError::VersionConflict`],
-    /// [`StoreError::LeaseTaken`]): nothing was written, and the caller may
-    /// retry the command, which reads the task again. Any other store error
-    /// is a fault (I/O, a damaged database), not something to retry.
+    /// A store call failed. [`App::handle`] already retries a command that
+    /// lost a race to another writer ([`StoreError::VersionConflict`],
+    /// [`StoreError::LeaseTaken`]) by reading the task again; one of those
+    /// errors reaches the caller only after [`MAX_ATTEMPTS`] lost races in a
+    /// row, and nothing was written. Any other store error is a fault (I/O,
+    /// a damaged database), not something to retry.
     ///
     /// A lease that ends while a heartbeat is in flight is not an error: the
     /// heartbeat is refused as `lease_mismatch`, like any other lease command
@@ -145,8 +153,31 @@ impl App {
         &self.policies
     }
 
+    /// The time on the handler's clock.
+    pub(crate) fn now(&self) -> OffsetDateTime {
+        self.clock.now()
+    }
+
     /// Run one command: load its task, authorise, decide, append.
+    ///
+    /// If another writer changed the task between the read and the append,
+    /// nothing was written and the command runs again from a fresh read, so
+    /// it is decided against the task as it now is. Of 20 agents claiming one
+    /// task at once, one claim lands and the other 19 are refused as
+    /// `invalid_state` (the task is already claimed) instead of failing.
     pub async fn handle(&self, actor: Actor, command: Command) -> Result<Outcome, HandleError> {
+        let mut attempt = 1;
+        loop {
+            match self.handle_once(actor.clone(), command.clone()).await {
+                Err(HandleError::Store(
+                    StoreError::VersionConflict { .. } | StoreError::LeaseTaken { .. },
+                )) if attempt < MAX_ATTEMPTS => attempt += 1,
+                outcome => return outcome,
+            }
+        }
+    }
+
+    async fn handle_once(&self, actor: Actor, command: Command) -> Result<Outcome, HandleError> {
         let now = self.clock.now();
 
         // 1. The task the command acts on.
@@ -159,7 +190,15 @@ impl App {
                     .refuse(task_id, None, &actor, &command, refusal, now)
                     .await;
             }
-            Loaded::NothingQueued => return Ok(Outcome::NothingToClaim),
+            // An empty queue of a type the board does not know is a mistake
+            // to report, not a queue to poll forever.
+            Loaded::NothingQueued { task_type } if self.policies.get(&task_type).is_none() => {
+                let refusal = Refusal::Policy(Denial::unknown_task_type(&task_type));
+                return self
+                    .refuse(None, None, &actor, &command, refusal, now)
+                    .await;
+            }
+            Loaded::NothingQueued { .. } => return Ok(Outcome::NothingToClaim),
         };
 
         // 2. Its type's policy, and the actor's own rights under it.
@@ -294,7 +333,9 @@ impl App {
         {
             return Ok(match self.store.next_queued(task_type).await? {
                 Some(task) => Loaded::Task(Box::new(task)),
-                None => Loaded::NothingQueued,
+                None => Loaded::NothingQueued {
+                    task_type: task_type.clone(),
+                },
             });
         }
         if let Some(id) = command.task_id() {
@@ -394,5 +435,7 @@ enum Loaded {
         task_id: Option<TaskId>,
         rejection: Rejection,
     },
-    NothingQueued,
+    NothingQueued {
+        task_type: String,
+    },
 }

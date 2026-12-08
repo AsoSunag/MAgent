@@ -13,12 +13,21 @@
 //! | `POST /tasks/{id}/cancel`    | cancel, with an optional `reason`         |
 //! | `POST /tasks/{id}/comments`  | comment; 201                              |
 //! | `GET /tasks/{id}/events`     | the task's events, refusals included      |
+//! | `POST /tasks/claim`          | claim the next queued task of a type; 201, or 204 if none |
+//! | `POST /tasks/{id}/claim`     | claim one task; 201                       |
+//! | `POST /leases/{id}/heartbeat`| keep a lease alive; the first starts the task |
+//! | `POST /leases/{id}/release`  | hand the task back to the queue           |
+//! | `POST /leases/{id}/submit`   | submit the `result`                       |
+//!
+//! A claim and a heartbeat also answer with the live `lease` (id, worker,
+//! expiry), so a worker knows its lease id and when to heartbeat next.
 //!
 //! Errors are `{"error": {"rule", "reason", "event"?}}`: 400 for a malformed
 //! request or invalid inputs, 401 for a missing or unknown token, 403 when
 //! the actor may not issue the command, 404 for an unknown task, 409 for a
-//! stale `expected_version` or a task whose state forbids the command. A
-//! refused command also names its `command_rejected` event.
+//! stale `expected_version`, a task whose state forbids the command, or a
+//! lease that is not live. A refused command also names its
+//! `command_rejected` event.
 
 use std::sync::Arc;
 
@@ -31,10 +40,15 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use magent_core::{Actor, Command, Event, NewTask, Rejection, Task, TaskId, TaskPatch, TaskState};
+use magent_core::{
+    Actor, ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask, Rejection, Task,
+    TaskId, TaskPatch, TaskState, WorkerId,
+};
 use magent_store::StoreError;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::OffsetDateTime;
 use ulid::Ulid;
 
 use crate::app::{App, HandleError, Outcome, Refusal};
@@ -65,6 +79,11 @@ pub fn router(app: App, tokens: Tokens) -> Router {
         .route("/tasks/{id}/events", get(task_events))
         .route("/tasks/{id}/cancel", post(cancel_task))
         .route("/tasks/{id}/comments", post(comment_task))
+        .route("/tasks/claim", post(claim_next))
+        .route("/tasks/{id}/claim", post(claim_task))
+        .route("/leases/{id}/heartbeat", post(heartbeat))
+        .route("/leases/{id}/release", post(release))
+        .route("/leases/{id}/submit", post(submit))
         .with_state(state)
 }
 
@@ -123,6 +142,18 @@ struct CommentBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ClaimNextBody {
+    task_type: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitBody {
+    result: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListQuery {
     #[serde(default)]
     state: Option<TaskState>,
@@ -153,6 +184,29 @@ fn task_id(raw: &str) -> Result<TaskId, ApiError> {
     })
 }
 
+fn lease_id(raw: &str) -> Result<LeaseId, ApiError> {
+    raw.parse().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            format!("{raw:?} is not a lease id"),
+        )
+    })
+}
+
+/// Bodies that carry nothing may be empty or `{}`.
+fn empty_body(body: &Bytes) -> Result<(), ApiError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+
+    if body.is_empty() {
+        Ok(())
+    } else {
+        parse::<Empty>(body).map(|_| ())
+    }
+}
+
 // ---- responses ---------------------------------------------------------------
 
 /// What an accepted command returns: the task after it, and the events it
@@ -161,6 +215,32 @@ fn task_id(raw: &str) -> Result<TaskId, ApiError> {
 struct CommandBody {
     task: Option<Task>,
     events: Vec<Event>,
+    /// After a claim or a heartbeat: the lease as it now stands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease: Option<LeaseBody>,
+}
+
+#[derive(Serialize)]
+struct LeaseBody {
+    id: LeaseId,
+    task: TaskId,
+    worker: WorkerId,
+    #[serde(with = "time::serde::rfc3339")]
+    expires_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    last_heartbeat: Option<OffsetDateTime>,
+}
+
+impl LeaseBody {
+    fn new(task: TaskId, live: LiveLease) -> Self {
+        LeaseBody {
+            id: live.lease,
+            task,
+            worker: live.worker,
+            expires_at: live.expires_at,
+            last_heartbeat: live.last_heartbeat,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -296,20 +376,47 @@ async fn run(
     command: Command,
     success: StatusCode,
 ) -> Result<Response, ApiError> {
-    match state.app.handle(actor, command).await? {
+    match state.app.handle(actor, command.clone()).await? {
         Outcome::Accepted { events, task } => {
-            Ok((success, Json(CommandBody { task, events })).into_response())
+            let lease = match live_lease_of(&command, &events) {
+                Some(id) => state
+                    .app
+                    .store()
+                    .lease(id)
+                    .await?
+                    .map(|(task, live)| LeaseBody::new(task, live)),
+                None => None,
+            };
+            let body = CommandBody {
+                task,
+                events,
+                lease,
+            };
+            Ok((success, Json(body)).into_response())
         }
         Outcome::Existing { task } => Ok((
             StatusCode::OK,
             Json(CommandBody {
                 task: Some(task),
                 events: Vec::new(),
+                lease: None,
             }),
         )
             .into_response()),
         Outcome::Refused { refusal, event } => Err(ApiError::refused(&refusal, &event)),
         Outcome::NothingToClaim => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
+/// The lease an accepted claim or heartbeat leaves live, to report back.
+fn live_lease_of(command: &Command, events: &[Event]) -> Option<LeaseId> {
+    match command {
+        Command::Heartbeat { lease } => Some(*lease),
+        Command::Claim { .. } => events.iter().find_map(|e| match e.kind {
+            EventKind::TaskClaimed { lease, .. } => Some(lease),
+            _ => None,
+        }),
+        _ => None,
     }
 }
 
@@ -421,4 +528,69 @@ async fn task_events(
         return Err(ApiError::not_found(id));
     }
     Ok(Json(state.app.store().task_events(id).await?))
+}
+
+async fn claim_next(
+    State(state): State<ApiState>,
+    Caller(actor): Caller,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let ClaimNextBody { task_type } = parse(&body)?;
+    let command = Command::Claim {
+        target: ClaimTarget::Next { task_type },
+    };
+    run(&state, actor, command, StatusCode::CREATED).await
+}
+
+async fn claim_task(
+    State(state): State<ApiState>,
+    Caller(actor): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let id = task_id(&id)?;
+    empty_body(&body)?;
+    let command = Command::Claim {
+        target: ClaimTarget::Task { id },
+    };
+    run(&state, actor, command, StatusCode::CREATED).await
+}
+
+async fn heartbeat(
+    State(state): State<ApiState>,
+    Caller(actor): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let lease = lease_id(&id)?;
+    empty_body(&body)?;
+    run(&state, actor, Command::Heartbeat { lease }, StatusCode::OK).await
+}
+
+async fn release(
+    State(state): State<ApiState>,
+    Caller(actor): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let lease = lease_id(&id)?;
+    empty_body(&body)?;
+    run(&state, actor, Command::Release { lease }, StatusCode::OK).await
+}
+
+async fn submit(
+    State(state): State<ApiState>,
+    Caller(actor): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let lease = lease_id(&id)?;
+    let SubmitBody { result } = parse(&body)?;
+    run(
+        &state,
+        actor,
+        Command::Submit { lease, result },
+        StatusCode::OK,
+    )
+    .await
 }
