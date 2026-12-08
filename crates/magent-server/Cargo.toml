@@ -4,20 +4,27 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The command handler (and, from Day 4, the HTTP routes, Clock and lease sweeper)."
+description = "The command handler, the HTTP API and the Clock (and, from Day 5, the lease sweeper)."
 
 [dependencies]
+axum.workspace = true
 magent-core.workspace = true
 magent-policy.workspace = true
 magent-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tracing.workspace = true
 ulid.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+http-body-util.workspace = true
+insta.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+tower.workspace = true
 
 [lints]
 workspace = true

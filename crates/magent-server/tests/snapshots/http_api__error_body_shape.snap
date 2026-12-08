@@ -1,0 +1,11 @@
+---
+source: crates/magent-server/tests/http_api.rs
+expression: response
+---
+{
+  "error": {
+    "event": "[event id]",
+    "reason": "inputs do not match the release-notes.draft input_schema: /range: \"main\" does not match \"^v[0-9.]+\\.\\.v[0-9.]+$\"",
+    "rule": "policy.input_schema"
+  }
+}
