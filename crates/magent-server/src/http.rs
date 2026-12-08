@@ -1,0 +1,424 @@
+//! The HTTP API: JSON over axum, one route per task command plus reads.
+//!
+//! Every command route builds a [`Command`] and passes it to [`App::handle`],
+//! so HTTP adds no rules of its own: it maps the bearer token to an actor and
+//! the outcome to a status code.
+//!
+//! | Route                        | Does                                      |
+//! |------------------------------|-------------------------------------------|
+//! | `POST /tasks`                | create; 201, or 200 on a repeated key     |
+//! | `GET /tasks`                 | list, filtered by `?state=` and `?type=`  |
+//! | `GET /tasks/{id}`            | one task                                  |
+//! | `PATCH /tasks/{id}`          | update, with `expected_version`           |
+//! | `POST /tasks/{id}/cancel`    | cancel, with an optional `reason`         |
+//! | `POST /tasks/{id}/comments`  | comment; 201                              |
+//! | `GET /tasks/{id}/events`     | the task's events, refusals included      |
+//!
+//! Errors are `{"error": {"rule", "reason", "event"?}}`: 400 for a malformed
+//! request or invalid inputs, 401 for a missing or unknown token, 403 when
+//! the actor may not issue the command, 404 for an unknown task, 409 for a
+//! stale `expected_version` or a task whose state forbids the command. A
+//! refused command also names its `command_rejected` event.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{FromRef, FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use magent_core::{Actor, Command, Event, NewTask, Rejection, Task, TaskId, TaskPatch, TaskState};
+use magent_store::StoreError;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use ulid::Ulid;
+
+use crate::app::{App, HandleError, Outcome, Refusal};
+use crate::tokens::Tokens;
+
+#[derive(Clone)]
+struct ApiState {
+    app: App,
+    tokens: Arc<Tokens>,
+}
+
+impl FromRef<ApiState> for Arc<Tokens> {
+    fn from_ref(state: &ApiState) -> Self {
+        state.tokens.clone()
+    }
+}
+
+/// The task API, ready to serve. `tokens` maps each bearer token to the
+/// actor its requests act as.
+pub fn router(app: App, tokens: Tokens) -> Router {
+    let state = ApiState {
+        app,
+        tokens: Arc::new(tokens),
+    };
+    Router::new()
+        .route("/tasks", get(list_tasks).post(create_task))
+        .route("/tasks/{id}", get(show_task).patch(update_task))
+        .route("/tasks/{id}/events", get(task_events))
+        .route("/tasks/{id}/cancel", post(cancel_task))
+        .route("/tasks/{id}/comments", post(comment_task))
+        .with_state(state)
+}
+
+// ---- auth ----------------------------------------------------------------
+
+/// The actor behind the request's bearer token.
+struct Caller(Actor);
+
+impl<S> FromRequestParts<S> for Caller
+where
+    Arc<Tokens>: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let tokens = Arc::<Tokens>::from_ref(state);
+        let token = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim);
+        match token.and_then(|t| tokens.actor(t)) {
+            Some(actor) => Ok(Caller(actor.clone())),
+            None => Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "a known bearer token is required",
+            )),
+        }
+    }
+}
+
+// ---- request bodies --------------------------------------------------------
+
+#[derive(Deserialize)]
+struct UpdateBody {
+    expected_version: u64,
+    #[serde(flatten)]
+    patch: TaskPatch,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct CancelBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommentBody {
+    body: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    #[serde(default)]
+    state: Option<TaskState>,
+    #[serde(default, rename = "type")]
+    task_type: Option<String>,
+}
+
+/// Parse a JSON body. Bodies are read as bytes, not with axum's `Json`
+/// extractor, so every malformed body is a 400 with the API's error shape
+/// and no `Content-Type` is required.
+fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
+    serde_json::from_slice(body).map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            format!("request body: {e}"),
+        )
+    })
+}
+
+fn task_id(raw: &str) -> Result<TaskId, ApiError> {
+    raw.parse().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            format!("{raw:?} is not a task id"),
+        )
+    })
+}
+
+// ---- responses ---------------------------------------------------------------
+
+/// What an accepted command returns: the task after it, and the events it
+/// wrote (none for a repeated create).
+#[derive(Serialize)]
+struct CommandBody {
+    task: Option<Task>,
+    events: Vec<Event>,
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: ErrorDetail,
+}
+
+#[derive(Serialize)]
+struct ErrorDetail {
+    rule: String,
+    reason: String,
+    /// The `command_rejected` event that records a refusal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event: Option<Ulid>,
+}
+
+/// An error response.
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    rule: String,
+    reason: String,
+    event: Option<Ulid>,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, rule: &str, reason: impl Into<String>) -> Self {
+        ApiError {
+            status,
+            rule: rule.to_owned(),
+            reason: reason.into(),
+            event: None,
+        }
+    }
+
+    fn not_found(id: TaskId) -> Self {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            Rejection::TaskNotFound.rule(),
+            format!("task {id} not found"),
+        )
+    }
+
+    fn refused(refusal: &Refusal, event: &Event) -> Self {
+        let reason = match refusal {
+            Refusal::Policy(denial) => denial.reason.clone(),
+            Refusal::State(rejection) => rejection.to_string(),
+        };
+        ApiError {
+            status: refusal_status(refusal),
+            rule: refusal.rule().to_owned(),
+            reason,
+            event: Some(event.id),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = ErrorBody {
+            error: ErrorDetail {
+                rule: self.rule,
+                reason: self.reason,
+                event: self.event,
+            },
+        };
+        let mut response = (self.status, Json(body)).into_response();
+        if self.status == StatusCode::UNAUTHORIZED {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        response
+    }
+}
+
+impl From<HandleError> for ApiError {
+    fn from(err: HandleError) -> Self {
+        let HandleError::Store(err) = err;
+        err.into()
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            // Another writer changed the task between the read and the
+            // append; nothing was written and the client may retry.
+            StoreError::VersionConflict { .. } => ApiError::new(
+                StatusCode::CONFLICT,
+                "version_conflict",
+                format!("{err}; read it again and retry"),
+            ),
+            StoreError::LeaseTaken { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "lease_taken", err.to_string())
+            }
+            err => {
+                tracing::error!(error = %err, "store error");
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "internal error",
+                )
+            }
+        }
+    }
+}
+
+/// The status code for a refused command.
+pub fn refusal_status(refusal: &Refusal) -> StatusCode {
+    match refusal {
+        Refusal::Policy(denial) if denial.rule.is_invalid_input() => StatusCode::BAD_REQUEST,
+        Refusal::Policy(_) => StatusCode::FORBIDDEN,
+        Refusal::State(rejection) => match rejection {
+            Rejection::TaskNotFound => StatusCode::NOT_FOUND,
+            Rejection::InvalidInput { .. } => StatusCode::BAD_REQUEST,
+            Rejection::ActorNotAllowed { .. } | Rejection::NotLeaseHolder => StatusCode::FORBIDDEN,
+            Rejection::AlreadyExists
+            | Rejection::VersionConflict { .. }
+            | Rejection::InvalidState { .. }
+            | Rejection::LeaseMismatch { .. }
+            | Rejection::LeaseExpired { .. }
+            | Rejection::LeaseNotExpired { .. } => StatusCode::CONFLICT,
+        },
+    }
+}
+
+/// Run a command and turn its outcome into a response. `success` is the
+/// status for an accepted command.
+async fn run(
+    state: &ApiState,
+    actor: Actor,
+    command: Command,
+    success: StatusCode,
+) -> Result<Response, ApiError> {
+    match state.app.handle(actor, command).await? {
+        Outcome::Accepted { events, task } => {
+            Ok((success, Json(CommandBody { task, events })).into_response())
+        }
+        Outcome::Existing { task } => Ok((
+            StatusCode::OK,
+            Json(CommandBody {
+                task: Some(task),
+                events: Vec::new(),
+            }),
+        )
+            .into_response()),
+        Outcome::Refused { refusal, event } => Err(ApiError::refused(&refusal, &event)),
+        Outcome::NothingToClaim => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
+// ---- handlers ----------------------------------------------------------------
+
+async fn create_task(
+    State(state): State<ApiState>,
+    Caller(actor): Caller,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let new: NewTask = parse(&body)?;
+    run(&state, actor, Command::Create(new), StatusCode::CREATED).await
+}
+
+async fn update_task(
+    State(state): State<ApiState>,
+    Caller(actor): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let id = task_id(&id)?;
+    let UpdateBody {
+        expected_version,
+        patch,
+    } = parse(&body)?;
+    let command = Command::Update {
+        id,
+        expected_version,
+        patch,
+    };
+    run(&state, actor, command, StatusCode::OK).await
+}
+
+async fn cancel_task(
+    State(state): State<ApiState>,
+    Caller(actor): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let id = task_id(&id)?;
+    let CancelBody { reason } = if body.is_empty() {
+        CancelBody::default()
+    } else {
+        parse(&body)?
+    };
+    run(
+        &state,
+        actor,
+        Command::Cancel { id, reason },
+        StatusCode::OK,
+    )
+    .await
+}
+
+async fn comment_task(
+    State(state): State<ApiState>,
+    Caller(actor): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let id = task_id(&id)?;
+    let CommentBody { body } = parse(&body)?;
+    run(
+        &state,
+        actor,
+        Command::Comment { id, body },
+        StatusCode::CREATED,
+    )
+    .await
+}
+
+async fn list_tasks(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Json<Vec<Task>>, ApiError> {
+    let Query(query) = query
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_query", e.body_text()))?;
+    let mut tasks = state.app.store().tasks().await?;
+    tasks.retain(|task| {
+        query.state.is_none_or(|s| task.state == s)
+            && query
+                .task_type
+                .as_deref()
+                .is_none_or(|t| task.task_type == t)
+    });
+    Ok(Json(tasks))
+}
+
+async fn show_task(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+    Path(id): Path<String>,
+) -> Result<Json<Task>, ApiError> {
+    let id = task_id(&id)?;
+    match state.app.store().task(id).await? {
+        Some(task) => Ok(Json(task)),
+        None => Err(ApiError::not_found(id)),
+    }
+}
+
+async fn task_events(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Event>>, ApiError> {
+    let id = task_id(&id)?;
+    if state.app.store().task(id).await?.is_none() {
+        return Err(ApiError::not_found(id));
+    }
+    Ok(Json(state.app.store().task_events(id).await?))
+}

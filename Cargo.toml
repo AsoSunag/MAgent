@@ -28,11 +28,16 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 jsonschema = { version = "0.65", default-features = false }
 serde-saphyr = "3.0"
 tokio = { version = "1.54", features = ["rt", "macros", "sync"] }
+# HTTP/1 JSON API only: no WebSockets, forms or multipart.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tracing = "0.1"
 
 # dev
 insta = { version = "1.49", features = ["json"] }
 proptest = "1.12"
 tempfile = "3.27"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1.5"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use magent_core::{
-    Actor, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, Rejection, Task, TaskId,
+    Actor, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, NewTask, Rejection, Task, TaskId,
     TaskState, decide,
 };
 use magent_policy::{
@@ -93,6 +93,9 @@ pub enum Outcome {
     /// A claim for the next task of a type found none queued. Nothing is
     /// written: an empty queue is not a refusal.
     NothingToClaim,
+    /// A create whose `idempotency_key` an earlier create already used.
+    /// Nothing is written; `task` is that earlier task as it is now.
+    Existing { task: Task },
 }
 
 /// The command handler, with the store, the policies and the clock it uses.
@@ -230,7 +233,20 @@ impl App {
             }
         }
 
-        // 5. Append.
+        // 5. A create that repeats an earlier one's idempotency key returns
+        // that task. Checked only once the command is allowed and valid, so a
+        // repeat is answered exactly like the first request was, and an actor
+        // who may not create learns nothing from a key.
+        if let Command::Create(NewTask {
+            idempotency_key: Some(key),
+            ..
+        }) = &command
+            && let Some(task) = self.store.task_by_idempotency_key(key).await?
+        {
+            return Ok(Outcome::Existing { task });
+        }
+
+        // 6. Append.
         let outcome = if kinds.is_empty() {
             Outcome::Accepted {
                 events: Vec::new(),
@@ -246,11 +262,22 @@ impl App {
                     kind,
                 })
                 .collect();
-            let Appended { events, task } = self
+            match self
                 .store
                 .append(Some(task_id), task.as_ref(), events)
-                .await?;
-            Outcome::Accepted { events, task }
+                .await
+            {
+                Ok(Appended { events, task }) => Outcome::Accepted { events, task },
+                // Another create with the same key won the race since the
+                // lookup above: answer with its task.
+                Err(StoreError::IdempotencyKeyTaken { key }) => {
+                    match self.store.task_by_idempotency_key(&key).await? {
+                        Some(task) => Outcome::Existing { task },
+                        None => return Err(StoreError::IdempotencyKeyTaken { key }.into()),
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            }
         };
         Ok(outcome)
     }
