@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The command handler, the HTTP API and the Clock (and, from Day 5, the lease sweeper)."
+description = "The command handler, the HTTP API, the Clock and the lease sweeper."
 
 [dependencies]
 axum.workspace = true
@@ -16,6 +16,7 @@ serde_json.workspace = true
 serde-saphyr.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
 ulid.workspace = true
 

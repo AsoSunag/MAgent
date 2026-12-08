@@ -259,6 +259,25 @@ impl Store {
         .transpose()
     }
 
+    /// Every live lease whose expiry is before `at`, the longest expired
+    /// first, with the task each one holds. A lease that expires exactly at
+    /// `at` is still live, as `decide` sees it.
+    pub async fn expired_leases(
+        &self,
+        at: OffsetDateTime,
+    ) -> Result<Vec<(TaskId, LiveLease)>, StoreError> {
+        sqlx::query_as::<_, LeaseRow>(
+            "SELECT lease_id, task_id, worker_id, expires_at_ns, last_heartbeat_ns \
+             FROM leases WHERE expires_at_ns < ? ORDER BY expires_at_ns, lease_id",
+        )
+        .bind(time_to_ns(at)?)
+        .fetch_all(&self.read)
+        .await?
+        .into_iter()
+        .map(LeaseRow::decode)
+        .collect()
+    }
+
     /// The live lease on a task, if it has one.
     pub async fn task_lease(&self, task: TaskId) -> Result<Option<LiveLease>, StoreError> {
         Ok(sqlx::query_as::<_, LeaseRow>(
