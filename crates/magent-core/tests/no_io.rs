@@ -2,9 +2,9 @@
 //! system, the network, processes, threads, the clock or an async runtime.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const FORBIDDEN: [&str; 9] = [
+const FORBIDDEN: [&str; 14] = [
     "std::fs",
     "std::net",
     "std::process",
@@ -14,23 +14,40 @@ const FORBIDDEN: [&str; 9] = [
     "OffsetDateTime::now",
     "tokio",
     "sqlx",
+    "Ulid::new",
+    "Ulid::generate",
+    "Ulid::with_source",
+    "rand::",
+    "Instant::now",
 ];
+
+/// Every `.rs` file under `dir`, subdirectories included.
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
 
 #[test]
 fn core_sources_do_no_io() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut checked = 0;
-    for entry in fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
-        let text = fs::read_to_string(&path).unwrap();
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    for path in &files {
+        let text = fs::read_to_string(path).unwrap();
         for word in FORBIDDEN {
             assert!(!text.contains(word), "{} uses {word}", path.display());
         }
-        checked += 1;
     }
     assert!(
-        checked >= 6,
-        "expected the core modules, found {checked} files"
+        files.len() >= 6,
+        "expected the core modules, found {} files",
+        files.len()
     );
 }
 

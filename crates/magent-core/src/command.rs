@@ -10,6 +10,11 @@ use crate::task::{NewTask, TaskPatch};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
     Create(NewTask),
+    /// Optimistic concurrency: `expected_version` must equal the task's
+    /// current version. Every task event bumps the version, comments
+    /// included, so an update based on a read taken before a comment gets a
+    /// version conflict and must re-read. This is deliberate: the version
+    /// counts the task's events, which replay checks.
     Update {
         id: TaskId,
         expected_version: u64,

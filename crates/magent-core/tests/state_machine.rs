@@ -702,15 +702,150 @@ fn replaying_the_events_gives_the_same_task() {
         human(),
     )
     .unwrap();
-    let replayed = b
-        .events
-        .iter()
-        .try_fold(None, |task, event| match (&event.kind, task) {
-            (EventKind::CommandRejected { .. }, None) => Ok(None),
-            (_, task) => apply(task, event).map(Some),
-        })
-        .unwrap();
+    b.run(
+        Command::Comment {
+            id: b.id,
+            body: String::new(),
+        },
+        human(),
+    )
+    .unwrap_err();
+    // The plain fold of the real `apply` over the whole log, refusals included.
+    let replayed = b.events.iter().try_fold(None, apply).unwrap();
     assert_eq!(replayed.as_ref(), b.task.as_ref());
+}
+
+#[test]
+fn replay_folds_a_log_that_starts_with_a_refused_create() {
+    let mut b = Board::new();
+    let mut blank = new_task();
+    blank.title = String::new();
+    b.run(Command::Create(blank), human()).unwrap_err();
+    b.run(
+        Command::Comment {
+            id: task_id(1),
+            body: "on a missing task".into(),
+        },
+        human(),
+    )
+    .unwrap_err();
+    b.run(Command::Create(new_task()), human()).unwrap();
+    assert_eq!(b.events.len(), 3);
+    assert_eq!(b.events[0].task_id, None);
+
+    let replayed = b.events.iter().try_fold(None, apply).unwrap();
+    assert_eq!(replayed.as_ref(), b.task.as_ref());
+    assert_eq!(b.version(), 1);
+}
+
+#[test]
+fn apply_checks_command_rejected_events() {
+    let mut b = board_in(Queued);
+    b.run(
+        Command::Comment {
+            id: b.id,
+            body: String::new(),
+        },
+        human(),
+    )
+    .unwrap_err();
+    let rejected = b.events.last().unwrap().clone();
+    let task = b.task().clone();
+
+    // No task: nothing to change.
+    assert_eq!(apply(None, &rejected), Ok(None));
+    // Its task: unchanged, version included.
+    assert_eq!(apply(Some(task.clone()), &rejected), Ok(Some(task.clone())));
+
+    let mut other = rejected.clone();
+    other.task_id = Some(task_id(2));
+    assert!(matches!(
+        apply(Some(task.clone()), &other),
+        Err(ApplyError::WrongTask { .. })
+    ));
+
+    let mut versioned = rejected;
+    versioned.version = Some(2);
+    assert_eq!(
+        apply(Some(task), &versioned),
+        Err(ApplyError::VersionGap {
+            expected: None,
+            found: Some(2)
+        })
+    );
+}
+
+#[test]
+fn apply_refuses_events_that_cannot_follow_the_state() {
+    // Take each event from a valid log and apply it to a task in a state it
+    // cannot follow, at the right version so only the state check fails.
+    let claimed_board = board_in(Claimed);
+    let started_board = board_in(InProgress);
+    let cancelled_board = board_in(Cancelled);
+    let mut released_board = board_in(InProgress);
+    released_board
+        .run(
+            Command::Release {
+                lease: released_board.lease_id(),
+            },
+            agent(WORKER),
+        )
+        .unwrap();
+    let updated = {
+        let mut b = board_in(Queued);
+        b.run(
+            Command::Update {
+                id: b.id,
+                expected_version: 1,
+                patch: TaskPatch {
+                    priority: Some(1),
+                    ..TaskPatch::default()
+                },
+            },
+            human(),
+        )
+        .unwrap();
+        b.events[1].clone()
+    };
+    let cases = [
+        (claimed_board.events[1].clone(), Done),      // task_claimed
+        (started_board.events[2].clone(), Queued),    // task_started
+        (released_board.events[3].clone(), Queued),   // lease_released
+        (cancelled_board.events[1].clone(), Claimed), // task_cancelled
+        (updated, AwaitingApproval),                  // task_updated
+    ];
+    for (event, state) in cases {
+        let mut task = board_in(Queued).task().clone();
+        task.state = state;
+        task.version = event.version.unwrap() - 1;
+        assert_eq!(
+            apply(Some(task), &event),
+            Err(ApplyError::InvalidTransition {
+                event: event.kind.name(),
+                state
+            }),
+        );
+    }
+}
+
+#[test]
+fn claim_checks_actor_then_state_then_type() {
+    let next = |t: &str| Command::Claim {
+        target: ClaimTarget::Next {
+            task_type: t.into(),
+        },
+    };
+    // A human claiming a done task of the wrong type: the actor check wins.
+    let mut b = board_in(Done);
+    let err = b.run(next("triage"), human()).unwrap_err();
+    assert_eq!(err.rule(), "actor_not_allowed");
+    // An agent: the state check comes next.
+    let err = b.run(next("triage"), agent(WORKER)).unwrap_err();
+    assert_eq!(err.rule(), "invalid_state");
+    // A queued task: only then the type.
+    let mut b = board_in(Queued);
+    let err = b.run(next("triage"), agent(WORKER)).unwrap_err();
+    assert_eq!(err.rule(), "invalid_input");
 }
 
 #[test]
@@ -736,7 +871,7 @@ fn apply_refuses_a_corrupt_log() {
     assert_eq!(
         apply(Some(task.clone()), &gap),
         Err(ApplyError::VersionGap {
-            expected: 3,
+            expected: Some(3),
             found: Some(5)
         })
     );

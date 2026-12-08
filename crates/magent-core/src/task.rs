@@ -10,6 +10,8 @@ use crate::ids::{TaskId, WorkerId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
+    /// Waiting on deps. Nothing leaves this state until week 3 adds
+    /// `task_unblocked`; cancel still works.
     Blocked,
     Queued,
     Claimed,

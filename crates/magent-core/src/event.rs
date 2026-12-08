@@ -96,7 +96,9 @@ impl EventKind {
         }
     }
 
-    /// Every event but `command_rejected` bumps the task's version by one.
+    /// Every event but `command_rejected` bumps the task's version by one,
+    /// `comment_added` included, so the version always equals the number of
+    /// task events in the log.
     pub fn bumps_version(&self) -> bool {
         !matches!(self, EventKind::CommandRejected { .. })
     }

@@ -102,9 +102,8 @@ impl Board {
     /// A context for `actor` at the board's current time, as the handler
     /// would build it.
     pub fn ctx(&self, actor: Actor) -> Ctx {
-        let mut ctx = Ctx::new(actor, self.now);
+        let mut ctx = Ctx::new(actor, self.now, lease_id(self.next_lease));
         ctx.lease_seconds = LEASE_SECONDS;
-        ctx.new_lease = lease_id(self.next_lease);
         ctx.lease = self.lease.clone();
         ctx
     }
@@ -177,9 +176,8 @@ impl Board {
             schema: EVENT_SCHEMA_VERSION,
             kind,
         };
-        if exists || event.kind.bumps_version() {
-            self.task = Some(apply(self.task.take(), &event).expect("decided events apply"));
-        }
+        // The real `apply` runs on every event, refusals included.
+        self.task = apply(self.task.take(), &event).expect("decided events apply");
         self.events.push(event);
     }
 }

@@ -140,8 +140,8 @@ fn ids_round_trip_as_plain_strings() {
     round_trip(&task_id(1));
     round_trip(&lease_id(1));
     round_trip(&WorkerId::from(WORKER));
-    round_trip(&TaskId::new());
-    round_trip(&LeaseId::new());
+    round_trip(&TaskId(ulid::Ulid::from_parts(u64::MAX >> 16, u128::MAX)));
+    round_trip(&LeaseId(ulid::Ulid::nil()));
     assert_eq!(
         serde_json::to_value(task_id(1)).unwrap(),
         json!(task_id(1).to_string())
