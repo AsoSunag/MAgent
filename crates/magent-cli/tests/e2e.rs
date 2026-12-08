@@ -877,3 +877,99 @@ fn disabling_a_worker_releases_its_claim_through_the_binary() {
     assert_eq!(last["kind"]["reason"], "worker_disabled");
     board.replay_check().success();
 }
+
+/// Week 2, T4.3: the human inbox against a real server. The agent submits
+/// at L2; the person finds the result in `board inbox`, rejects it with
+/// feedback; the task is back in the queue and the next claimer sees the
+/// feedback; the second result is approved and the task is done.
+#[test]
+fn human_rejects_with_feedback_then_approves_through_the_binary() {
+    let board = Board::start(None);
+    let id = create(&board, "v1.2..v1.3");
+    let feedback = "Group the fixes by component";
+
+    // The agent's inbox offers the task; it claims and submits.
+    let inbox = board.json(&board.agent, &["inbox"]);
+    assert_eq!(inbox["claim"][0]["id"], id.as_str());
+    assert_eq!(inbox["review"], json!([]));
+    let reply = board.json(&board.agent, &["claim", &id]);
+    let lease = reply["lease"]["id"].as_str().unwrap().to_owned();
+    board.json(
+        &board.agent,
+        &["submit", &lease, "--result", r##"{"markdown":"# 1.3"}"##],
+    );
+
+    // The person's inbox: nothing to claim (agents only here), one result
+    // to review, with who submitted it.
+    let out = board.cli(&board.human, &["inbox"]).assert().success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(text.contains("to claim (0)"), "{text}");
+    assert!(text.contains("to review (1)"), "{text}");
+    assert!(text.contains(&id), "{text}");
+    assert!(
+        text.contains("submitted by agent:release-notes-agent"),
+        "{text}"
+    );
+    // The agent cannot review its own result, nor any other.
+    let out = board
+        .cli(&board.agent, &["approve", &id])
+        .assert()
+        .failure();
+    assert!(stderr(&out).contains("403 policy."), "{}", stderr(&out));
+    // A rejection needs feedback.
+    board.cli(&board.human, &["reject", &id]).assert().failure();
+
+    let reply = board.json(&board.human, &["reject", &id, "--feedback", feedback]);
+    assert_eq!(reply["events"][0]["kind"]["type"], "result_rejected");
+    assert_eq!(reply["task"]["state"], "queued");
+    assert_eq!(reply["task"]["feedback"], feedback);
+    assert_eq!(board.json(&board.human, &["inbox"])["review"], json!([]));
+
+    // The next claimer sees the feedback on the task.
+    let out = board
+        .cli(&board.agent, &["task", "show", &id])
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(
+        text.contains(&format!("feedback         {feedback}")),
+        "{text}"
+    );
+    let inbox = board.json(&board.agent, &["inbox"]);
+    assert_eq!(inbox["claim"][0]["feedback"], feedback);
+
+    // Second attempt, the result from a file this time, then approved.
+    let reply = board.json(&board.agent, &["claim", "--type", TYPE]);
+    assert_eq!(reply["task"]["id"], id.as_str());
+    let lease = reply["lease"]["id"].as_str().unwrap().to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("result.json");
+    std::fs::write(&file, r##"{"markdown":"# 1.3\n\n## Server\n- fixes"}"##).unwrap();
+    let reply = board.json(
+        &board.agent,
+        &["submit", &lease, "--file", file.to_str().unwrap()],
+    );
+    assert_eq!(reply["task"]["state"], "awaiting_approval");
+
+    let out = board
+        .cli(&board.human, &["approve", &id])
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(text.starts_with("approved "), "{text}");
+    let task = board.task(&id);
+    assert_eq!(task["state"], "done");
+    assert_eq!(
+        event_types(&board.events(&id))
+            .into_iter()
+            .filter(|t| t.starts_with("result_"))
+            .collect::<Vec<_>>(),
+        [
+            "result_submitted",
+            "result_rejected",
+            "result_submitted",
+            "result_approved"
+        ]
+    );
+    board.replay_check().success();
+}

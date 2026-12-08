@@ -10,6 +10,7 @@
 mod app;
 mod clock;
 mod http;
+mod inbox;
 mod sweeper;
 mod tokens;
 
@@ -18,5 +19,6 @@ pub use app::{
 };
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use http::{ApiError, refusal_status, router};
+pub use inbox::Inbox;
 pub use sweeper::{Sweep, spawn_sweeper};
 pub use tokens::{NewToken, TOKEN_PREFIX, hash_token};

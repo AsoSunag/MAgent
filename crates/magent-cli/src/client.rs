@@ -13,10 +13,10 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
 use crate::args::{
-    ClaimArgs, CreateArgs, HeartbeatArgs, Inputs, LeaseArgs, RegisterArgs, Remote, SubmitArgs,
-    TaskArgs, TaskCommand, UpdateArgs, WorkerArgs, WorkerCommand,
+    ApproveArgs, ClaimArgs, CreateArgs, HeartbeatArgs, Inputs, LeaseArgs, RegisterArgs, RejectArgs,
+    Remote, SubmitArgs, TaskArgs, TaskCommand, UpdateArgs, WorkerArgs, WorkerCommand,
 };
-use crate::output::{self, CommandReply, Lease, WorkerReply, WorkerView};
+use crate::output::{self, CommandReply, InboxView, Lease, WorkerReply, WorkerView};
 
 /// An error answer from the API: `{"error": {"rule", "reason", "event"}}`.
 #[derive(Debug)]
@@ -437,6 +437,32 @@ pub async fn submit(args: SubmitArgs) -> anyhow::Result<ExitCode> {
         .fetch(Method::POST, &path, &[], Some(json!({ "result": result })))
         .await?;
     client.print(&reply, command_summary("submitted"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---- board inbox | approve | reject --------------------------------------------
+
+pub async fn inbox(remote: Remote) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&remote)?;
+    let inbox = client.fetch(Method::GET, "/inbox", &[], None).await?;
+    client.print(&inbox, |inbox: InboxView| output::inbox(&inbox))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub async fn approve(args: ApproveArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    let path = format!("{}/approve", task_path(args.id));
+    let reply = client.fetch(Method::POST, &path, &[], None).await?;
+    client.print(&reply, command_summary("approved"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub async fn reject(args: RejectArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    let path = format!("{}/reject", task_path(args.id));
+    let body = json!({ "feedback": args.feedback });
+    let reply = client.fetch(Method::POST, &path, &[], Some(body)).await?;
+    client.print(&reply, command_summary("rejected"))?;
     Ok(ExitCode::SUCCESS)
 }
 

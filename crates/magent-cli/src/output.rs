@@ -38,6 +38,66 @@ pub struct WorkerView {
     pub events: Vec<Event>,
 }
 
+/// What a token may do next, as `GET /inbox` answers.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct InboxView {
+    pub worker: Option<Worker>,
+    pub claim: Vec<Task>,
+    pub review: Vec<Task>,
+}
+
+/// The inbox: tasks to claim, then results to review, newest first.
+pub fn inbox(inbox: &InboxView) -> String {
+    let mut out = String::new();
+    if let Some(worker) = &inbox.worker {
+        out.push_str(&format!(
+            "as {} {} for {}
+",
+            worker.kind.as_str(),
+            worker.id,
+            worker.owner
+        ));
+    }
+    let section = |out: &mut String, title: &str, tasks: &[Task], empty: &str| {
+        out.push_str(&format!(
+            "{title} ({})
+",
+            tasks.len()
+        ));
+        if tasks.is_empty() {
+            out.push_str(&format!(
+                "  {empty}
+"
+            ));
+        }
+        for task in tasks {
+            out.push_str(&format!(
+                "  {}
+",
+                task_line(task)
+            ));
+            if let Some(submission) = &task.submission {
+                out.push_str(&format!(
+                    "      submitted by {} through {}{}
+",
+                    actor(&submission.by),
+                    submission.worker,
+                    version_suffix(submission.worker_version.as_deref())
+                ));
+            }
+            if let Some(feedback) = &task.feedback {
+                out.push_str(&format!(
+                    "      feedback: {feedback}
+"
+                ));
+            }
+        }
+    };
+    section(&mut out, "to claim", &inbox.claim, "nothing to claim");
+    section(&mut out, "to review", &inbox.review, "nothing to review");
+    out
+}
+
 /// A live lease, as a claim or a heartbeat reports it.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Lease {
@@ -116,6 +176,19 @@ pub fn task_details(task: &Task) -> String {
         ("created_by", actor(&task.created_by)),
         ("source", task.source.system.clone()),
         ("idempotency_key", opt(task.idempotency_key.clone())),
+        (
+            "submitted_by",
+            opt(task.submission.as_ref().map(|s| {
+                format!(
+                    "{} through {}{}",
+                    actor(&s.by),
+                    s.worker,
+                    version_suffix(s.worker_version.as_deref())
+                )
+            })),
+        ),
+        // The latest reviewer's word, for the next attempt.
+        ("feedback", opt(task.feedback.clone())),
     ];
     rows.iter().map(|(k, v)| format!("{k:<16} {v}\n")).collect()
 }

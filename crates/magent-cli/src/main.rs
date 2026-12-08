@@ -44,10 +44,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Top::Serve(args) => serve::serve(args).await,
         Top::Replay(args) => replay::replay(args).await,
         Top::Task(args) => client::task(args).await,
+        Top::Inbox(remote) => client::inbox(remote).await,
         Top::Claim(args) => client::claim(args).await,
         Top::Heartbeat(args) => client::heartbeat(args).await,
         Top::Release(args) => client::release(args).await,
         Top::Submit(args) => client::submit(args).await,
+        Top::Approve(args) => client::approve(args).await,
+        Top::Reject(args) => client::reject(args).await,
         Top::Worker(args) => client::worker(args).await,
     }
 }

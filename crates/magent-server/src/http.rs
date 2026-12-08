@@ -15,6 +15,7 @@
 //! | `POST /tasks/{id}/approve`   | accept a result awaiting approval; done   |
 //! | `POST /tasks/{id}/reject`    | send it back to the queue with `feedback` |
 //! | `GET /tasks/{id}/events`     | the task's events, refusals included      |
+//! | `GET /inbox`                 | what the token may `claim` and `review`, newest first |
 //! | `POST /tasks/claim`          | claim the next queued task of a type; 201, or 204 if none |
 //! | `POST /tasks/{id}/claim`     | claim one task; 201                       |
 //! | `POST /leases/{id}/heartbeat`| keep a lease alive; the first starts the task |
@@ -64,6 +65,7 @@ use time::OffsetDateTime;
 use ulid::Ulid;
 
 use crate::app::{App, HandleError, Outcome, Principal, Refusal};
+use crate::inbox::Inbox;
 
 #[derive(Clone)]
 struct ApiState {
@@ -83,6 +85,7 @@ pub fn router(app: App) -> Router {
         .route("/tasks/{id}/approve", post(approve_task))
         .route("/tasks/{id}/reject", post(reject_task))
         .route("/tasks/claim", post(claim_next))
+        .route("/inbox", get(inbox))
         .route("/tasks/{id}/claim", post(claim_task))
         .route("/leases/{id}/heartbeat", post(heartbeat))
         .route("/leases/{id}/release", post(release))
@@ -639,6 +642,15 @@ async fn list_tasks(
                 .is_none_or(|t| task.task_type == t)
     });
     Ok(Json(tasks))
+}
+
+/// What the token's holder may do next: queued tasks it may claim and
+/// results it may review, newest first (week 2, T4.1).
+async fn inbox(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+) -> Result<Json<Inbox>, ApiError> {
+    Ok(Json(state.app.inbox(&principal).await?))
 }
 
 async fn show_task(

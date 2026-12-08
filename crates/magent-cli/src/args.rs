@@ -21,7 +21,9 @@ pub enum Top {
     Serve(ServeArgs),
     /// Create, read and change tasks.
     Task(TaskArgs),
-    /// Claim a task, as an agent; prints the lease.
+    /// What this token may do next: tasks to claim, results to review.
+    Inbox(Remote),
+    /// Claim a task, as an agent or a person; prints the lease.
     Claim(ClaimArgs),
     /// Keep a lease alive; the first heartbeat starts the task.
     Heartbeat(HeartbeatArgs),
@@ -29,6 +31,10 @@ pub enum Top {
     Release(LeaseArgs),
     /// Submit a claimed task's result.
     Submit(SubmitArgs),
+    /// Accept a result awaiting approval: the task is done.
+    Approve(ApproveArgs),
+    /// Send a result awaiting approval back to the queue, with feedback.
+    Reject(RejectArgs),
     /// Register workers and change them: the admin token's commands.
     Worker(WorkerArgs),
     /// Check the tasks and workers tables against the event log, or rebuild
@@ -290,8 +296,25 @@ pub struct SubmitArgs {
     #[arg(long, value_parser = json_value)]
     pub result: Option<Value>,
     /// Or read the result's JSON from a file.
-    #[arg(long)]
+    #[arg(long, visible_alias = "file")]
     pub result_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct ApproveArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    pub id: TaskId,
+}
+
+#[derive(Debug, Args)]
+pub struct RejectArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    pub id: TaskId,
+    /// Why, for the next attempt: shown on the task until the next review.
+    #[arg(long)]
+    pub feedback: String,
 }
 
 #[derive(Debug, Args)]
@@ -371,6 +394,19 @@ mod tests {
         assert!(Cli::try_parse_from(["board", "claim", "--type", "t"]).is_ok());
         let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
         assert!(Cli::try_parse_from(["board", "claim", id, "--type", "t"]).is_err());
+    }
+
+    #[test]
+    fn reject_needs_feedback_and_submit_takes_a_file() {
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        assert!(Cli::try_parse_from(["board", "reject", id]).is_err());
+        assert!(Cli::try_parse_from(["board", "reject", id, "--feedback", "why"]).is_ok());
+        assert!(Cli::try_parse_from(["board", "approve", id]).is_ok());
+        let cli = Cli::try_parse_from(["board", "submit", id, "--file", "r.json"]).unwrap();
+        let Top::Submit(submit) = cli.command else {
+            panic!("not a submit")
+        };
+        assert_eq!(submit.result_file, Some(PathBuf::from("r.json")));
     }
 
     #[test]
