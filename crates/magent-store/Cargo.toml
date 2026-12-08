@@ -1,0 +1,12 @@
+[package]
+name = "magent-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Added with the first code that uses it: magent-core (Day 2).
+
+[lints]
+workspace = true
