@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use magent_core::{ActorKind, Autonomy, TypePolicy, WorkerId, WorkerKind};
-use magent_policy::{MAX_LEASE_SECONDS, Policy, PolicySet, load_workers, parse_workers};
+use magent_core::{ActorKind, Autonomy, TypePolicy, WorkerId};
+use magent_policy::{MAX_LEASE_SECONDS, Policy, PolicySet};
 use serde_json::json;
 
 fn fixtures(dir: &str) -> PathBuf {
@@ -67,6 +67,7 @@ fn optional_keys_have_defaults_and_other_files_are_ignored() {
     assert_eq!(set.len(), 1);
     let policy = set.get("open-claim").unwrap();
     assert_eq!(policy.claim().workers, None);
+    assert_eq!(policy.claim().kinds, [ActorKind::Agent, ActorKind::Human]);
     assert!(policy.output_schema().is_none());
     assert_eq!(policy.autonomy(), Autonomy::L4);
 }
@@ -80,12 +81,12 @@ fn broken_policies_fail_with_file_and_reason() {
         ("bad-autonomy.yaml", "L9"),
         ("bad-schema.yaml", "input_schema:"),
         (
-            "empty-workers.yaml",
-            "claim.workers: must name at least one worker",
+            "connector-claim.yaml",
+            "claim.kinds: only agents and humans can claim, found connector",
         ),
         (
-            "human-claim.yaml",
-            "claim.kinds: only agent actors can claim, found human",
+            "empty-workers.yaml",
+            "claim.workers: must name at least one worker",
         ),
         (
             "misnamed.yaml",
@@ -177,41 +178,4 @@ fn a_schema_must_be_a_mapping() {
                 lease_seconds: 5\ninput_schema: true\n";
     let err = Policy::from_yaml(text).unwrap_err();
     assert!(err.starts_with("input_schema: must be a mapping"), "{err}");
-}
-
-#[test]
-fn dev_workers_fixture_loads() {
-    let workers = load_workers(repo("fixtures/workers.dev.yaml")).expect("fixture loads");
-    let kinds: Vec<_> = workers.iter().map(|w| (w.id.as_str(), w.kind)).collect();
-    assert_eq!(
-        kinds,
-        [
-            ("release-notes-agent", WorkerKind::Agent),
-            ("gautier", WorkerKind::Human),
-            ("github", WorkerKind::Connector),
-        ]
-    );
-    assert_eq!(workers[0].capabilities, ["release-notes.draft"]);
-}
-
-#[test]
-fn workers_fixture_is_checked() {
-    let one = "  - {id: a, kind: agent, owner: o, capabilities: [], version: '1'}\n";
-    let err = parse_workers(&format!("workers:\n{one}{one}")).unwrap_err();
-    assert!(err.contains("a is listed twice"), "{err}");
-
-    let err = parse_workers(
-        "workers:\n  - {id: a, kind: agent, owner: o, capabilities: [], version: '1', role: x}\n",
-    )
-    .unwrap_err();
-    assert!(err.contains("role"), "{err}");
-
-    let err = parse_workers(
-        "workers:\n  - {id: a, kind: agent, owner: o, capabilities: [], version: '1', status: gone}\n",
-    )
-    .unwrap_err();
-    assert!(err.contains("gone"), "{err}");
-
-    let missing = load_workers("no/such/workers.yaml").unwrap_err();
-    assert!(missing.to_string().starts_with("no/such/workers.yaml"));
 }

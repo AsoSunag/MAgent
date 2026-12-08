@@ -15,6 +15,7 @@ expression: "event(n as u64 + 1, kind)"
   "schema": 1,
   "kind": {
     "type": "lease_released",
-    "lease": "01M9AE35M000000000000000Z9"
+    "lease": "01M9AE35M000000000000000Z9",
+    "reason": "worker_disabled"
   }
 }

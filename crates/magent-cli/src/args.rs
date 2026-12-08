@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
-use magent_core::{LeaseId, TaskId};
+use magent_core::{LeaseId, TaskId, WorkerId};
 use serde_json::Value;
 
 /// A task board where agents and humans are interchangeable workers.
@@ -24,12 +24,15 @@ pub enum Top {
     /// Claim a task, as an agent; prints the lease.
     Claim(ClaimArgs),
     /// Keep a lease alive; the first heartbeat starts the task.
-    Heartbeat(LeaseArgs),
+    Heartbeat(HeartbeatArgs),
     /// Hand a claimed task back to the queue.
     Release(LeaseArgs),
     /// Submit a claimed task's result.
     Submit(SubmitArgs),
-    /// Check the tasks table against the event log, or rebuild it.
+    /// Register workers and change them: the admin token's commands.
+    Worker(WorkerArgs),
+    /// Check the tasks and workers tables against the event log, or rebuild
+    /// them.
     Replay(ReplayArgs),
 }
 
@@ -61,16 +64,6 @@ pub struct ServeArgs {
     /// The directory of task type policies.
     #[arg(long, default_value = "policies")]
     pub policies: PathBuf,
-    /// Dev workers, registered at startup if not registered yet.
-    #[arg(long, default_value = "fixtures/workers.dev.yaml")]
-    pub workers: PathBuf,
-    /// Dev bearer tokens, each issued to its worker at startup if not yet.
-    #[arg(long, default_value = "fixtures/tokens.dev.yaml")]
-    pub tokens: PathBuf,
-    /// Register no dev workers and issue no dev tokens: start with the admin
-    /// token alone.
-    #[arg(long, conflicts_with_all = ["workers", "tokens"])]
-    pub no_dev_fixtures: bool,
     /// Address to listen on; port 0 picks a free one.
     #[arg(long, default_value = "127.0.0.1:7700")]
     pub addr: SocketAddr,
@@ -204,6 +197,17 @@ pub struct ClaimArgs {
     /// it. Starts the task with the first heartbeat.
     #[arg(long)]
     pub hold: bool,
+    #[command(flatten)]
+    pub version: VersionArg,
+}
+
+/// The version a worker runs, reported with a claim or a heartbeat.
+#[derive(Debug, Clone, Args)]
+pub struct VersionArg {
+    /// Report the version this worker runs; one that differs from the
+    /// registry's is recorded (`worker_version_changed`) before the command.
+    #[arg(long = "worker-version", value_name = "VERSION")]
+    pub worker_version: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -211,6 +215,69 @@ pub struct LeaseArgs {
     #[command(flatten)]
     pub remote: Remote,
     pub lease: LeaseId,
+}
+
+#[derive(Debug, Args)]
+pub struct HeartbeatArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    pub lease: LeaseId,
+    #[command(flatten)]
+    pub version: VersionArg,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    #[command(subcommand)]
+    pub command: WorkerCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkerCommand {
+    /// Register a worker; prints its token, once.
+    Register(RegisterArgs),
+    /// List the workers.
+    List,
+    /// Show one worker and its events.
+    Show { id: WorkerId },
+    /// Disable a worker: revokes its token and releases its claims.
+    Disable {
+        id: WorkerId,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Enable a disabled worker. It needs a new token: rotate-token.
+    Enable { id: WorkerId },
+    /// Replace a worker's capabilities with the task types given.
+    Can {
+        id: WorkerId,
+        /// A task type the worker may claim. Repeatable; none clears them.
+        #[arg(value_name = "TYPE")]
+        capabilities: Vec<String>,
+    },
+    /// Issue a worker a new token, revoking the old; prints it, once.
+    RotateToken { id: WorkerId },
+}
+
+#[derive(Debug, Args)]
+pub struct RegisterArgs {
+    /// The worker's id: letters, digits, dots, dashes and underscores.
+    /// Defaults to OWNER-KIND, such as gautier-agent.
+    #[arg(long)]
+    pub id: Option<WorkerId>,
+    #[arg(long, value_parser = ["agent", "human", "copilot", "connector"])]
+    pub kind: String,
+    /// The person responsible; a human or copilot worker acts as them.
+    #[arg(long)]
+    pub owner: String,
+    /// A task type the worker may claim. Repeatable.
+    #[arg(long = "can", value_name = "TYPE")]
+    pub capabilities: Vec<String>,
+    /// The version the worker runs.
+    #[arg(long, default_value = "0.1.0")]
+    pub version: String,
 }
 
 #[derive(Debug, Args)]

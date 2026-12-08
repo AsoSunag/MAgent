@@ -3,24 +3,18 @@
 //! checks) live in `decide` and `authorize` and are tested end to end over
 //! HTTP in `http_api.rs`.
 
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::sync::Arc;
 
+use common::{TYPE, register_workers, repo};
 use magent_core::{
     Actor, ClaimTarget, Command, EventKind, NewTask, Source, Task, TaskPatch, TaskState, WorkerId,
 };
-use magent_server::{App, Config, FakeClock, Outcome};
+use magent_server::{App, Config, FakeClock, Outcome, Principal, refusal_status};
 use serde_json::json;
 use tempfile::TempDir;
 use time::OffsetDateTime;
-
-const TYPE: &str = "release-notes.draft";
-
-fn repo(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(path)
-}
 
 async fn app() -> (App, TempDir) {
     let dir = tempfile::tempdir().unwrap();
@@ -30,10 +24,10 @@ async fn app() -> (App, TempDir) {
     let config = Config {
         database: dir.path().join("board.sqlite"),
         policies: repo("policies"),
-        workers: Some(repo("fixtures/workers.dev.yaml")),
-        tokens: Some(repo("fixtures/tokens.dev.yaml")),
     };
-    (App::open(&config, clock).await.unwrap(), dir)
+    let app = App::open(&config, clock).await.unwrap();
+    register_workers(&app).await;
+    (app, dir)
 }
 
 fn human() -> Actor {
@@ -196,4 +190,84 @@ async fn a_claimed_task_takes_comments_but_no_changes() {
     let after = created(app.handle(human(), comment).await.unwrap());
     assert_eq!(after.state, TaskState::Claimed);
     assert_eq!(after.priority, 0);
+}
+
+/// Change B (week 2): only the task's creator or an admin may update or
+/// cancel it. Another person, or a connector, is refused with 403 and a
+/// `command_rejected` on the task, even though the create rule lets their
+/// kind create.
+#[tokio::test]
+async fn only_creator_or_admin_updates_and_cancels() {
+    let (app, _dir) = app().await;
+    let connector = Actor::Connector {
+        name: "github".to_owned(),
+    };
+    let other_human = Actor::human("someone-else");
+    let update = |task: &Task| Command::Update {
+        id: task.id,
+        expected_version: task.version,
+        patch: TaskPatch {
+            priority: Some(task.priority + 1),
+            ..TaskPatch::default()
+        },
+    };
+    let cancel = |task: &Task| Command::Cancel {
+        id: task.id,
+        reason: Some("not needed".to_owned()),
+    };
+
+    // The creator updates, and so does the creator through a worker record.
+    let mine = created(app.handle(human(), keyed("b-1", "Mine")).await.unwrap());
+    let mine = created(app.handle(human(), update(&mine)).await.unwrap());
+    let through_record = Actor::Human {
+        id: "gautier".to_owned(),
+        worker: Some(WorkerId::from("gautier")),
+    };
+    let mine = created(app.handle(through_record, update(&mine)).await.unwrap());
+    assert_eq!(mine.priority, 2);
+
+    // Others are refused, and the refusal is on the task's record.
+    for actor in [other_human.clone(), connector.clone()] {
+        for command in [update(&mine), cancel(&mine)] {
+            match app.handle(actor.clone(), command).await.unwrap() {
+                Outcome::Refused { refusal, event } => {
+                    assert_eq!(refusal.rule(), "policy.not_creator");
+                    assert_eq!(refusal_status(&refusal).as_u16(), 403);
+                    assert_eq!(event.task_id, Some(mine.id));
+                    assert_eq!(event.actor, actor);
+                    assert!(matches!(event.kind, EventKind::CommandRejected { .. }));
+                }
+                other => panic!("{actor:?}: expected a refusal, got {other:?}"),
+            }
+        }
+    }
+    let unchanged = app.store().task(mine.id).await.unwrap().unwrap();
+    assert_eq!(unchanged.version, mine.version);
+
+    // An admin may change anyone's task.
+    let mine = created(
+        app.handle_as(Principal::admin(), update(&mine))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(mine.priority, 3);
+    let cancelled = created(
+        app.handle_as(Principal::admin(), cancel(&mine))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+
+    // A connector's task is the connector's: it may cancel it, a person not.
+    let theirs = created(
+        app.handle(connector.clone(), keyed("b-2", "Theirs"))
+            .await
+            .unwrap(),
+    );
+    match app.handle(human(), cancel(&theirs)).await.unwrap() {
+        Outcome::Refused { refusal, .. } => assert_eq!(refusal.rule(), "policy.not_creator"),
+        other => panic!("{other:?}"),
+    }
+    let cancelled = created(app.handle(connector, cancel(&theirs)).await.unwrap());
+    assert_eq!(cancelled.state, TaskState::Cancelled);
 }

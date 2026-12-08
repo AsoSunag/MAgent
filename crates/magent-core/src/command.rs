@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{LeaseId, TaskId};
+use crate::ids::{LeaseId, TaskId, WorkerId};
 use crate::task::{NewTask, TaskPatch};
+use crate::worker::NewWorker;
 
 /// Something an actor asks the board to do. [`crate::decide`] answers it with
 /// events or a [`crate::Rejection`].
@@ -46,6 +47,29 @@ pub enum Command {
     ExpireLease {
         lease: LeaseId,
     },
+    /// Register a worker and issue its first token. Registry commands act on
+    /// a worker's stream and need the admin scope.
+    RegisterWorker(NewWorker),
+    /// Replace the worker's capabilities with this list.
+    ChangeCapabilities {
+        worker: WorkerId,
+        capabilities: Vec<String>,
+    },
+    /// Revoke the worker's token and release its claims.
+    DisableWorker {
+        worker: WorkerId,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Let a disabled worker work again. Its old token stays revoked: rotate
+    /// to get a new one.
+    EnableWorker {
+        worker: WorkerId,
+    },
+    /// Issue a new token and revoke the current one.
+    RotateToken {
+        worker: WorkerId,
+    },
 }
 
 /// Which task a claim is for.
@@ -72,6 +96,11 @@ impl Command {
             Command::Release { .. } => "release",
             Command::Submit { .. } => "submit",
             Command::ExpireLease { .. } => "lease.expire",
+            Command::RegisterWorker(_) => "worker.register",
+            Command::ChangeCapabilities { .. } => "worker.capabilities",
+            Command::DisableWorker { .. } => "worker.disable",
+            Command::EnableWorker { .. } => "worker.enable",
+            Command::RotateToken { .. } => "worker.rotate_token",
         }
     }
 
@@ -93,7 +122,29 @@ impl Command {
             | Command::Release { .. }
             | Command::Submit { .. }
             | Command::ExpireLease { .. } => None,
+            Command::RegisterWorker(_)
+            | Command::ChangeCapabilities { .. }
+            | Command::DisableWorker { .. }
+            | Command::EnableWorker { .. }
+            | Command::RotateToken { .. } => None,
         }
+    }
+
+    /// The worker a registry command acts on; `None` for task commands.
+    pub fn worker_id(&self) -> Option<&WorkerId> {
+        match self {
+            Command::RegisterWorker(new) => Some(&new.id),
+            Command::ChangeCapabilities { worker, .. }
+            | Command::DisableWorker { worker, .. }
+            | Command::EnableWorker { worker }
+            | Command::RotateToken { worker } => Some(worker),
+            _ => None,
+        }
+    }
+
+    /// A registry command, on a worker's stream.
+    pub fn is_registry(&self) -> bool {
+        self.worker_id().is_some()
     }
 
     /// The lease a lease command acts on.

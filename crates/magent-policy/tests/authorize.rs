@@ -2,10 +2,12 @@
 //! inputs and results against their schemas.
 
 use magent_core::{
-    Actor, ClaimTarget, Command, EventKind, LeaseId, NewTask, Source, Task, TaskId, TaskPatch,
-    TaskState, Worker, WorkerId, WorkerKind, WorkerStatus,
+    Actor, ClaimTarget, Command, EventKind, LeaseId, NewTask, NewWorker, Source, Task, TaskId,
+    TaskPatch, TaskState, Worker, WorkerId, WorkerKind, WorkerStatus,
 };
-use magent_policy::{Decision, Denial, DenyRule, Policy, Scope, authorize, check_scope};
+use magent_policy::{
+    Decision, Denial, DenyRule, Policy, Scope, authorize, authorize_as, check_scope,
+};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
@@ -184,6 +186,43 @@ fn only_the_claim_kinds_may_claim() {
         DenyRule::ActorKind,
     );
     assert_eq!(denial.reason, "human actors cannot claim notes tasks");
+
+    // Change A: a type may let people claim. A person claims through a
+    // worker record, checked both ways like an agent's; without one, no.
+    let open = Policy::from_yaml(&NOTES.replace("kinds: [agent]", "kinds: [agent, human]"))
+        .expect("open policy loads");
+    let record = Worker {
+        kind: WorkerKind::Human,
+        ..worker("listed-capable", &["notes"])
+    };
+    assert!(
+        authorize(
+            &claim(&task),
+            &record.actor(),
+            Some(&task),
+            &open,
+            Some(&record)
+        )
+        .is_allowed()
+    );
+    let incapable = Worker {
+        kind: WorkerKind::Human,
+        ..worker("listed-capable", &["other"])
+    };
+    denied(
+        authorize(
+            &claim(&task),
+            &incapable.actor(),
+            Some(&task),
+            &open,
+            Some(&incapable),
+        ),
+        DenyRule::WorkerLacksCapability,
+    );
+    denied(
+        authorize(&claim(&task), &human(), Some(&task), &open, None),
+        DenyRule::UnknownWorker,
+    );
 }
 
 #[test]
@@ -274,8 +313,11 @@ fn create_checks_the_kind_and_the_inputs() {
     assert!(denial.rule.is_invalid_input());
 }
 
+/// Change B: only the task's creator, or an admin, may update or cancel
+/// it. The creator is matched as a principal: the same person through any of
+/// their worker records, or the same agent at any version.
 #[test]
-fn update_and_cancel_follow_the_create_rule() {
+fn only_the_creator_or_an_admin_updates_and_cancels() {
     let policy = policy();
     let task = task(TaskState::Queued);
     let worker = worker("listed-capable", &["notes"]);
@@ -291,23 +333,73 @@ fn update_and_cancel_follow_the_create_rule() {
         id: task.id,
         reason: None,
     };
+    let through_record = Actor::Human {
+        id: "gautier".to_owned(),
+        worker: None,
+    };
+    let other_human = Actor::human("someone-else");
+    let connector = Actor::Connector {
+        name: "github".to_owned(),
+    };
 
     for command in [patch(None), cancel.clone()] {
+        // The creator, and the creator without a record.
         assert_eq!(
             authorize(&command, &human(), Some(&task), &policy, None),
             Decision::Allow
         );
-        denied(
-            authorize(
+        assert!(authorize(&command, &through_record, Some(&task), &policy, None).is_allowed());
+        // An admin, whoever the task's creator.
+        assert!(
+            authorize_as(
                 &command,
-                &agent(&worker),
+                &Actor::human("admin"),
+                Scope::Admin,
                 Some(&task),
                 &policy,
-                Some(&worker),
-            ),
-            DenyRule::ActorKind,
+                None
+            )
+            .is_allowed()
         );
+        // Anyone else, whatever the create rule says about their kind.
+        for (actor, record) in [
+            (other_human.clone(), None),
+            (connector.clone(), None),
+            (agent(&worker), Some(&worker)),
+        ] {
+            let denial = denied(
+                authorize(&command, &actor, Some(&task), &policy, record),
+                DenyRule::NotCreator,
+            );
+            assert_eq!(denial.rule.as_str(), "policy.not_creator");
+            assert!(!denial.rule.is_invalid_input(), "a 403, not a 400");
+        }
+        let connector_scope = authorize_as(
+            &command,
+            &connector,
+            Scope::Connector,
+            Some(&task),
+            &policy,
+            None,
+        );
+        denied(connector_scope, DenyRule::NotCreator);
     }
+
+    // A task an agent created is the agent's, at any version.
+    let by_agent = Task {
+        created_by: agent(&worker),
+        ..task.clone()
+    };
+    let upgraded = Actor::Agent {
+        worker: worker.id.clone(),
+        version: "2".to_owned(),
+    };
+    assert!(authorize(&cancel, &upgraded, Some(&by_agent), &policy, Some(&worker)).is_allowed());
+    denied(
+        authorize(&cancel, &human(), Some(&by_agent), &policy, None),
+        DenyRule::NotCreator,
+    );
+
     // New inputs are checked like a create's.
     denied(
         authorize(
@@ -481,6 +573,41 @@ fn the_scope_comes_before_the_policy() {
             "{}",
             denial.reason
         );
+    }
+}
+
+/// Week 2 T2.1: the registry is the admin's. A worker or connector token
+/// can neither register a worker nor change one, its own included.
+#[test]
+fn only_the_admin_scope_runs_registry_commands() {
+    let id = WorkerId::from("listed-capable");
+    let registry = [
+        Command::RegisterWorker(NewWorker {
+            id: id.clone(),
+            kind: WorkerKind::Agent,
+            owner: "test".to_owned(),
+            capabilities: vec!["notes".to_owned()],
+            version: "1".to_owned(),
+        }),
+        Command::ChangeCapabilities {
+            worker: id.clone(),
+            capabilities: vec!["notes".to_owned(), "other".to_owned()],
+        },
+        Command::DisableWorker {
+            worker: id.clone(),
+            reason: None,
+        },
+        Command::EnableWorker { worker: id.clone() },
+        Command::RotateToken { worker: id },
+    ];
+    for command in &registry {
+        assert!(command.is_registry());
+        assert_eq!(check_scope(Scope::Admin, command), Ok(()));
+        for scope in [Scope::Worker, Scope::Connector] {
+            let denial = check_scope(scope, command).unwrap_err();
+            assert_eq!(denial.rule, DenyRule::Scope);
+            assert!(denial.reason.contains(command.name()), "{}", denial.reason);
+        }
     }
 }
 

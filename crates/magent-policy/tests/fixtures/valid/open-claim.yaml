@@ -4,7 +4,7 @@ autonomy: L4
 create:
   kinds: [human, agent]
 claim:
-  kinds: [agent]
+  kinds: [agent, human]   # week 2 change A: humans claim too
 lease_seconds: 30
 input_schema:
   type: object

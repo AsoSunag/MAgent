@@ -1,35 +1,27 @@
 //! T4.2: the task commands and reads over HTTP, driven through the router
 //! in process (no socket), with the D4 acceptance tests.
 
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
+use common::{Tokens, register_workers, repo};
 use http_body_util::BodyExt;
-use magent_core::{Actor, ClaimTarget, Command, EventKind, TokenId, WorkerId};
-use magent_server::{App, Config, FakeClock, hash_token, router};
-use magent_store::NewEvent;
+use magent_core::{Actor, ClaimTarget, Command, WorkerId};
+use magent_server::{App, Config, FakeClock, Outcome, Principal, router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use time::OffsetDateTime;
 use tower::ServiceExt;
-use ulid::Ulid;
-
-const HUMAN: &str = "dev-human-gautier";
-const AGENT: &str = "dev-agent-release-notes";
-const CONNECTOR: &str = "dev-connector-github";
-
-fn repo(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(path)
-}
 
 struct Api {
     router: Router,
     app: App,
+    /// The tokens registration issued to the three workers.
+    tokens: Tokens,
     _dir: TempDir,
 }
 
@@ -41,13 +33,13 @@ async fn api() -> Api {
     let config = Config {
         database: dir.path().join("board.sqlite"),
         policies: repo("policies"),
-        workers: Some(repo("fixtures/workers.dev.yaml")),
-        tokens: Some(repo("fixtures/tokens.dev.yaml")),
     };
     let app = App::open(&config, clock).await.unwrap();
+    let tokens = register_workers(&app).await;
     Api {
         router: router(app.clone()),
         app,
+        tokens,
         _dir: dir,
     }
 }
@@ -96,15 +88,18 @@ impl Api {
     }
 
     async fn get(&self, uri: &str) -> (StatusCode, Value) {
-        self.call(Method::GET, uri, Some(HUMAN), None).await
+        self.call(Method::GET, uri, Some(&self.tokens.human), None)
+            .await
     }
 
     async fn post(&self, uri: &str, body: Value) -> (StatusCode, Value) {
-        self.call(Method::POST, uri, Some(HUMAN), Some(body)).await
+        self.call(Method::POST, uri, Some(&self.tokens.human), Some(body))
+            .await
     }
 
     async fn patch(&self, uri: &str, body: Value) -> (StatusCode, Value) {
-        self.call(Method::PATCH, uri, Some(HUMAN), Some(body)).await
+        self.call(Method::PATCH, uri, Some(&self.tokens.human), Some(body))
+            .await
     }
 
     /// Create a task; return its id.
@@ -290,7 +285,9 @@ async fn invalid_inputs_are_refused() {
     ];
     for (uri, method, body, rule) in refused {
         let before = api.event_count().await;
-        let (status, response) = api.call(method, uri, Some(HUMAN), Some(body)).await;
+        let (status, response) = api
+            .call(method, uri, Some(&api.tokens.human), Some(body))
+            .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{rule}: {response}");
         let events = api.app.store().events().await.unwrap();
         assert_eq!(events.len(), before + 1, "{rule}");
@@ -310,7 +307,10 @@ async fn invalid_inputs_are_refused() {
         let request = Request::builder()
             .method(method)
             .uri(uri)
-            .header(header::AUTHORIZATION, format!("Bearer {HUMAN}"))
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", api.tokens.human),
+            )
             .body(Body::from(raw))
             .unwrap();
         let response = api.router.clone().oneshot(request).await.unwrap();
@@ -369,7 +369,7 @@ async fn task_commands_work_over_http() {
         .call(
             Method::POST,
             &format!("/tasks/{other}/cancel"),
-            Some(HUMAN),
+            Some(&api.tokens.human),
             None,
         )
         .await;
@@ -470,7 +470,7 @@ async fn requests_need_a_known_token() {
     // A Basic header is not a bearer token.
     let request = Request::builder()
         .uri("/tasks")
-        .header(header::AUTHORIZATION, format!("Basic {HUMAN}"))
+        .header(header::AUTHORIZATION, format!("Basic {}", api.tokens.human))
         .body(Body::empty())
         .unwrap();
     let response = api.router.clone().oneshot(request).await.unwrap();
@@ -479,24 +479,19 @@ async fn requests_need_a_known_token() {
 }
 
 /// The token decides the actor, and the policy decides what it may do: the
-/// agent's token may comment but not create or cancel.
+/// agent's token may comment but not create, nor cancel a task it did not
+/// create (change B).
 #[tokio::test]
 async fn the_token_actor_is_checked_by_the_policy() {
     let api = api().await;
     let id = api.create().await;
 
     let (status, body) = api
-        .call(Method::POST, "/tasks", Some(AGENT), Some(new_task()))
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["rule"], "policy.actor_kind");
-
-    let (status, body) = api
         .call(
             Method::POST,
-            &format!("/tasks/{id}/cancel"),
-            Some(AGENT),
-            None,
+            "/tasks",
+            Some(&api.tokens.agent),
+            Some(new_task()),
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -505,8 +500,19 @@ async fn the_token_actor_is_checked_by_the_policy() {
     let (status, body) = api
         .call(
             Method::POST,
+            &format!("/tasks/{id}/cancel"),
+            Some(&api.tokens.agent),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["rule"], "policy.not_creator");
+
+    let (status, body) = api
+        .call(
+            Method::POST,
             &format!("/tasks/{id}/comments"),
-            Some(AGENT),
+            Some(&api.tokens.agent),
             Some(json!({"body": "picking this up soon"})),
         )
         .await;
@@ -561,24 +567,20 @@ async fn error_body_shape() {
 #[tokio::test]
 async fn a_revoked_token_is_401() {
     let api = api().await;
-    let id = WorkerId::from("release-notes-agent");
-    let worker = api.app.store().worker(&id).await.unwrap().unwrap();
-    let rotate = NewEvent {
-        id: Ulid::generate(),
-        at: OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap(),
-        actor: Actor::System,
-        kind: EventKind::WorkerTokenRotated {
-            token: TokenId(Ulid::generate()),
-        },
+    let rotate = Command::RotateToken {
+        worker: WorkerId::from("release-notes-agent"),
     };
-    api.app
-        .store()
-        .append_worker(&id, Some(&worker), vec![rotate], Some(&hash_token("fresh")))
-        .await
-        .unwrap();
+    let fresh = match api.app.handle_as(Principal::admin(), rotate).await.unwrap() {
+        Outcome::WorkerAccepted {
+            token: Some(token), ..
+        } => token,
+        other => panic!("{other:?}"),
+    };
     let before = api.event_count().await;
 
-    let (status, body) = api.call(Method::GET, "/tasks", Some(AGENT), None).await;
+    let (status, body) = api
+        .call(Method::GET, "/tasks", Some(&api.tokens.agent), None)
+        .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"]["rule"], "unauthorized");
     let claim = json!({"task_type": "release-notes.draft"});
@@ -586,7 +588,7 @@ async fn a_revoked_token_is_401() {
         .call(
             Method::POST,
             "/tasks/claim",
-            Some(AGENT),
+            Some(&api.tokens.agent),
             Some(claim.clone()),
         )
         .await;
@@ -595,7 +597,7 @@ async fn a_revoked_token_is_401() {
 
     // The new token works, as the same agent.
     let (status, _) = api
-        .call(Method::POST, "/tasks/claim", Some("fresh"), Some(claim))
+        .call(Method::POST, "/tasks/claim", Some(&fresh), Some(claim))
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
@@ -611,7 +613,7 @@ async fn an_out_of_scope_call_is_403_and_recorded() {
         .call(
             Method::POST,
             &format!("/tasks/{id}/claim"),
-            Some(CONNECTOR),
+            Some(&api.tokens.connector),
             None,
         )
         .await;
@@ -642,7 +644,7 @@ async fn an_out_of_scope_call_is_403_and_recorded() {
             .call(
                 Method::POST,
                 "/tasks/claim",
-                Some(CONNECTOR),
+                Some(&api.tokens.connector),
                 Some(json!({"task_type": "release-notes.draft"})),
             )
             .await;
@@ -652,7 +654,12 @@ async fn an_out_of_scope_call_is_403_and_recorded() {
 
     // Inside its scope, the connector works as before.
     let (status, _) = api
-        .call(Method::POST, "/tasks", Some(CONNECTOR), Some(new_task()))
+        .call(
+            Method::POST,
+            "/tasks",
+            Some(&api.tokens.connector),
+            Some(new_task()),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED);
 }

@@ -1300,7 +1300,6 @@ dependencies = [
  "magent-policy",
  "magent-store",
  "serde",
- "serde-saphyr",
  "serde_json",
  "sha2",
  "sqlx",

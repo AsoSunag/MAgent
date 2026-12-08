@@ -1,9 +1,12 @@
 //! T3.3: one `handle` path for every command: load, authorise, decide,
 //! append. A refusal appends only `command_rejected`.
 
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::sync::Arc;
 
+use common::{AGENT, TYPE, new_worker, register, register_workers, repo};
+use magent_core::WorkerKind;
 use magent_core::{
     Actor, ClaimTarget, Command, Event, EventKind, LeaseId, NewTask, Source, Task, TaskId,
     TaskPatch, TaskState, WorkerId,
@@ -13,15 +16,6 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
-
-const TYPE: &str = "release-notes.draft";
-const AGENT: &str = "release-notes-agent";
-
-fn repo(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(path)
-}
 
 fn start() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap()
@@ -39,10 +33,9 @@ async fn harness() -> Harness {
     let config = Config {
         database: dir.path().join("board.sqlite"),
         policies: repo("policies"),
-        workers: Some(repo("fixtures/workers.dev.yaml")),
-        tokens: Some(repo("fixtures/tokens.dev.yaml")),
     };
     let app = App::open(&config, clock.clone()).await.expect("app starts");
+    register_workers(&app).await;
     Harness {
         app,
         clock,
@@ -415,21 +408,18 @@ async fn a_task_with_done_deps_is_queued() {
          lease_seconds: 60\ninput_schema: {type: object}\n",
     )
     .unwrap();
-    let workers = dir.path().join("workers.yaml");
-    std::fs::write(
-        &workers,
-        "workers:\n  - {id: quick-agent, kind: agent, owner: t, capabilities: [quick], version: '1'}\n",
-    )
-    .unwrap();
     let config = Config {
         database: dir.path().join("board.sqlite"),
         policies,
-        workers: Some(workers),
-        tokens: None,
     };
     let app = App::open(&config, Arc::new(FakeClock::new(start())))
         .await
         .unwrap();
+    register(
+        &app,
+        new_worker("quick-agent", WorkerKind::Agent, &["quick"]),
+    )
+    .await;
     let create = |deps: Vec<TaskId>| {
         let mut new = new_task("quick", json!({}));
         new.deps = deps;
@@ -474,8 +464,6 @@ async fn startup_fails_fast_on_a_broken_policy() {
     let config = Config {
         database: database.clone(),
         policies,
-        workers: None,
-        tokens: None,
     };
     let err = App::open(&config, Arc::new(FakeClock::new(start())))
         .await
@@ -486,23 +474,32 @@ async fn startup_fails_fast_on_a_broken_policy() {
     assert!(!database.exists(), "the database is not touched");
 }
 
+/// A new board has no workers: they come in through the registry, as
+/// the admin registers them. No fixture is read at startup.
 #[tokio::test]
-async fn startup_seeds_the_dev_workers() {
-    let h = harness().await;
-    let worker = h
-        .app
+async fn a_new_board_has_no_workers_until_registered() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        database: dir.path().join("board.sqlite"),
+        policies: repo("policies"),
+    };
+    let app = App::open(&config, Arc::new(FakeClock::new(start())))
+        .await
+        .unwrap();
+    assert!(app.store().workers().await.unwrap().is_empty());
+    // An agent with no record is refused.
+    let (_, task) = accepted(app.handle(human(), create_cmd()).await.unwrap());
+    let claim = claim(task.unwrap().id);
+    let (refusal, _) = refused(app.handle(agent(AGENT), claim).await.unwrap());
+    assert_eq!(refusal.rule(), "policy.unknown_worker");
+
+    register_workers(&app).await;
+    let worker = app
         .store()
         .worker(&WorkerId::from(AGENT))
         .await
         .unwrap()
-        .expect("seeded");
+        .expect("registered");
     assert_eq!(worker.capabilities, [TYPE]);
-    assert!(
-        h.app
-            .store()
-            .worker(&WorkerId::from("ghost-agent"))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(app.store().workers().await.unwrap().len(), 3);
 }

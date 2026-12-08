@@ -426,6 +426,7 @@ fn claim_sets_holder_and_lease_expiry() {
             worker: WorkerId::from(WORKER),
             lease: lease_id(1),
             expires_at: T0 + Duration::seconds(LEASE_SECONDS),
+            worker_version: None,
         }]
     );
     assert_eq!(b.task().holder, Some(WorkerId::from(WORKER)));

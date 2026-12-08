@@ -1,7 +1,7 @@
 //! Human-readable output. `--json` skips all of this and prints the API's
 //! answer as it came.
 
-use magent_core::{Actor, Event, EventKind, Task};
+use magent_core::{Actor, Event, EventKind, Task, Worker};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -16,6 +16,26 @@ pub struct CommandReply {
     /// After a claim or a heartbeat.
     #[serde(default)]
     pub lease: Option<Lease>,
+}
+
+/// The body of an accepted registry command.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WorkerReply {
+    pub worker: Worker,
+    pub events: Vec<Event>,
+    /// After a disable: the leases it released.
+    #[serde(default)]
+    pub released: Vec<Event>,
+    /// After a register or a rotate: the new token, shown this once.
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+/// One worker and its stream, as `GET /workers/{id}` answers.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WorkerView {
+    pub worker: Worker,
+    pub events: Vec<Event>,
 }
 
 /// A live lease, as a claim or a heartbeat reports it.
@@ -104,6 +124,11 @@ fn opt(value: Option<String>) -> String {
     value.unwrap_or_else(|| "-".to_owned())
 }
 
+/// " at 1.4.0" when the worker reported a version.
+fn version_suffix(version: Option<&str>) -> String {
+    version.map(|v| format!(" at {v}")).unwrap_or_default()
+}
+
 /// One line per event: version, time, actor, kind and what matters in it.
 pub fn event_line(event: &Event) -> String {
     let version = event
@@ -118,13 +143,27 @@ pub fn event_line(event: &Event) -> String {
             worker,
             lease,
             expires_at,
-        } => format!("by {worker}, lease {lease} until {}", time(*expires_at)),
+            worker_version,
+        } => format!(
+            "by {worker}{}, lease {lease} until {}",
+            version_suffix(worker_version.as_deref()),
+            time(*expires_at)
+        ),
+        EventKind::LeaseReleased {
+            lease,
+            reason: Some(reason),
+        } => format!("lease {lease} ({reason})"),
         EventKind::TaskStarted { lease }
-        | EventKind::LeaseReleased { lease }
+        | EventKind::LeaseReleased { lease, .. }
         | EventKind::LeaseExpired { lease, .. } => format!("lease {lease}"),
-        EventKind::ResultSubmitted { autonomy, .. } => format!("at {autonomy:?}"),
-        // Day 2's `board worker show` prints worker streams; these lines
-        // are ready for it.
+        EventKind::ResultSubmitted {
+            autonomy,
+            worker_version,
+            ..
+        } => format!(
+            "at {autonomy:?}{}",
+            version_suffix(worker_version.as_deref())
+        ),
         EventKind::WorkerRegistered { worker } => format!(
             "{} {} for {}, can {}",
             worker.kind.as_str(),
@@ -149,6 +188,85 @@ pub fn event_line(event: &Event) -> String {
         event.kind.name(),
         detail
     )
+}
+
+/// One line per worker: id, status, kind, owner, version, capabilities.
+pub fn worker_line(worker: &Worker) -> String {
+    format!(
+        "{}  {}  {}  owner {}  at {}  can {}",
+        worker.id,
+        worker.status.as_str(),
+        worker.kind.as_str(),
+        worker.owner,
+        worker.version,
+        capabilities(&worker.capabilities)
+    )
+}
+
+fn capabilities(capabilities: &[String]) -> String {
+    if capabilities.is_empty() {
+        "-".to_owned()
+    } else {
+        capabilities.join(", ")
+    }
+}
+
+pub fn worker_table(workers: &[Worker]) -> String {
+    let mut out = format!(
+        "{:<24}  {:<8}  {:<9}  {:<12}  {:<10}  {}\n",
+        "ID", "STATUS", "KIND", "OWNER", "VERSION", "CAN"
+    );
+    for w in workers {
+        out.push_str(&format!(
+            "{:<24}  {:<8}  {:<9}  {:<12}  {:<10}  {}\n",
+            w.id,
+            w.status.as_str(),
+            w.kind.as_str(),
+            w.owner,
+            w.version,
+            capabilities(&w.capabilities)
+        ));
+    }
+    out
+}
+
+pub fn worker_details(view: &WorkerView) -> String {
+    let w = &view.worker;
+    let rows = [
+        ("id", w.id.to_string()),
+        ("kind", w.kind.as_str().to_owned()),
+        ("owner", w.owner.clone()),
+        ("status", w.status.as_str().to_owned()),
+        ("version", w.version.clone()),
+        ("can", capabilities(&w.capabilities)),
+        ("revision", w.revision.to_string()),
+    ];
+    let mut out: String = rows.iter().map(|(k, v)| format!("{k:<16} {v}\n")).collect();
+    out.push_str("events\n");
+    for event in &view.events {
+        out.push_str("  ");
+        out.push_str(&event_line(event));
+        out.push('\n');
+    }
+    out
+}
+
+/// What a registry command did: the worker, any leases a disable released,
+/// and a new token, which is printed once and never again.
+pub fn worker_reply(verb: &str, reply: &WorkerReply) -> String {
+    let mut out = format!("{verb} {}\n", worker_line(&reply.worker));
+    for event in &reply.released {
+        if let EventKind::LeaseReleased { lease, .. } = &event.kind {
+            let task = event
+                .task_id
+                .map_or_else(|| "-".to_owned(), |t| t.to_string());
+            out.push_str(&format!("released lease {lease} on task {task}\n"));
+        }
+    }
+    if let Some(token) = &reply.token {
+        out.push_str(&format!("token (shown once, keep it safe): {token}\n"));
+    }
+    out
 }
 
 pub fn lease_line(lease: &Lease) -> String {

@@ -1,11 +1,6 @@
 //! T1.2: bearer tokens. A token is 32 random bytes, shown once; the board
 //! keeps only its SHA-256 hash, in the tokens table.
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-
-use magent_core::WorkerId;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 /// Every token the board issues starts with this, so a scanner (and the
@@ -57,66 +52,6 @@ fn hex(bytes: &[u8]) -> String {
             out
         })
 }
-
-/// Why the dev tokens file failed to load.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{}: {reason}", file.display())]
-pub struct TokensError {
-    pub file: PathBuf,
-    pub reason: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TokensFile {
-    tokens: Vec<DevToken>,
-}
-
-/// One entry of the dev tokens file: a fixed token for one worker.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DevToken {
-    pub token: String,
-    pub worker: WorkerId,
-}
-
-/// Read and check the dev tokens file (`fixtures/tokens.dev.yaml`).
-pub fn load_dev_tokens(file: impl AsRef<Path>) -> Result<Vec<DevToken>, TokensError> {
-    let file = file.as_ref();
-    let fail = |reason: String| TokensError {
-        file: file.to_owned(),
-        reason,
-    };
-    let text = std::fs::read_to_string(file).map_err(|e| fail(e.to_string()))?;
-    parse_dev_tokens(&text).map_err(fail)
-}
-
-/// Parse and check a dev tokens file's text: tokens non-blank with no
-/// spaces, each token and each worker listed once (a second token for the
-/// same worker would revoke the first).
-pub fn parse_dev_tokens(text: &str) -> Result<Vec<DevToken>, String> {
-    let parsed: TokensFile = serde_saphyr::from_str(text).map_err(|e| e.to_string())?;
-    let mut tokens = HashSet::new();
-    let mut workers = HashSet::new();
-    for (n, entry) in parsed.tokens.iter().enumerate() {
-        if entry.token.trim().is_empty() || entry.token.chars().any(char::is_whitespace) {
-            return Err(format!(
-                "tokens[{n}]: a token must be non-empty, with no spaces"
-            ));
-        }
-        if !tokens.insert(entry.token.as_str()) {
-            return Err(format!("tokens[{n}]: this token is listed twice"));
-        }
-        if !workers.insert(entry.worker.as_str()) {
-            return Err(format!(
-                "tokens[{n}]: worker {} already has a token",
-                entry.worker
-            ));
-        }
-    }
-    Ok(parsed.tokens)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
