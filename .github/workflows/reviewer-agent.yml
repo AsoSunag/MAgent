@@ -60,8 +60,7 @@ jobs:
       #     app-id: ${{ vars.REVIEWER_AGENT_APP_ID }}
       #     private-key: ${{ secrets.REVIEWER_AGENT_APP_KEY }}
 
-      # Testing AsoSunag/ReviewerAgent#2 (Claude review support); switch to @main once it is merged.
-      - uses: AsoSunag/ReviewerAgent@trusted-bot-reviews
+      - uses: AsoSunag/ReviewerAgent@main
         env:
           INSTA_UPDATE: "no"
         with:
