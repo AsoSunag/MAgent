@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 875ffe60dcbb4c70be6907c84fb83f0d00350bff3988d255ce6d57bc90c18f16 # shrinks to ops = [Create { priority: 0, key: None, dep: None, empty_title: false }, ClaimNext { who: 1 }, Create { priority: 0, key: None, dep: Some(0), empty_title: false }, Create { priority: 0, key: None, dep: None, empty_title: false }, ClaimNext { who: 1 }, Heartbeat { slot: 2, who: 1 }]

@@ -5,7 +5,7 @@
 
 use magent_core::{
     Actor, Command, Ctx, EVENT_SCHEMA_VERSION, Event, EventKind, LeaseId, LiveLease, NewTask,
-    Rejection, Source, Task, TaskId, TaskState, WorkerId, apply, decide,
+    Rejection, Source, Task, TaskId, TaskState, TypePolicy, WorkerId, apply, decide,
 };
 use serde_json::json;
 use time::{Duration, OffsetDateTime, macros::datetime};
@@ -13,6 +13,10 @@ use ulid::Ulid;
 
 pub const T0: OffsetDateTime = datetime!(2026-12-08 09:00 UTC);
 pub const LEASE_SECONDS: i64 = 300;
+pub const POLICY: TypePolicy = TypePolicy {
+    lease_seconds: LEASE_SECONDS,
+    autonomy: magent_core::Autonomy::L2,
+};
 
 pub fn ulid(n: u128) -> Ulid {
     Ulid::from_parts(1_796_720_400_000, n)
@@ -102,8 +106,7 @@ impl Board {
     /// A context for `actor` at the board's current time, as the handler
     /// would build it.
     pub fn ctx(&self, actor: Actor) -> Ctx {
-        let mut ctx = Ctx::new(actor, self.now, lease_id(self.next_lease));
-        ctx.lease_seconds = LEASE_SECONDS;
+        let mut ctx = Ctx::new(actor, self.now, lease_id(self.next_lease), POLICY);
         ctx.lease = self.lease.clone();
         ctx
     }
@@ -126,7 +129,7 @@ impl Board {
             // A heartbeat always moves the lease, event or not.
             if let Some(lease) = &mut self.lease {
                 lease.last_heartbeat = Some(ctx.now);
-                lease.expires_at = ctx.now + Duration::seconds(ctx.lease_seconds);
+                lease.expires_at = ctx.now + Duration::seconds(ctx.policy.lease_seconds);
             }
         }
         for kind in kinds {
@@ -185,9 +188,12 @@ impl Board {
 /// A board whose task has been driven into `state` by real commands.
 pub fn board_in(state: TaskState) -> Board {
     let mut b = Board::new();
-    let mut create_ctx = b.ctx(human());
-    create_ctx.deps_met = state != TaskState::Blocked;
-    b.run_with(Command::Create(new_task()), create_ctx).unwrap();
+    // A task with an unchecked dep starts blocked: `deps_met` is false.
+    let mut new = new_task();
+    if state == TaskState::Blocked {
+        new.deps = vec![task_id(7)];
+    }
+    b.run(Command::Create(new), human()).unwrap();
     let id = b.id;
     let claim = |b: &mut Board| {
         b.run(
@@ -214,7 +220,7 @@ pub fn board_in(state: TaskState) -> Board {
         TaskState::AwaitingApproval | TaskState::Done => {
             claim(&mut b);
             let mut ctx = b.ctx(agent(WORKER));
-            ctx.autonomy = if state == TaskState::Done {
+            ctx.policy.autonomy = if state == TaskState::Done {
                 magent_core::Autonomy::L4
             } else {
                 magent_core::Autonomy::L2
