@@ -210,7 +210,9 @@ fn an_agent_needs_a_registered_active_worker() {
         DenyRule::UnknownWorker,
     );
 
-    // Disabled: refused for every command, comments too.
+    // Disabled: refused for every command, comments too. That includes the
+    // lease commands, so a disabled worker cannot even release its lease:
+    // it runs out and the task goes back to the queue.
     let disabled = Worker {
         status: WorkerStatus::Disabled,
         ..known.clone()
@@ -220,6 +222,12 @@ fn an_agent_needs_a_registered_active_worker() {
         Command::Comment {
             id: task.id,
             body: "hi".to_owned(),
+        },
+        Command::Heartbeat { lease: lease() },
+        Command::Release { lease: lease() },
+        Command::Submit {
+            lease: lease(),
+            result: json!({"markdown": "x"}),
         },
     ] {
         denied(

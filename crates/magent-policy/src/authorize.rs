@@ -163,7 +163,7 @@ fn check(
             DenyRule::ActorKind,
             format!(
                 "{} actors cannot {} {task_type} tasks",
-                kind_label(kind),
+                kind.as_str(),
                 command.name()
             ),
         ));
@@ -202,6 +202,10 @@ fn check(
 
 /// An agent acts only through a registered, active worker. Other actors
 /// have no worker.
+///
+/// This holds for every command, lease commands included: a disabled worker
+/// cannot heartbeat, release or submit, so its lease runs out and the
+/// sweeper returns the task to the queue.
 fn known_worker<'w>(
     actor: &Actor,
     worker: Option<&'w Worker>,
@@ -261,14 +265,4 @@ fn check_inputs(policy: &Policy, inputs: &serde_json::Value) -> Result<(), Denia
             ),
         )
     })
-}
-
-fn kind_label(kind: ActorKind) -> &'static str {
-    match kind {
-        ActorKind::Human => "human",
-        ActorKind::Agent => "agent",
-        ActorKind::Connector => "connector",
-        ActorKind::Pipeline => "pipeline",
-        ActorKind::System => "system",
-    }
 }

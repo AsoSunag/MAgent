@@ -138,7 +138,7 @@ impl Policy {
         if let Some(kind) = file.claim.kinds.iter().find(|k| **k != ActorKind::Agent) {
             return Err(format!(
                 "claim.kinds: only agent actors can claim, found {}",
-                kind_name(*kind)
+                kind.as_str()
             ));
         }
         if file.claim.workers.as_ref().is_some_and(Vec::is_empty) {
@@ -199,16 +199,6 @@ impl Policy {
             lease_seconds: self.lease_seconds,
             autonomy: self.autonomy,
         }
-    }
-}
-
-fn kind_name(kind: ActorKind) -> &'static str {
-    match kind {
-        ActorKind::Human => "human",
-        ActorKind::Agent => "agent",
-        ActorKind::Connector => "connector",
-        ActorKind::Pipeline => "pipeline",
-        ActorKind::System => "system",
     }
 }
 
@@ -275,15 +265,23 @@ impl PolicySet {
         files.sort();
 
         let mut set = PolicySet::default();
+        // Which file defined each type, to name both when one repeats (as
+        // `x.yaml` and `x.yml` can).
+        let mut defined_in: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut errors = Vec::new();
         for file in files {
             match load_file(&file) {
-                Ok(policy) => match set.policies.get(policy.task_type()) {
-                    Some(_) => errors.push(PolicyError {
+                Ok(policy) => match defined_in.get(policy.task_type()) {
+                    Some(first) => errors.push(PolicyError {
+                        reason: format!(
+                            "type {} is already defined in {}",
+                            policy.task_type(),
+                            first.display()
+                        ),
                         file,
-                        reason: format!("type {} is defined twice", policy.task_type()),
                     }),
                     None => {
+                        defined_in.insert(policy.task_type.clone(), file);
                         set.policies.insert(policy.task_type.clone(), policy);
                     }
                 },

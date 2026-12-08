@@ -371,8 +371,23 @@ async fn claim_next_takes_the_top_priority_or_finds_nothing() {
             .await
             .unwrap(),
     );
+    let urgent = urgent.unwrap();
+
+    // A refused claim of the next task names no task: the actor did not pick
+    // the head of the queue, so its history stays clean.
+    let (refusal, event) = refused(
+        h.app
+            .handle(agent("ghost-agent"), next.clone())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(refusal.rule(), "policy.unknown_worker");
+    assert_eq!(event.task_id, None);
+    assert_eq!(h.app.store().task_events(urgent.id).await.unwrap().len(), 1);
+
     let (_, claimed) = accepted(h.app.handle(agent(AGENT), next).await.unwrap());
-    assert_eq!(claimed.unwrap().id, urgent.unwrap().id);
+    assert_eq!(claimed.unwrap().id, urgent.id);
+    h.assert_projection_exact().await;
 }
 
 #[tokio::test]

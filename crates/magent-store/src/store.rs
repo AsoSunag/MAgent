@@ -273,9 +273,12 @@ impl Store {
         .map(|(_, lease)| lease))
     }
 
-    /// Insert or replace workers, in one transaction. Used to seed the
-    /// table from the dev fixture until D5 adds the registry; workers not
-    /// in the list are left as they are.
+    /// Insert workers, or refresh their details, in one transaction. Used to
+    /// seed the table from the dev fixture until D5 adds the registry.
+    ///
+    /// A new worker takes its status from the list; a worker already in the
+    /// table keeps its stored status, so a restart never re-enables a
+    /// disabled worker. Workers not in the list are left as they are.
     pub async fn upsert_workers(&self, workers: &[Worker]) -> Result<(), StoreError> {
         let mut tx = self.write.begin_with("BEGIN IMMEDIATE").await?;
         for worker in workers {
@@ -284,8 +287,7 @@ impl Store {
                 "INSERT INTO workers (id, kind, owner, capabilities, version, status) \
                  VALUES (?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, owner = excluded.owner, \
-                 capabilities = excluded.capabilities, version = excluded.version, \
-                 status = excluded.status",
+                 capabilities = excluded.capabilities, version = excluded.version",
             )
             .bind(&row.id)
             .bind(&row.kind)

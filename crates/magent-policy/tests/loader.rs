@@ -139,6 +139,24 @@ fn an_empty_or_missing_directory_fails() {
 }
 
 #[test]
+fn a_type_defined_twice_names_both_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "type: twice\nautonomy: L0\ncreate: {kinds: [human]}\nclaim: {kinds: [agent]}\n\
+                lease_seconds: 5\ninput_schema: {type: object}\n";
+    std::fs::write(dir.path().join("twice.yaml"), text).unwrap();
+    std::fs::write(dir.path().join("twice.yml"), text).unwrap();
+    let err = PolicySet::load_dir(dir.path()).unwrap_err();
+    assert_eq!(err.errors.len(), 1);
+    // Files load in name order, so twice.yaml is first and twice.yml repeats it.
+    assert_eq!(err.errors[0].file, dir.path().join("twice.yml"));
+    assert!(
+        err.errors[0].reason.contains("twice.yaml"),
+        "{}",
+        err.errors[0].reason
+    );
+}
+
+#[test]
 fn lease_seconds_has_an_upper_bound() {
     let text = |seconds: i64| {
         format!(

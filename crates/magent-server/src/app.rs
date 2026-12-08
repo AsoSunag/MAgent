@@ -40,9 +40,14 @@ pub enum StartError {
 /// normal [`Outcome`] and is recorded in the log.
 #[derive(Debug, thiserror::Error)]
 pub enum HandleError {
-    /// Includes another writer getting to the task first
-    /// ([`StoreError::VersionConflict`], [`StoreError::LeaseTaken`]): the
-    /// caller may retry the command.
+    /// Another writer got to the task first ([`StoreError::VersionConflict`],
+    /// [`StoreError::LeaseTaken`]): nothing was written, and the caller may
+    /// retry the command, which reads the task again. Any other store error
+    /// is a fault (I/O, a damaged database), not something to retry.
+    ///
+    /// A lease that ends while a heartbeat is in flight is not an error: the
+    /// heartbeat is refused as `lease_mismatch`, like any other lease command
+    /// on a lease that is no longer live.
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -142,9 +147,9 @@ impl App {
         let now = self.clock.now();
 
         // 1. The task the command acts on.
-        let (task_id, task) = match self.load_task(&command).await? {
-            Loaded::Create => (TaskId(Ulid::generate()), None),
-            Loaded::Task(task) => (task.id, Some(*task)),
+        let (task_id, task_type, task) = match self.load_task(&command).await? {
+            Loaded::Create { task_type } => (TaskId(Ulid::generate()), task_type, None),
+            Loaded::Task(task) => (task.id, task.task_type.clone(), Some(*task)),
             Loaded::Missing { task_id, rejection } => {
                 let refusal = Refusal::State(rejection);
                 return self
@@ -155,13 +160,8 @@ impl App {
         };
 
         // 2. Its type's policy, and the actor's own rights under it.
-        let task_type = match (&command, &task) {
-            (Command::Create(new), _) => new.task_type.as_str(),
-            (_, Some(task)) => task.task_type.as_str(),
-            (_, None) => unreachable!("only a create has no task here"),
-        };
-        let Some(policy) = self.policies.get(task_type) else {
-            let refusal = Refusal::Policy(Denial::unknown_task_type(task_type));
+        let Some(policy) = self.policies.get(&task_type) else {
+            let refusal = Refusal::Policy(Denial::unknown_task_type(&task_type));
             let id = task.as_ref().map(|t| t.id);
             return self
                 .refuse(id, task.as_ref(), &actor, &command, refusal, now)
@@ -174,12 +174,19 @@ impl App {
         if let Decision::Deny(denial) =
             authorize(&command, &actor, task.as_ref(), policy, worker.as_ref())
         {
-            // A refused create names no task: none was made.
-            let id = task.as_ref().map(|t| t.id);
+            // A refused create names no task: none was made. Nor does a
+            // refused claim of the next task: the actor did not pick that
+            // task, so its history should not fill with their refusals.
+            let task = match command {
+                Command::Claim {
+                    target: ClaimTarget::Next { .. },
+                } => None,
+                _ => task.as_ref(),
+            };
             return self
                 .refuse(
-                    id,
-                    task.as_ref(),
+                    task.map(|t| t.id),
+                    task,
                     &actor,
                     &command,
                     Refusal::Policy(denial),
@@ -203,7 +210,27 @@ impl App {
             }
         };
 
-        // 4. Append, and keep the lease alive on a heartbeat.
+        // 4. Keep the lease alive on a heartbeat, before writing anything:
+        // if the lease ended since it was read, the heartbeat is refused like
+        // any command on a dead lease. If the append below then fails, the
+        // lease has moved but the task is still claimed, and a retried
+        // heartbeat writes task_started.
+        if let Command::Heartbeat { lease } = command {
+            let expires_at = now + Duration::seconds(policy.lease_seconds());
+            match self.store.touch_lease(lease, now, expires_at).await {
+                Ok(()) => {}
+                Err(StoreError::NoSuchLease { .. }) => {
+                    let refusal = Refusal::State(Rejection::LeaseMismatch { lease });
+                    let id = task.as_ref().map(|t| t.id);
+                    return self
+                        .refuse(id, task.as_ref(), &actor, &command, refusal, now)
+                        .await;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        // 5. Append.
         let outcome = if kinds.is_empty() {
             Outcome::Accepted {
                 events: Vec::new(),
@@ -225,16 +252,14 @@ impl App {
                 .await?;
             Outcome::Accepted { events, task }
         };
-        if let Command::Heartbeat { lease } = command {
-            let expires_at = now + Duration::seconds(policy.lease_seconds());
-            self.store.touch_lease(lease, now, expires_at).await?;
-        }
         Ok(outcome)
     }
 
     async fn load_task(&self, command: &Command) -> Result<Loaded, StoreError> {
-        if let Command::Create(_) = command {
-            return Ok(Loaded::Create);
+        if let Command::Create(new) = command {
+            return Ok(Loaded::Create {
+                task_type: new.task_type.clone(),
+            });
         }
         if let Command::Claim {
             target: ClaimTarget::Next { task_type },
@@ -334,7 +359,9 @@ impl App {
 }
 
 enum Loaded {
-    Create,
+    Create {
+        task_type: String,
+    },
     Task(Box<Task>),
     Missing {
         task_id: Option<TaskId>,
