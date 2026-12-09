@@ -42,7 +42,7 @@ With `WEBHOOK_PORT` (or `--webhook-port`) set, the connector also serves `POST /
 - Each `X-GitHub-Delivery` id is kept for 7 days in `WEBHOOK_DELIVERIES`; a repeat answers 200 `duplicate` without touching the board. An id is kept only once its delivery was handled, so a delivery that failed (500, the board down) can be redelivered from the webhook's page.
 - An `issues` delivery only says which issue changed: the connector reads the issue again from GitHub and hands it to the same intake as the poller, so a late or out-of-order delivery cannot undo a newer change. A deleted issue counts as closed.
 - `issue_comment` deliveries change no task. `ping`, other events and other repositories are answered 200 and ignored.
-- The poller keeps running alongside, as the safety net for missed deliveries. The poller, the webhook and the write-back take turns, never at once.
+- The poller keeps running alongside, as the safety net for missed deliveries. The poller, the webhook and the write-back take turns, never at once; the write-back takes one turn per issue, so a delivery waits for one issue's writes at most.
 
 ## The write-back
 

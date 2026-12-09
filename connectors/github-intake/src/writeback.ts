@@ -12,6 +12,7 @@
 
 import type { BoardClient } from "./board.js";
 import type { IssueComment, IssueWriter } from "./github.js";
+import type { Serial } from "./serial.js";
 import { SOURCE_SYSTEM, WRITE_BACK_PREFIX } from "./mapping.js";
 import type { Task, TaskState } from "./schemas.js";
 
@@ -171,13 +172,18 @@ export class WriteBack {
     this.log = options.log ?? (() => undefined);
   }
 
-  /** One pass over every issue that started a task. */
-  async sync(): Promise<WriteResult[]> {
-    const tasks = await this.options.board.tasks();
+  /**
+   * One pass over every issue that started a task. With `serial`, each
+   * issue takes its own turn, so a webhook delivery waits for one issue's
+   * writes at most, not for the whole pass.
+   */
+  async sync(serial?: Serial): Promise<WriteResult[]> {
+    const turn = <T>(work: () => Promise<T>) => (serial === undefined ? work() : serial.run(work));
+    const tasks = await turn(() => this.options.board.tasks());
     const results: WriteResult[] = [];
     for (const [number, run] of this.issueTasks(tasks)) {
       try {
-        const result = await this.syncIssue(number, run, tasks);
+        const result = await turn(() => this.syncIssue(number, run, tasks));
         if (result !== undefined) results.push(result);
       } catch (error) {
         // One issue GitHub refuses (locked, a 5xx, a rate limit) must not

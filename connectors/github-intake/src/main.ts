@@ -47,7 +47,7 @@ async function main(): Promise<number> {
     selfLogin: config.botLogin ?? (await github.selfLogin()),
     log,
   });
-  // The poller, the webhook and the write-back take turns.
+  // The poller, the webhook and the write-back (one issue at a time) take turns.
   const serial = new Serial();
   const writeBackOn = config.writeBackSeconds > 0;
 
@@ -57,7 +57,7 @@ async function main(): Promise<number> {
     const { handled, since } = await serial.run(() => poller.pollOnce());
     log(`polled ${handled.length} issue(s); cursor ${since ?? "unset"}`);
     if (writeBackOn) {
-      const written = await serial.run(() => writeBack.sync());
+      const written = await writeBack.sync(serial);
       log(`wrote back to ${written.length} issue(s)`);
     }
     return 0;
@@ -72,11 +72,9 @@ async function main(): Promise<number> {
   process.once("SIGTERM", onSignal);
 
   const syncNow = () =>
-    serial
-      .run(() => writeBack.sync())
-      .catch((error: unknown) => {
-        log(`write-back failed: ${error instanceof Error ? error.message : String(error)}`);
-      });
+    writeBack.sync(serial).catch((error: unknown) => {
+      log(`write-back failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
 
   if (config.webhook !== undefined) {
     const { port, host, secret, deliveriesPath } = config.webhook;
