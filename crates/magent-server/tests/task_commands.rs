@@ -210,6 +210,7 @@ async fn only_creator_or_admin_updates_and_cancels() {
     let cancel = |task: &Task| Command::Cancel {
         id: task.id,
         reason: Some("not needed".to_owned()),
+        expected_version: None,
     };
 
     // The creator updates, and so does the creator through a worker record.
@@ -265,5 +266,79 @@ async fn only_creator_or_admin_updates_and_cancels() {
         other => panic!("{other:?}"),
     }
     let cancelled = created(app.handle(connector, cancel(&theirs)).await.unwrap());
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+}
+
+/// Week 4, T1.1 (D4): a cancel that names a version is refused once the task
+/// has moved on, exactly as an update is: 409, `version_conflict`, a
+/// `command_rejected` on the task, and the claim is kept. This is the
+/// intake's race: it reads a queued task, a worker claims it, then the
+/// intake's cancel arrives. A cancel with the current version, or with none,
+/// still cancels.
+#[tokio::test]
+async fn stale_cancel_is_refused() {
+    let (app, _dir) = app().await;
+    let connector = Actor::Connector {
+        name: "github".to_owned(),
+    };
+    let read = created(
+        app.handle(connector.clone(), keyed("gh-7", "Raced"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(read.state, TaskState::Queued);
+
+    // A worker claims between the intake's read and its cancel.
+    let claim = Command::Claim {
+        target: ClaimTarget::Task { id: read.id },
+    };
+    let held = created(app.handle(agent(), claim).await.unwrap());
+    assert_eq!(held.state, TaskState::Claimed);
+    assert!(held.version > read.version);
+
+    let stale = Command::Cancel {
+        id: read.id,
+        reason: Some("issue closed".to_owned()),
+        expected_version: Some(read.version),
+    };
+    match app.handle(connector.clone(), stale).await.unwrap() {
+        Outcome::Refused { refusal, event } => {
+            assert_eq!(refusal.rule(), "version_conflict");
+            assert_eq!(refusal_status(&refusal).as_u16(), 409);
+            assert_eq!(event.task_id, Some(read.id));
+            assert!(matches!(event.kind, EventKind::CommandRejected { .. }));
+        }
+        other => panic!("expected a version conflict, got {other:?}"),
+    }
+    let kept = app.store().task(read.id).await.unwrap().unwrap();
+    assert_eq!(kept.state, TaskState::Claimed);
+    assert_eq!(kept.version, held.version);
+
+    // With the version just read, the cancel goes through and ends the claim.
+    let current = Command::Cancel {
+        id: read.id,
+        reason: Some("issue closed".to_owned()),
+        expected_version: Some(kept.version),
+    };
+    let cancelled = created(app.handle(connector.clone(), current).await.unwrap());
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+
+    // No version: the week 1 to 3 behaviour, whatever the version is.
+    let other = created(
+        app.handle(connector.clone(), keyed("gh-8", "Plain"))
+            .await
+            .unwrap(),
+    );
+    let comment = Command::Comment {
+        id: other.id,
+        body: "bumps the version".to_owned(),
+    };
+    app.handle(connector.clone(), comment).await.unwrap();
+    let plain = Command::Cancel {
+        id: other.id,
+        reason: None,
+        expected_version: None,
+    };
+    let cancelled = created(app.handle(connector, plain).await.unwrap());
     assert_eq!(cancelled.state, TaskState::Cancelled);
 }

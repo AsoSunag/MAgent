@@ -277,6 +277,7 @@ pub async fn busy_board() -> Harness {
         Command::Cancel {
             id: c,
             reason: Some("superseded".into()),
+            expected_version: None,
         },
         human(),
     )
@@ -304,6 +305,7 @@ pub async fn busy_board() -> Harness {
             Command::Cancel {
                 id: TaskId(Ulid::from_parts(1, 1)),
                 reason: None,
+                expected_version: None,
             },
             human(),
         )

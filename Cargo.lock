@@ -1249,6 +1249,7 @@ dependencies = [
  "assert_cmd",
  "axum",
  "clap",
+ "futures-util",
  "magent-core",
  "magent-server",
  "magent-store",
@@ -1318,6 +1319,7 @@ dependencies = [
 name = "magent-store"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "magent-core",
  "proptest",
  "serde",

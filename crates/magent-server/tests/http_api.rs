@@ -172,6 +172,37 @@ async fn stale_expected_version_is_409() {
     api.assert_projection_exact().await;
 }
 
+/// Week 4, T1.1 (D4): a cancel's optional `expected_version` works as an
+/// update's: stale is 409 with only the refusal written, current cancels.
+#[tokio::test]
+async fn stale_cancel_version_is_409() {
+    let api = api().await;
+    let id = api.create().await;
+    let (status, _) = api
+        .post(&format!("/tasks/{id}/comments"), json!({"body": "hi"}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let before = api.event_count().await;
+
+    let uri = format!("/tasks/{id}/cancel");
+    let (status, body) = api
+        .post(&uri, json!({"reason": "dup", "expected_version": 1}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let events = api.app.store().events().await.unwrap();
+    assert_eq!(events.len(), before + 1);
+    assert_refused(&events, &body, "version_conflict");
+    let (_, task) = api.get(&format!("/tasks/{id}")).await;
+    assert_eq!(task["state"], "queued");
+
+    let (status, body) = api
+        .post(&uri, json!({"reason": "dup", "expected_version": 2}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["task"]["state"], "cancelled");
+    api.assert_projection_exact().await;
+}
+
 /// D4: a repeated `idempotency_key` returns the existing task with 200, and
 /// writes nothing.
 #[tokio::test]

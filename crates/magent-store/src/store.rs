@@ -1,12 +1,14 @@
 use std::path::Path;
 use std::time::Duration;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use futures_util::{Stream, StreamExt};
 use magent_core::{
     Actor, EVENT_SCHEMA_VERSION, Event, EventKind, LeaseId, LiveLease, Task, TaskId, TaskState,
     WorkerId, apply,
 };
+use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use time::OffsetDateTime;
@@ -66,6 +68,79 @@ const COUNT_L3_RESULTS: &str = "SELECT COUNT(*) FROM events e JOIN tasks t ON t.
      WHERE e.stream = 'task' AND e.kind = 'result_submitted' AND t.task_type = ? \
      AND json_extract(e.payload, '$.autonomy') = 'L3'";
 
+/// The board's migrations, built in.
+static MIGRATOR: Migrator = sqlx::migrate!();
+
+/// Every event of the log in `seq` order, decoded one row at a time from
+/// `executor`: a pool, or a transaction for a read that must agree with
+/// other reads in it.
+pub(crate) fn event_stream<'e, E>(
+    executor: E,
+) -> impl Stream<Item = Result<Event, StoreError>> + Send + 'e
+where
+    E: sqlx::Executor<'e, Database = Sqlite> + 'e,
+{
+    sqlx::query_as::<_, EventRow>(select_events!("ORDER BY seq"))
+        .fetch(executor)
+        .map(|row| -> Result<Event, StoreError> { Event::try_from(row?) })
+}
+
+/// Compare the migrations the file has had with those this build knows,
+/// without running any: [`StoreError::SchemaBehind`] if any is missing,
+/// [`StoreError::SchemaAhead`] if the file has one this build does not know.
+/// A file with no migrations table at all is behind by every migration; one
+/// with a failed migration is [`StoreError::SchemaDirty`], and one whose
+/// applied migration differs from this build's (another checksum) is
+/// [`StoreError::SchemaMismatch`]: the same checks `Store::open` makes.
+async fn check_schema(pool: &SqlitePool) -> Result<(), StoreError> {
+    let has_table: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' \
+         AND name = '_sqlx_migrations')",
+    )
+    .fetch_one(pool)
+    .await?;
+    let rows: Vec<(i64, bool, Vec<u8>)> = if has_table {
+        sqlx::query_as("SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await?
+    } else {
+        Vec::new()
+    };
+    // A failed migration is not "behind": `board serve` refuses it too.
+    if let Some((version, ..)) = rows.iter().find(|(_, success, _)| !success) {
+        return Err(StoreError::SchemaDirty { version: *version });
+    }
+    let applied: BTreeMap<i64, Vec<u8>> = rows
+        .into_iter()
+        .map(|(version, _, checksum)| (version, checksum))
+        .collect();
+    // Nor is a migration edited after it was applied: sqlx's `run` refuses
+    // it with `VersionMismatch`, so `board serve` would not start on it.
+    let up = || {
+        MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+    };
+    if let Some(m) = up().find(|m| {
+        applied
+            .get(&m.version)
+            .is_some_and(|checksum| checksum.as_slice() != &*m.checksum)
+    }) {
+        return Err(StoreError::SchemaMismatch { version: m.version });
+    }
+    let applied: BTreeSet<i64> = applied.into_keys().collect();
+    let known: BTreeSet<i64> = up().map(|m| m.version).collect();
+    let missing: Vec<i64> = known.difference(&applied).copied().collect();
+    if !missing.is_empty() {
+        return Err(StoreError::SchemaBehind { missing });
+    }
+    let unknown: Vec<i64> = applied.difference(&known).copied().collect();
+    if !unknown.is_empty() {
+        return Err(StoreError::SchemaAhead { unknown });
+    }
+    Ok(())
+}
+
 /// Why the board cancels the open tasks below a cancelled pipeline run.
 pub fn run_cancelled(run: TaskId) -> String {
     format!("run {run} was cancelled")
@@ -84,24 +159,71 @@ pub struct Store {
 
 impl Store {
     /// Open (or create) the database file at `path` and run the migrations.
+    /// Only `board serve` opens the board this way.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let options = SqliteConnectOptions::new()
-            .filename(path)
+        let options = Self::options(path.as_ref())
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
-            .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+            .synchronous(SqliteSynchronous::Normal);
         let write = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options.clone())
             .await?;
-        sqlx::migrate!().run(&write).await?;
+        MIGRATOR.run(&write).await?;
         let read = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options.read_only(true))
             .await?;
         Ok(Store { write, read })
+    }
+
+    /// Open an existing database read-only (week 4, T1.3): SQLite's
+    /// `mode=ro`, no migration, no journal-mode change, so the file is left
+    /// exactly as it was. A file whose schema is behind this build is
+    /// refused with [`StoreError::SchemaBehind`], which names `board serve`
+    /// as the way to migrate it. Every write through the returned store
+    /// fails. For `board metrics` and `board replay --check`.
+    pub async fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let options = Self::options(path.as_ref()).read_only(true);
+        let read = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        check_schema(&read).await?;
+        Ok(Store {
+            write: read.clone(),
+            read,
+        })
+    }
+
+    /// Open an existing database for writing without migrating it: a file
+    /// whose schema is behind is refused, as by [`Store::open_read_only`].
+    /// For `board replay --rebuild`, which rewrites the projection but
+    /// leaves migrating to `board serve`.
+    pub async fn open_current(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let options = Self::options(path.as_ref()).synchronous(SqliteSynchronous::Normal);
+        let write = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await?;
+        if let Err(err) = check_schema(&write).await {
+            write.close().await;
+            return Err(err);
+        }
+        let read = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(options.read_only(true))
+            .await?;
+        Ok(Store { write, read })
+    }
+
+    /// What every open shares. `create_if_missing` is off unless
+    /// [`Store::open`] turns it on.
+    fn options(path: &Path) -> SqliteConnectOptions {
+        SqliteConnectOptions::new()
+            .filename(path)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5))
     }
 
     /// Close both pools, waiting for open connections to finish.
@@ -375,6 +497,13 @@ impl Store {
             .into_iter()
             .map(Event::try_from)
             .collect()
+    }
+
+    /// The whole log, task and worker streams together, in append order,
+    /// one event at a time (week 4, T1.4): rows come through one cursor, so
+    /// a fold over it holds what it folds into, never the whole log.
+    pub fn log_stream(&self) -> impl Stream<Item = Result<Event, StoreError>> + Send + '_ {
+        event_stream(&self.read)
     }
 
     /// The whole log, task and worker streams together, in append order.

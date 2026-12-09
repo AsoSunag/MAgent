@@ -10,7 +10,7 @@
 //! | `GET /tasks`                 | list, filtered by `?state=` and `?type=`  |
 //! | `GET /tasks/{id}`            | one task                                  |
 //! | `PATCH /tasks/{id}`          | update, with `expected_version`           |
-//! | `POST /tasks/{id}/cancel`    | cancel, with an optional `reason`; ends a claim |
+//! | `POST /tasks/{id}/cancel`    | cancel, with an optional `reason` and `expected_version`; ends a claim |
 //! | `POST /tasks/{id}/comments`  | comment; 201                              |
 //! | `POST /tasks/{id}/approve`   | accept a result awaiting approval; done   |
 //! | `POST /tasks/{id}/reject`    | send it back to the queue with `feedback` |
@@ -53,7 +53,8 @@
 //! Errors are `{"error": {"rule", "reason", "event"?}}`: 400 for a malformed
 //! request or invalid inputs, 401 for a missing, unknown or revoked token,
 //! 403 when the token's scope or the actor may not issue the command, 404
-//! for an unknown task or worker, 409 for a stale `expected_version`, a task whose
+//! for an unknown task or worker, 409 for a stale `expected_version` (on an
+//! update, or on a cancel that sends one), a task whose
 //! state forbids the command, or a lease that is not live, and 410 for a lease
 //! whose task was cancelled. A refused command also names its `command_rejected` event.
 
@@ -171,6 +172,10 @@ struct UpdateBody {
 struct CancelBody {
     #[serde(default)]
     reason: Option<String>,
+    /// Optional, unlike an update's: a cancel without one applies to the
+    /// task as it is (week 4, T1.1).
+    #[serde(default)]
+    expected_version: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -645,18 +650,20 @@ async fn cancel_task(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let id = task_id(&id)?;
-    let CancelBody { reason } = if body.is_empty() {
+    let CancelBody {
+        reason,
+        expected_version,
+    } = if body.is_empty() {
         CancelBody::default()
     } else {
         parse(&body)?
     };
-    run(
-        &state,
-        principal,
-        Command::Cancel { id, reason },
-        StatusCode::OK,
-    )
-    .await
+    let command = Command::Cancel {
+        id,
+        reason,
+        expected_version,
+    };
+    run(&state, principal, command, StatusCode::OK).await
 }
 
 /// The approval gate: a person other than the submitter accepts the result

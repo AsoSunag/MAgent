@@ -260,6 +260,54 @@ class StaleSnapshot extends BoardClient {
   }
 }
 
+/**
+ * A board client whose task reads come back just before something else
+ * happens on the board: `after` runs once, after the first read of a task,
+ * so it lands between the intake's fresh read and its cancel.
+ */
+class RaceAfterRead extends BoardClient {
+  private pending: (() => Promise<unknown>) | undefined;
+
+  constructor(after: () => Promise<unknown>) {
+    super({ url: board.url, token: board.connectorToken });
+    this.pending = after;
+  }
+
+  override async task(id: string) {
+    const read = await super.task(id);
+    const after = this.pending;
+    this.pending = undefined;
+    if (after !== undefined) await after();
+    return read;
+  }
+}
+
+describe("claim_before_cancel_is_kept", () => {
+  it("keeps a claim that lands between the intake's read and its cancel, and comments", async () => {
+    const n = github.open({ title: "Notes", body: FORM_BODY, labels: [LABEL] });
+    await poller.pollOnce();
+    const [task] = await intakeTasks();
+    const id = task?.id ?? "";
+
+    // The snapshot and the fresh read both show the task queued; the claim
+    // lands after that read, before the cancel reaches the board.
+    github.change(n, { state: "closed" });
+    const racing = newPoller(cursor, new RaceAfterRead(() => board.claim(id)));
+    const { handled } = await racing.pollOnce();
+    expect(handled[0]?.action.kind).toBe("commented");
+    expect((await board.task(id)).state).toBe("claimed");
+
+    // The board refused the stale cancel as a version conflict and wrote
+    // no task_cancelled; the intake read again and commented instead.
+    const events = await board.events(id);
+    const kinds = events.map((e) => e.kind.type);
+    expect(kinds).not.toContain("task_cancelled");
+    const refused = events.find((e) => e.kind.type === "command_rejected");
+    expect(refused?.kind).toMatchObject({ rule: "version_conflict" });
+    expect(kinds.at(-1)).toBe("comment_added");
+  });
+});
+
 /** A second intake type, so an issue can move from one type to another. */
 const TRIAGE_POLICY = `type: triage
 autonomy: L4

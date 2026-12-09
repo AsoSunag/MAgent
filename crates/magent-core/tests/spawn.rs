@@ -216,6 +216,7 @@ fn a_done_run_is_cancelled_only_while_its_children_are_open() {
     let cancel = Command::Cancel {
         id: done.id,
         reason: Some("not this release".into()),
+        expected_version: None,
     };
 
     let mut ctx = board.ctx(human());

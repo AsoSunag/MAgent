@@ -335,6 +335,7 @@ fn only_the_creator_or_an_admin_updates_and_cancels() {
     let cancel = Command::Cancel {
         id: task.id,
         reason: None,
+        expected_version: None,
     };
     let through_record = Actor::Human {
         id: "gautier".to_owned(),
@@ -496,6 +497,7 @@ fn a_policy_for_another_type_refuses() {
     let cancel = Command::Cancel {
         id: task.id,
         reason: None,
+        expected_version: None,
     };
     denied(
         authorize(&cancel, &human(), Some(&task), &other, None),
@@ -539,6 +541,7 @@ fn the_scope_comes_before_the_policy() {
         Command::Cancel {
             id: task.id,
             reason: None,
+            expected_version: None,
         },
         Command::Comment {
             id: task.id,

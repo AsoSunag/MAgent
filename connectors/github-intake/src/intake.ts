@@ -18,6 +18,7 @@ import {
   wanted,
 } from "./mapping.js";
 import type { PolicyInfo, Task, TaskState } from "./schemas.js";
+import { throwIfGivenUp } from "./turn.js";
 
 /** What handling one issue did, for the log and the tests. */
 export type Action =
@@ -78,8 +79,11 @@ export class Intake {
 
   /** Read the label mapping and the board's tasks; once per poll. */
   async refresh(): Promise<void> {
-    this.labels = labelMap(await this.board.policies());
-    this.tasks = new Map((await this.board.tasks()).map((t) => [t.id, t]));
+    const labels = labelMap(await this.board.policies());
+    const tasks = await this.board.tasks();
+    throwIfGivenUp();
+    this.labels = labels;
+    this.tasks = new Map(tasks.map((t) => [t.id, t]));
   }
 
   /** The intake labels the board knows. */
@@ -209,10 +213,14 @@ export class Intake {
     if (wouldCancel(task, this.tasks)) {
       const why = `${CANCEL_PREFIX}${reason}`;
       try {
-        this.remember((await this.board.cancel(task.id, why)).task);
+        // The cancel names the version just read, so the board refuses it
+        // (409) if a worker claimed the task, or anything else moved it,
+        // in between, rather than ending a claim the intake never saw.
+        this.remember((await this.board.cancel(task.id, task.version, why)).task);
       } catch (error) {
-        // It moved between the read and the cancel (submitted, approved):
-        // read it again and decide once more.
+        // It moved between the read and the cancel (claimed, submitted,
+        // approved, commented on): read it again and decide once more, so a
+        // claimed task gets a comment instead of a cancel.
         if (retried || !isConflict(error)) throw error;
         const fresh = this.remember(await this.board.task(task.id));
         return this.retire(issue, fresh, reason, true);
@@ -273,6 +281,8 @@ export class Intake {
 
   private remember(task: Task | null): Task {
     if (task === null) throw new Error("the board answered a task command without the task");
+    // A turn given up at its deadline leaves the snapshot to the next one.
+    throwIfGivenUp();
     this.tasks.set(task.id, task);
     return task;
   }

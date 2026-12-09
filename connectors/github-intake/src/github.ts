@@ -6,6 +6,8 @@
 import { createAppAuth } from "@octokit/auth-app";
 import { Octokit } from "@octokit/rest";
 
+import { turnFetch } from "./turn.js";
+
 /** One issue, as the mapping needs it. */
 export interface Issue {
   number: number;
@@ -98,11 +100,14 @@ export class GitHubRepo implements IssueSource, IssueWriter {
   async botLogin(): Promise<string | null> {
     const auth = this.options.auth;
     if (auth.kind === "token") return null;
-    this.bot ??= (async () => {
-      const { data } = await this.appClient(auth).rest.apps.getAuthenticated();
-      if (!data?.slug) throw new Error("GET /app answered without the App's slug");
-      return `${data.slug}[bot]`;
-    })();
+    this.bot ??= forgetOnFailure(
+      (async () => {
+        const { data } = await this.appClient(auth).rest.apps.getAuthenticated();
+        if (!data?.slug) throw new Error("GET /app answered without the App's slug");
+        return `${data.slug}[bot]`;
+      })(),
+      () => (this.bot = undefined),
+    );
     return this.bot;
   }
 
@@ -117,10 +122,13 @@ export class GitHubRepo implements IssueSource, IssueWriter {
       if (bot === null) throw new Error("the App has no bot account");
       return bot;
     }
-    this.self ??= (async () => {
-      const { data } = await (await this.octokit()).rest.users.getAuthenticated();
-      return data.login;
-    })();
+    this.self ??= forgetOnFailure(
+      (async () => {
+        const { data } = await (await this.octokit()).rest.users.getAuthenticated();
+        return data.login;
+      })(),
+      () => (this.self = undefined),
+    );
     return this.self;
   }
 
@@ -247,27 +255,44 @@ export class GitHubRepo implements IssueSource, IssueWriter {
       this.client ??= Promise.resolve(new Octokit({ auth: auth.token, ...this.base() }));
       return this.client;
     }
-    this.client ??= (async () => {
-      let installationId = auth.installationId;
-      if (installationId === undefined) {
-        const { data } = await this.appClient(auth).rest.apps.getRepoInstallation({
-          owner: this.owner,
-          repo: this.name,
+    this.client ??= forgetOnFailure(
+      (async () => {
+        let installationId = auth.installationId;
+        if (installationId === undefined) {
+          const { data } = await this.appClient(auth).rest.apps.getRepoInstallation({
+            owner: this.owner,
+            repo: this.name,
+          });
+          installationId = data.id;
+        }
+        return new Octokit({
+          authStrategy: createAppAuth,
+          auth: { appId: auth.appId, privateKey: auth.privateKey, installationId },
+          ...this.base(),
         });
-        installationId = data.id;
-      }
-      return new Octokit({
-        authStrategy: createAppAuth,
-        auth: { appId: auth.appId, privateKey: auth.privateKey, installationId },
-        ...this.base(),
-      });
-    })();
+      })(),
+      () => (this.client = undefined),
+    );
     return this.client;
   }
 
-  private base(): { baseUrl?: string } {
-    return this.options.baseUrl === undefined ? {} : { baseUrl: this.options.baseUrl };
+  /** What every client shares: the API URL, and requests that carry the turn's signal. */
+  private base(): { baseUrl?: string; request: { fetch: typeof fetch } } {
+    const request = { fetch: turnFetch() };
+    return this.options.baseUrl === undefined
+      ? { request }
+      : { baseUrl: this.options.baseUrl, request };
   }
+}
+
+/**
+ * Cache `promise`, but call `forget` if it fails, so a lookup that was
+ * aborted with its turn or timed out is tried again on the next call
+ * instead of failing every later one.
+ */
+function forgetOnFailure<T>(promise: Promise<T>, forget: () => void): Promise<T> {
+  promise.catch(forget);
+  return promise;
 }
 
 /** The fields of a REST issue (or a webhook payload's `issue`) the intake reads. */

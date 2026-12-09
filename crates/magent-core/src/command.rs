@@ -21,10 +21,17 @@ pub enum Command {
         expected_version: u64,
         patch: TaskPatch,
     },
+    /// `expected_version` is optional (week 4, T1.1): with one, a cancel
+    /// based on a stale read is refused as a version conflict, exactly as an
+    /// update is, so a claim that lands between a caller's read and its
+    /// cancel is kept. Without one, the cancel applies to whatever version
+    /// the task is at, as it did in weeks 1 to 3.
     Cancel {
         id: TaskId,
         #[serde(default)]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_version: Option<u64>,
     },
     Comment {
         id: TaskId,

@@ -238,8 +238,15 @@ pub fn board_in(state: TaskState) -> Board {
             .unwrap();
         }
         TaskState::Cancelled => {
-            b.run(Command::Cancel { id, reason: None }, human())
-                .unwrap();
+            b.run(
+                Command::Cancel {
+                    id,
+                    reason: None,
+                    expected_version: None,
+                },
+                human(),
+            )
+            .unwrap();
         }
     }
     assert_eq!(b.state(), state, "fixture reached {state}");

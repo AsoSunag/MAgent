@@ -187,6 +187,7 @@ async fn a_refusal_on_a_missing_task_has_no_task_id() {
             Command::Cancel {
                 id: missing,
                 reason: None,
+                expected_version: None,
             },
             human(),
         )
@@ -368,6 +369,7 @@ async fn a_cancel_ends_the_claim_with_the_task() {
             Command::Cancel {
                 id,
                 reason: Some("not needed".into()),
+                expected_version: None,
             },
             human(),
         )
