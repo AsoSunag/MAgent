@@ -230,5 +230,6 @@ describe("write-back", () => {
     expect(cell("Thanks @someone for #12")).toBe("Thanks @\u200bsomeone for #\u200b12");
     expect(cell("<b>*x*</b>")).toBe("\\<b\\>\\*x\\*\\</b\\>");
     expect(cell("a".repeat(120))).toHaveLength(100);
+    expect(cell("&#64;user")).toBe("&amp;#\u200b64;user");
   });
 });
