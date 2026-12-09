@@ -141,7 +141,13 @@ try {
     }
 
     $seen = @{}
-    foreach ($t in @(Board $admin @('task', 'list', '--type', 'release-notes.run'))) { if ($t) { $seen[$t.id] = $true } }
+    # A run still open from an earlier start of this script is picked up again.
+    foreach ($t in @(Board $admin @('task', 'list', '--type', 'release-notes.run'))) {
+        if ($t -and ($t.state -eq 'done' -or $t.state -eq 'cancelled')) {
+            $open = @(Board $admin @('task', 'tree', $t.id)) | Where-Object { $_.state -ne 'done' -and $_.state -ne 'cancelled' }
+            if (-not $open) { $seen[$t.id] = $true }
+        }
+    }
     if ($Range) {
         $run = Board $tokens[$Person] @('task', 'create', '--type', 'release-notes.run',
             '--title', "Release notes for $Range", '--input', "range=$Range")

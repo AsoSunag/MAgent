@@ -148,12 +148,21 @@ if [ -n "$intake_env" ]; then
 fi
 
 runs() { call "$admin" task list --type release-notes.run | js 'v.map((t) => t.id).join("\n")'; }
+# The runs whose whole tree is finished; any other is picked up, so a run
+# still open from an earlier start of this script is followed again.
+finished_runs() {
+  for id in $(runs); do
+    call "$admin" task tree "$id" |
+      js "v.every((t) => t.state === 'done' || t.state === 'cancelled') ? '$id' : undefined"
+    echo
+  done
+}
 if [ -n "$range" ]; then
   run="$(call "$(token_of "$person")" task create --type release-notes.run \
     --title "Release notes for $range" --input "range=$range" | js 'v.task.id')"
   say "created run $run for $range"
 else
-  before="$(runs)"
+  before="$(finished_runs)"
   say "waiting for a run: label an issue task:release-notes (with range: v0.2..v0.3 in a yaml block),"
   say "or: board task create --type release-notes.run --title ... --input range=v0.2..v0.3"
   run=""
