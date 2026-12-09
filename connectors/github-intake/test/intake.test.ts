@@ -33,8 +33,10 @@ let poller: Poller;
 let log: string[];
 
 /** A new poller with its own intake, as after a restart, sharing `cursor`. */
-function newPoller(cursorStore = cursor): Poller {
-  const client = new BoardClient({ url: board.url, token: board.connectorToken });
+function newPoller(
+  cursorStore = cursor,
+  client = new BoardClient({ url: board.url, token: board.connectorToken }),
+): Poller {
   const intake = new Intake({
     board: client,
     repo: github.repo,
@@ -234,5 +236,109 @@ describe("the cursor", () => {
     expect(cursor.since).toBe(since);
     // Start a board again so afterEach can stop it.
     board = await Board.start();
+  });
+});
+
+/** A board client that runs `after` once, right after the poll's task snapshot. */
+class StaleSnapshot extends BoardClient {
+  private pending: (() => Promise<unknown>) | undefined;
+
+  constructor(after: () => Promise<unknown>) {
+    super({ url: board.url, token: board.connectorToken });
+    this.pending = after;
+  }
+
+  override async tasks(taskType?: string) {
+    const snapshot = await super.tasks(taskType);
+    const after = this.pending;
+    this.pending = undefined;
+    if (after !== undefined) await after();
+    return snapshot;
+  }
+}
+
+/** A second intake type, so an issue can move from one type to another. */
+const TRIAGE_POLICY = `type: triage
+autonomy: L4
+create:
+  kinds: [human, connector]
+claim:
+  kinds: [agent]
+lease_seconds: 120
+intake:
+  github:
+    label: "task:triage"
+input_schema:
+  type: object
+  properties:
+    description: { type: string }
+output_schema:
+  type: object
+`;
+
+describe("review findings on PR 19", () => {
+  it("leaves a task a person cancelled on the board cancelled", async () => {
+    const n = github.open({ title: "Notes", body: FORM_BODY, labels: [LABEL] });
+    await poller.pollOnce();
+    const [task] = await intakeTasks();
+    await board.call(board.adminToken, "POST", `/tasks/${task?.id ?? ""}/cancel`, {
+      reason: "not this week",
+    });
+
+    // The newest issue is seen on every poll, and again after an edit.
+    expect((await poller.pollOnce()).handled[0]?.action.kind).toBe("unchanged");
+    github.change(n, { title: "Notes, edited" });
+    expect((await poller.pollOnce()).handled[0]?.action.kind).toBe("unchanged");
+    expect((await intakeTasks()).map((t) => t.state)).toEqual(["cancelled"]);
+  });
+
+  it("comments instead of cancelling when a worker claimed the task after the snapshot", async () => {
+    const n = github.open({ title: "Notes", body: FORM_BODY, labels: [LABEL] });
+    await poller.pollOnce();
+    const [task] = await intakeTasks();
+    const id = task?.id ?? "";
+
+    github.change(n, { state: "closed" });
+    const stale = newPoller(cursor, new StaleSnapshot(() => board.claim(id)));
+    expect((await stale.pollOnce()).handled[0]?.action.kind).toBe("commented");
+    expect((await board.task(id)).state).toBe("claimed");
+  });
+
+  it("comments instead of dropping an edit when a worker claimed the task after the snapshot", async () => {
+    const n = github.open({ title: "Notes", body: FORM_BODY, labels: [LABEL] });
+    await poller.pollOnce();
+    const [task] = await intakeTasks();
+    const id = task?.id ?? "";
+
+    github.change(n, { title: "Notes, edited" });
+    const stale = newPoller(cursor, new StaleSnapshot(() => board.claim(id)));
+    expect((await stale.pollOnce()).handled[0]?.action.kind).toBe("commented");
+    const after = await board.task(id);
+    expect(after).toMatchObject({ state: "claimed", title: "Notes" });
+  });
+
+  it("creates the new type's task when the label changes after the old task is done", async () => {
+    await board.stop();
+    board = await Board.start({ "triage.yaml": TRIAGE_POLICY });
+    poller = newPoller();
+    const triager = await board.register({ id: "triager", kind: "agent", capabilities: ["triage"] });
+
+    const n = github.open({ title: "Notes", body: FORM_BODY, labels: ["task:triage"] });
+    await poller.pollOnce();
+    const [triage] = await intakeTasks();
+    const { lease } = (await board.call(triager, "POST", `/tasks/${triage?.id ?? ""}/claim`)) as {
+      lease: { id: string };
+    };
+    await board.call(triager, "POST", `/leases/${lease.id}/submit`, { result: {} });
+    expect((await board.task(triage?.id ?? "")).state).toBe("done");
+
+    github.change(n, { labels: [LABEL] });
+    expect((await poller.pollOnce()).handled[0]?.action.kind).toBe("created");
+    expect((await poller.pollOnce()).handled[0]?.action.kind).toBe("unchanged");
+    const tasks = await intakeTasks();
+    expect(tasks.map((t) => [t.task_type, t.state, t.idempotency_key])).toEqual([
+      ["triage", "done", `github:AsoSunag/MAgent#${n}`],
+      [RUN, "queued", `github:AsoSunag/MAgent#${n}~2`],
+    ]);
   });
 });

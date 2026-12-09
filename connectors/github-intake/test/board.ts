@@ -39,7 +39,8 @@ export class Board {
     private readonly dir: string,
   ) {}
 
-  static async start(): Promise<Board> {
+  /** Start a board with every policy in the repo, plus `extraPolicies` (file name to YAML). */
+  static async start(extraPolicies: Record<string, string> = {}): Promise<Board> {
     const dir = await mkdtemp(join(tmpdir(), "magent-intake-"));
     const policies = join(dir, "policies");
     await mkdir(policies);
@@ -47,6 +48,9 @@ export class Board {
       if (name.endsWith(".yaml")) {
         await writeFile(join(policies, name), await readFile(join(REPO, "policies", name), "utf8"));
       }
+    }
+    for (const [name, yaml] of Object.entries(extraPolicies)) {
+      await writeFile(join(policies, name), yaml);
     }
     const child = spawn(
       boardBinary(),
