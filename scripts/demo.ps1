@@ -176,6 +176,8 @@ foreach ($w in $workers) {
 $processes = @()
 function Start-Node([string]$name, [string]$dir, [string[]]$arguments, [hashtable]$vars) {
     $log = Join-Path $demoDir "$name.log"
+    # cmd.exe expands %NAME% even inside quotes, so such a path cannot go through it.
+    if ((@($arguments) + $log) -match '%') { Fail "cannot start $name from a path containing %: $root" }
     $mark = if (Test-Path $log) { 'restart' } else { 'start' }
     [IO.File]::AppendAllText($log, "--- $mark $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ---`r`n", $utf8)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
