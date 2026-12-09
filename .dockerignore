@@ -1,0 +1,15 @@
+# Only what the images build from: Cargo files, crates/, policies/, the two
+# TypeScript packages and the demo scripts.
+*
+!Cargo.toml
+!Cargo.lock
+!rustfmt.toml
+!crates/
+!policies/
+!workers/
+!connectors/
+!scripts/demo.sh
+!docker/demo-entrypoint.sh
+**/node_modules
+**/dist
+**/target

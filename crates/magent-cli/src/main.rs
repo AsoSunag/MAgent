@@ -4,6 +4,7 @@
 //! SQLite file. `board replay` checks or rebuilds that file's projection,
 //! and `board metrics` reads the ladder's rates from its event log.
 //! `board redact` masks secrets in whatever text is piped through it.
+//! `board health` asks a board whether it is up, with no token.
 //! Every other command is a client of the HTTP API and nothing more: it goes
 //! through the same routes, tokens and policy checks as any worker, so the
 //! CLI can do nothing a `curl` could not.
@@ -61,5 +62,6 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Top::Transcript(args) => transcript::transcript(args).await,
         Top::Redact(args) => transcript::redact_stdin(&args),
         Top::Worker(args) => client::worker(args).await,
+        Top::Health(args) => client::health(args).await,
     }
 }

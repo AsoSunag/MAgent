@@ -13,8 +13,8 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
 use crate::args::{
-    ApproveArgs, ClaimArgs, CreateArgs, HeartbeatArgs, Inputs, LeaseArgs, RegisterArgs, RejectArgs,
-    Remote, SubmitArgs, TaskArgs, TaskCommand, UpdateArgs, WorkerArgs, WorkerCommand,
+    ApproveArgs, ClaimArgs, CreateArgs, HealthArgs, HeartbeatArgs, Inputs, LeaseArgs, RegisterArgs,
+    RejectArgs, Remote, SubmitArgs, TaskArgs, TaskCommand, UpdateArgs, WorkerArgs, WorkerCommand,
 };
 use crate::claim::{self, ClaimFile};
 use crate::output::{
@@ -573,6 +573,24 @@ pub async fn inbox(remote: Remote) -> anyhow::Result<ExitCode> {
     let client = Client::new(&remote)?;
     let inbox = client.fetch(Method::GET, "/inbox", &[], None).await?;
     client.print(&inbox, |inbox: InboxView| output::inbox(&inbox))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `board health`: `GET /health`, which needs no token. Exits 0 on a 200,
+/// 1 otherwise, with the reason on stderr.
+pub async fn health(args: HealthArgs) -> anyhow::Result<ExitCode> {
+    let base = args.url.trim_end_matches('/');
+    let response = reqwest::Client::new()
+        .get(format!("{base}/health"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .with_context(|| format!("could not reach the board at {base}"))?;
+    let status = response.status();
+    if status != StatusCode::OK {
+        bail!("the board at {base} answered {status}");
+    }
+    println!("board: {base} is up");
     Ok(ExitCode::SUCCESS)
 }
 

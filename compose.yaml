@@ -1,0 +1,64 @@
+# The Quickstart (week 4, T4.3): a board and the release-notes demo on it,
+# with fake models unless .env holds an ANTHROPIC_API_KEY.
+#
+#   docker compose up -d              # the board, with its database in a volume
+#   docker compose run --rm demo      # one release-notes run; you approve each review
+#   docker compose down -v            # stop, and delete the board's data
+#
+# The images are pulled from GHCR (published by a version tag); without
+# them, Compose builds them from the Dockerfile. docs/quickstart.md has the
+# steps for PowerShell and sh.
+
+name: magent
+
+services:
+  board:
+    image: ghcr.io/asosunag/magent-board:${MAGENT_TAG:-latest}
+    # Pulled if missing; built from the Dockerfile if the pull fails.
+    pull_policy: missing
+    build:
+      context: .
+      target: board
+    # The admin token goes to a file on the volume (board serve
+    # --admin-token-file), readable by uid 1000 only: the board and the demo.
+    volumes:
+      - board-data:/var/lib/magent
+    healthcheck:
+      test: ["CMD", "board", "health"]
+      interval: 2s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+
+  demo:
+    image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-latest}
+    pull_policy: missing
+    build:
+      context: .
+      target: demo
+    depends_on:
+      board:
+        condition: service_healthy
+    # Only `docker compose run` starts it, never `up`.
+    profiles: [demo]
+    stdin_open: true
+    tty: true
+    # ANTHROPIC_API_KEY switches the workers to real models. It is read from
+    # .env only, never from your shell, so a key you exported for something
+    # else does not start a paid run.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      BOARD_URL: http://board:7700
+    volumes:
+      - board-data:/var/lib/magent
+      # This clone, read-only: the range's tags and merged PRs are read here.
+      - .:/repo:ro
+      # The workers' tokens and logs, kept between runs.
+      - demo-state:/magent/.magent
+
+volumes:
+  board-data:
+  demo-state:
