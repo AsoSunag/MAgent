@@ -292,6 +292,10 @@ async fn metrics_per_type_and_version() {
     .unwrap();
     assert_eq!(only["by_type"].as_array().unwrap().len(), 1);
     assert_eq!(only["by_version"][0]["worker_version"], "t1");
+    assert_eq!(
+        board(&["metrics", "--db", db, "--type", "transalte"]),
+        "no results for type transalte\n"
+    );
 
     // The numbers come from the log alone: a rebuilt projection gives the same.
     board(&["replay", "--db", db, "--rebuild"]);

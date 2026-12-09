@@ -32,6 +32,9 @@ pub async fn metrics(args: MetricsArgs) -> anyhow::Result<ExitCode> {
     }
     if args.json {
         println!("{}", serde_json::to_string(&report)?);
+    } else if let (Some(only), true) = (&args.task_type, report.by_type.is_empty()) {
+        // Tell a misspelled type apart from an empty board.
+        println!("no results for type {only}");
     } else {
         print!("{}", table(&report));
     }

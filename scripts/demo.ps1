@@ -18,7 +18,7 @@ param(
     [string]$IntakeEnv,
     [string]$Person = 'gautier',
     [string]$BoardUrl = $(if ($env:BOARD_URL) { $env:BOARD_URL } else { 'http://127.0.0.1:7700' }),
-    [string]$Db = 'board.sqlite',
+    [string]$Database = 'board.sqlite',
     [int]$PollSeconds = 30
 )
 
@@ -216,8 +216,8 @@ try {
     }
 
     Write-Host ''
-    Say "the run's tree is finished. Metrics from $Db :"
-    & $board metrics --db (Join-Path $root $Db)
+    Say "the run's tree is finished. Metrics from $Database :"
+    & $board metrics --db (Join-Path $root $Database)
     if ($IntakeEnv) {
         Say "the intake writes the final status comment within 30 s; press Enter once it shows on the issue"
         Read-Host | Out-Null
