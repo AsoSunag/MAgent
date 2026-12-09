@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use magent_core::{ActorKind, Autonomy, TypePolicy, WorkerId};
-use magent_policy::{MAX_LEASE_SECONDS, Policy, PolicySet};
+use magent_policy::{IntakeRule, MAX_LEASE_SECONDS, Policy, PolicySet};
 use serde_json::json;
 
 fn fixtures(dir: &str) -> PathBuf {
@@ -101,6 +101,19 @@ fn repo_pipeline_policies_load() {
             .check(&json!({"children": [{"step": "a b", "type": "x", "title": "t"}]}))
             .is_err()
     );
+
+    // D10: a labelled issue starts a run; no other type has an intake.
+    assert_eq!(
+        run.intake().github.as_ref().map(|g| g.label.as_str()),
+        Some("task:release-notes")
+    );
+    for other in set.task_types().filter(|t| *t != "release-notes.run") {
+        assert_eq!(
+            set.get(other).unwrap().intake(),
+            &IntakeRule::default(),
+            "{other}"
+        );
+    }
 
     for (task_type, autonomy) in [
         ("summarise-pr", Autonomy::L4),
@@ -376,4 +389,49 @@ fn a_schema_must_be_a_mapping() {
                 lease_seconds: 5\ninput_schema: true\n";
     let err = Policy::from_yaml(text).unwrap_err();
     assert!(err.starts_with("input_schema: must be a mapping"), "{err}");
+}
+
+/// Week 3, T4.2: an intake label maps to one type. Two types listing the
+/// same label stop startup, naming the second file and the first type.
+#[test]
+fn an_intake_label_belongs_to_one_type() {
+    let text = |task_type: &str, label: &str| {
+        format!(
+            "type: {task_type}\nautonomy: L4\ncreate: {{kinds: [connector]}}\n\
+             claim: {{kinds: [agent]}}\nlease_seconds: 5\n\
+             intake: {{github: {{label: \"{label}\"}}}}\ninput_schema: {{type: object}}\n"
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.yaml"), text("a", "task:x")).unwrap();
+    std::fs::write(dir.path().join("b.yaml"), text("b", "task:y")).unwrap();
+    let set = PolicySet::load_dir(dir.path()).expect("distinct labels load");
+    assert_eq!(
+        set.get("b")
+            .unwrap()
+            .intake()
+            .github
+            .as_ref()
+            .unwrap()
+            .label,
+        "task:y"
+    );
+
+    std::fs::write(dir.path().join("c.yaml"), text("c", "task:x")).unwrap();
+    let err = PolicySet::load_dir(dir.path()).unwrap_err();
+    assert_eq!(err.errors.len(), 1, "{err}");
+    assert_eq!(err.errors[0].file, dir.path().join("c.yaml"));
+    assert_eq!(
+        err.errors[0].reason,
+        "intake.github.label: task:x is already the label of a"
+    );
+
+    // A blank label, or an unknown intake, is refused at parse.
+    let err = Policy::from_yaml(&text("d", " ")).unwrap_err();
+    assert!(
+        err.contains("intake.github.label: must not be empty"),
+        "{err}"
+    );
+    let err = Policy::from_yaml(&text("d", "x").replace("github:", "gitlab:")).unwrap_err();
+    assert!(err.contains("gitlab"), "{err}");
 }

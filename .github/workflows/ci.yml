@@ -22,14 +22,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
-  # The TypeScript reference worker. Its end-to-end tests drive a real
-  # `board serve`, so the job builds the board first. No model is called:
-  # the live test runs only with MAGENT_LIVE=1, never here.
+  # The TypeScript packages: the reference worker and the GitHub intake.
+  # Their end-to-end tests drive a real `board serve`, so the job builds the
+  # board first. No model or GitHub API is called: the live tests run only
+  # with MAGENT_LIVE=1, never here.
   node:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [workers/release-notes-agent, connectors/github-intake]
     defaults:
       run:
-        working-directory: workers/release-notes-agent
+        working-directory: ${{ matrix.package }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -40,7 +45,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: workers/release-notes-agent/package-lock.json
+          cache-dependency-path: ${{ matrix.package }}/package-lock.json
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npx eslint .

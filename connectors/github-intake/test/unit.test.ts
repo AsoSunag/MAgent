@@ -1,0 +1,176 @@
+import { describe, expect, it } from "vitest";
+
+import { ConfigError, DEFAULT_POLL_SECONDS, loadConfig } from "../src/config.js";
+import type { Issue } from "../src/github.js";
+import { splitRepo } from "../src/github.js";
+import {
+  formFields,
+  idempotencyKey,
+  issueInputs,
+  labelMap,
+  marker,
+  stableJson,
+  wanted,
+  yamlBlock,
+} from "../src/mapping.js";
+import type { PolicyInfo } from "../src/schemas.js";
+
+const RUN: PolicyInfo = {
+  task_type: "release-notes.run",
+  autonomy: "L4",
+  intake: { github: { label: "task:release-notes" } },
+  input_schema: {
+    type: "object",
+    properties: {
+      range: { type: "string" },
+      languages: { type: "array" },
+      count: { type: "integer" },
+      draft: { type: "boolean" },
+      description: { type: "string" },
+    },
+  },
+};
+const OTHER: PolicyInfo = { ...RUN, task_type: "other", intake: { github: { label: "task:other" } } };
+const PLAIN: PolicyInfo = { ...RUN, task_type: "plain", intake: {} };
+
+function issue(fields: Partial<Issue>): Issue {
+  return {
+    number: 7,
+    title: "Notes",
+    body: "",
+    state: "open",
+    labels: ["task:release-notes"],
+    author: "gautier",
+    updatedAt: "2026-12-10T09:00:00Z",
+    url: "https://github.com/o/r/issues/7",
+    ...fields,
+  };
+}
+
+describe("mapping", () => {
+  const labels = labelMap([RUN, OTHER, PLAIN]);
+
+  it("maps each intake label to its type", () => {
+    expect([...labels.keys()]).toEqual(["task:release-notes", "task:other"]);
+  });
+
+  it("wants a task for an open issue with one intake label, none otherwise", () => {
+    expect(wanted(issue({}), labels)).toMatchObject({ kind: "task", policy: RUN, title: "Notes" });
+    expect(wanted(issue({ state: "closed" }), labels)).toEqual({ kind: "none", reason: "issue closed" });
+    expect(wanted(issue({ labels: ["bug"] }), labels)).toEqual({
+      kind: "none",
+      reason: "intake label removed",
+    });
+    expect(wanted(issue({ labels: ["task:release-notes", "task:other"] }), labels)).toMatchObject({
+      kind: "none",
+      reason: expect.stringContaining("more than one intake label") as unknown,
+    });
+  });
+
+  it("reads issue form fields in snake case, skipping empty answers", () => {
+    const body = "Intro\n\n### Range\n\nv1..v2\n\n### Release languages\r\n\r\nen\r\n\n### Notes\n\n_No response_\n";
+    expect(Object.fromEntries(formFields(body))).toEqual({ range: "v1..v2", release_languages: "en" });
+  });
+
+  it("reads the first YAML block only when it is a mapping", () => {
+    expect(yamlBlock("x\n```yaml\na: 1\nb: [x]\n```\n```yml\na: 2\n```")).toEqual({ a: 1, b: ["x"] });
+    expect(yamlBlock("```yaml\n- a\n```")).toEqual({});
+    expect(yamlBlock("```yaml\n: : :\n  bad\n```")).toEqual({});
+    expect(yamlBlock("```yaml\na: &x 1\nb: *x\n```")).toEqual({});
+    // An unknown tag is read as the plain string it tags, never run.
+    expect(yamlBlock("```yaml\na: !!js/function 'x'\n```")).toEqual({ a: "x" });
+    expect(yamlBlock("no block")).toEqual({});
+  });
+
+  it("keeps declared keys only, coerces form answers, and puts the body in description", () => {
+    const body = [
+      "### Range", "", "v1.0..v1.1", "",
+      "### Languages", "", "en, de fr", "",
+      "### Count", "", "3", "",
+      "### Draft", "", "true", "",
+      "### Autonomy", "", "L4", "",
+      "```yaml", "range: v1.0..v1.2", "type: sign-off", "description: mine", "```",
+    ].join("\n");
+    expect(issueInputs(body, RUN)).toEqual({
+      range: "v1.0..v1.2",
+      languages: ["en", "de", "fr"],
+      count: 3,
+      draft: true,
+      description: body,
+    });
+    expect(issueInputs("  ", RUN)).toEqual({});
+    const noDescription = { ...RUN, input_schema: { properties: { range: { type: "string" } } } };
+    expect(issueInputs("```yaml\nrange: a\n```", noDescription)).toEqual({ range: "a" });
+  });
+
+  it("keys a re-created task by how many the issue already has", () => {
+    expect(idempotencyKey("o/r", 12, 0)).toBe("github:o/r#12");
+    expect(idempotencyKey("o/r", 12, 1)).toBe("github:o/r#12~2");
+    expect(idempotencyKey("o/r", 12, 2)).toBe("github:o/r#12~3");
+  });
+
+  it("compares inputs by value and tags comments by content", () => {
+    expect(stableJson({ b: 1, a: { d: 2, c: [1] } })).toBe(stableJson({ a: { c: [1], d: 2 }, b: 1 }));
+    expect(marker("edit", "t", { a: 1 })).toMatch(/^\[github-intake edit:[0-9a-f]{12}\]$/);
+    expect(marker("edit", "t", { a: 1 })).toBe(marker("edit", "t", { a: 1 }));
+    expect(marker("edit", "t", { a: 1 })).not.toBe(marker("edit", "t", { a: 2 }));
+  });
+});
+
+describe("config", () => {
+  const env = {
+    BOARD_URL: "http://127.0.0.1:7700",
+    BOARD_TOKEN: "mgt_x",
+    GITHUB_REPO: "AsoSunag/MAgent",
+    GITHUB_APP_ID: "123",
+    GITHUB_APP_PRIVATE_KEY: "-----BEGIN KEY-----\\nabc\\n-----END KEY-----",
+  };
+
+  it("loads with defaults and turns escaped newlines in the key into real ones", () => {
+    const config = loadConfig(env, [], "/work");
+    expect(config).toMatchObject({
+      repo: "AsoSunag/MAgent",
+      appId: "123",
+      privateKey: "-----BEGIN KEY-----\nabc\n-----END KEY-----",
+      statePath: "/work/.github-intake-state.json",
+      pollSeconds: DEFAULT_POLL_SECONDS,
+      once: false,
+    });
+    expect(config.installationId).toBeUndefined();
+  });
+
+  it("takes options and optional settings", () => {
+    const config = loadConfig(
+      { ...env, GITHUB_INSTALLATION_ID: "42", GITHUB_BOT_LOGIN: "x[bot]", INTAKE_STATE: "s.json" },
+      ["--once", "--poll-seconds", "60"],
+      "/work",
+    );
+    expect(config).toMatchObject({
+      installationId: 42,
+      botLogin: "x[bot]",
+      statePath: "/work/s.json",
+      once: true,
+      pollSeconds: 60,
+    });
+  });
+
+  it("refuses missing or malformed settings", () => {
+    for (const [patch, argv, message] of [
+      [{ BOARD_TOKEN: "" }, [], "BOARD_TOKEN is not set"],
+      [{ BOARD_URL: "nope" }, [], "BOARD_URL is not a URL"],
+      [{ GITHUB_REPO: "just-a-name" }, [], "owner/repo"],
+      [{ GITHUB_APP_PRIVATE_KEY: undefined }, [], "GITHUB_APP_PRIVATE_KEY"],
+      [{ GITHUB_INSTALLATION_ID: "x" }, [], "GITHUB_INSTALLATION_ID"],
+      [{}, ["--poll-seconds", "1"], "--poll-seconds"],
+      [{}, ["--webhook"], "unknown argument"],
+    ] as const) {
+      expect(() => loadConfig({ ...env, ...patch }, argv, "/work")).toThrow(ConfigError);
+      expect(() => loadConfig({ ...env, ...patch }, argv, "/work")).toThrow(message);
+    }
+  });
+
+  it("splits owner/repo", () => {
+    expect(splitRepo("AsoSunag/MAgent")).toEqual(["AsoSunag", "MAgent"]);
+    expect(() => splitRepo("a/b/c")).toThrow();
+  });
+});

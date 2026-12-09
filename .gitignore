@@ -17,3 +17,6 @@
 # The TypeScript workers.
 node_modules/
 workers/*/dist/
+connectors/*/dist/
+# The GitHub intake's poll cursor (INTAKE_STATE).
+.github-intake-state.json

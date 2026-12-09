@@ -25,6 +25,7 @@
 //! | `GET /leases/{id}/transcripts`  | the claim's uploads, for its holder     |
 //! | `GET /tasks/{id}/transcripts`   | the transcripts attached to a task, for its readers |
 //! | `GET /transcripts/{id}`         | one attached transcript, as JSON lines, for its readers |
+//! | `GET /policies`              | each task type's autonomy, intake and input schema |
 //! | `POST /workers`              | register a worker; 201 with its token     |
 //! | `GET /workers`               | every worker                              |
 //! | `GET /workers/{id}`          | one worker, with its events               |
@@ -66,9 +67,10 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use magent_core::{
-    ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask, NewWorker, Rejection,
-    Task, TaskId, TaskPatch, TaskState, TranscriptId, Worker, WorkerId,
+    Autonomy, ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask, NewWorker,
+    Rejection, Task, TaskId, TaskPatch, TaskState, TranscriptId, Worker, WorkerId,
 };
+use magent_policy::IntakeRule;
 use magent_store::{StoreError, StoredTranscript};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -111,6 +113,7 @@ pub fn router(app: App) -> Router {
         )
         .route("/tasks/{id}/transcripts", get(task_transcripts))
         .route("/transcripts/{id}", get(download_transcript))
+        .route("/policies", get(list_policies))
         .route("/workers", get(list_workers).post(register_worker))
         .route("/workers/{id}", get(show_worker))
         .route("/workers/{id}/disable", post(disable_worker))
@@ -934,6 +937,37 @@ async fn download_transcript(
 }
 
 // ---- registry ----------------------------------------------------------------
+
+/// One task type as a client sees it: enough for a connector to map
+/// outside work onto it (week 3, T4.2). Read-only; who may create, claim or
+/// approve stays on the board.
+/// One task type as a client sees it: enough for a connector to map
+/// outside work onto it (week 3, T4.2). Who may create, claim or approve
+/// stays on the board.
+#[derive(Serialize)]
+struct PolicyBody {
+    task_type: String,
+    autonomy: Autonomy,
+    intake: IntakeRule,
+    input_schema: Value,
+}
+
+/// Every task type, in name order, for any valid token.
+async fn list_policies(State(state): State<ApiState>, Caller(_): Caller) -> Json<Vec<PolicyBody>> {
+    let policies = state.app.policies();
+    Json(
+        policies
+            .task_types()
+            .filter_map(|t| policies.get(t))
+            .map(|p| PolicyBody {
+                task_type: p.task_type().to_owned(),
+                autonomy: p.autonomy(),
+                intake: p.intake().clone(),
+                input_schema: p.input_schema().source().clone(),
+            })
+            .collect(),
+    )
+}
 
 fn worker_id(raw: &str) -> WorkerId {
     WorkerId::from(raw)

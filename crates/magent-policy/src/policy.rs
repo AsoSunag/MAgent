@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use magent_core::{ActorKind, Autonomy, SpawnLimits, TypePolicy, WorkerId};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The longest claim a policy may set, one day. A worker that needs longer
@@ -24,6 +24,25 @@ pub struct Policy {
     spawn: Option<SpawnRule>,
     review: ReviewRule,
     transcripts: TranscriptsRule,
+    intake: IntakeRule,
+}
+
+/// Where outside work comes in as tasks of the type (week 3, D10). The
+/// connectors read it from `GET /policies`; the board itself only checks
+/// that no two types claim the same label.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntakeRule {
+    /// GitHub issues carrying this label become tasks of the type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GithubIntake>,
+}
+
+/// The GitHub intake for one type: a label.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubIntake {
+    pub label: String,
 }
 
 /// How often a person reviews an L3 result (week 3, T2.3): the first result
@@ -252,6 +271,8 @@ struct PolicyFile {
     review: Option<ReviewRule>,
     #[serde(default)]
     transcripts: TranscriptsRule,
+    #[serde(default)]
+    intake: IntakeRule,
 }
 
 impl Policy {
@@ -371,6 +392,11 @@ impl Policy {
                 );
             }
         }
+        if let Some(github) = &file.intake.github
+            && github.label.trim().is_empty()
+        {
+            return Err("intake.github.label: must not be empty".to_owned());
+        }
         let input_schema =
             Schema::compile(file.input_schema).map_err(|e| format!("input_schema: {e}"))?;
         let output_schema = file
@@ -390,6 +416,7 @@ impl Policy {
             spawn: file.spawn,
             review: file.review.unwrap_or_default(),
             transcripts: file.transcripts,
+            intake: file.intake,
         })
     }
 
@@ -438,6 +465,11 @@ impl Policy {
     /// Transcript retention and readers.
     pub fn transcripts(&self) -> &TranscriptsRule {
         &self.transcripts
+    }
+
+    /// Where outside work comes in as tasks of the type.
+    pub fn intake(&self) -> &IntakeRule {
+        &self.intake
     }
 
     /// The values `magent_core::decide` takes from the policy.
@@ -542,6 +574,25 @@ impl PolicySet {
                     file: defined_in[task_type].clone(),
                     reason,
                 });
+            }
+        }
+        // One GitHub label maps to one type, or an issue would start two.
+        let mut labels: BTreeMap<&str, &str> = BTreeMap::new();
+        for (task_type, policy) in &set.policies {
+            let Some(github) = &policy.intake().github else {
+                continue;
+            };
+            match labels.get(github.label.as_str()) {
+                Some(first) => errors.push(PolicyError {
+                    file: defined_in[task_type].clone(),
+                    reason: format!(
+                        "intake.github.label: {} is already the label of {first}",
+                        github.label
+                    ),
+                }),
+                None => {
+                    labels.insert(&github.label, task_type);
+                }
             }
         }
         if errors.is_empty() {
