@@ -54,8 +54,10 @@ services:
       BOARD_URL: http://board:7700
     volumes:
       - board-data:/var/lib/magent
-      # This clone, read-only: the range's tags and merged PRs are read here.
-      - .:/repo:ro
+      # This clone's git history, read-only: the range's tags and merged PRs
+      # are read here. Only .git, not the working tree, so .env and its API
+      # key are out of reach of the drafter's Read and Grep tools.
+      - ./.git:/repo/.git:ro
       # The workers' tokens and logs, kept between runs.
       - demo-state:/magent/.magent
 
