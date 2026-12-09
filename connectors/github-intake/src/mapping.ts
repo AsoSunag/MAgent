@@ -1,5 +1,5 @@
 // From an issue to the task it asks for: which type (by label), what title
-// and inputs. Pure: no I/O, so the poller and Day 5's webhook share it.
+// and inputs. Pure: no I/O, so the poller and the webhook share it.
 //
 // The issue's text is untrusted. It reaches the task in two ways only: the
 // whole body as `inputs.description`, which the policy marks as untrusted

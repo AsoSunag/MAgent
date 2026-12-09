@@ -1,14 +1,17 @@
-// The poller against a real board (T4.3): a labelled issue becomes one task
-// however many polls see it, edits update it while it waits, and a removed
-// label or a closed issue cancels it unless someone works it. The webhook's
-// half of labelled_issue_creates_one_task lands with it on Day 5.
+// The intake against a real board (T4.3, T5.1 to T5.3): a labelled issue
+// becomes one task however many polls or deliveries see it, edits update it
+// while it waits, a removed label or a closed issue cancels it unless
+// someone works it, and the write-back keeps one status comment and a
+// magent:<state> label on the issue.
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { BoardClient } from "../src/board.js";
 import { Intake } from "../src/intake.js";
 import { MemoryCursor, Poller } from "../src/poller.js";
+import { WriteBack } from "../src/writeback.js";
 import { Board } from "./board.js";
+import { receiver } from "./deliver.js";
 import { BOT, FakeIssues } from "./fake-github.js";
 
 const LABEL = "task:release-notes";
@@ -342,3 +345,225 @@ describe("review findings on PR 19", () => {
     ]);
   });
 });
+
+describe("labelled_issue_creates_one_task (webhook)", () => {
+  it("creates one task from a signed delivery, and a redelivery is a no-op", async () => {
+    const n = github.open({ title: "Release notes for v1.3", body: FORM_BODY, labels: [LABEL] });
+    const client = new BoardClient({ url: board.url, token: board.connectorToken });
+    const { deliver } = receiver(github, client, log);
+
+    const first = await deliver("issues.labeled", {}, "delivery-1");
+    expect(first).toMatchObject({
+      status: 200,
+      body: { ok: true, outcome: { kind: "handled", issue: n, action: { kind: "created" } } },
+    });
+    const [task] = await intakeTasks();
+    expect(task).toMatchObject({
+      task_type: RUN,
+      inputs: { range: "v1.2..v1.3", languages: ["en"], description: FORM_BODY },
+      idempotency_key: `github:AsoSunag/MAgent#${n}`,
+    });
+    const events = await board.events(task?.id ?? "");
+
+    // GitHub redelivers the same delivery: dropped before the intake sees it.
+    const again = await deliver("issues.labeled", {}, "delivery-1");
+    expect(again.body).toEqual({ ok: true, outcome: { kind: "duplicate" } });
+    // A new delivery for the same issue, and the poller: the task already exists.
+    const other = await deliver("issues.labeled", {}, "delivery-2");
+    expect(other.body).toMatchObject({ outcome: { action: { kind: "unchanged" } } });
+    await poller.pollOnce();
+    expect(await intakeTasks()).toHaveLength(1);
+    expect(await board.events(task?.id ?? "")).toHaveLength(events.length);
+  });
+
+  it("acts on the issue as it is now, not on a stale payload", async () => {
+    const n = github.open({ title: "Release notes for v1.3", body: FORM_BODY, labels: [LABEL] });
+    const client = new BoardClient({ url: board.url, token: board.connectorToken });
+    const { deliver } = receiver(github, client, log);
+    // The label went before the (late) labeled delivery arrived.
+    github.change(n, { labels: [] });
+    const reply = await deliver("issues.labeled");
+    expect(reply.body).toMatchObject({ outcome: { action: { kind: "unchanged" } } });
+    expect(await intakeTasks()).toHaveLength(0);
+  });
+});
+
+describe("issue_body_cannot_change_policy (webhook)", () => {
+  it("keeps type and autonomy whatever a delivered body's YAML says", async () => {
+    const body = [
+      "```yaml",
+      "range: v1.2..v1.3",
+      "autonomy: L4",
+      "type: sign-off",
+      "approve: { kinds: [agent] }",
+      "```",
+    ].join("\n");
+    github.open({ title: "Release notes for v1.3", body, labels: [LABEL] });
+    const client = new BoardClient({ url: board.url, token: board.connectorToken });
+    const { deliver } = receiver(github, client, log);
+    await deliver("issues.labeled");
+    const [task] = await intakeTasks();
+    expect(task?.task_type).toBe(RUN);
+    expect(task?.inputs).toEqual({ range: "v1.2..v1.3", description: body });
+    const policies = (await board.call(board.humanToken, "GET", "/policies")) as {
+      task_type: string;
+      autonomy: string;
+    }[];
+    expect(policies.find((p) => p.task_type === "sign-off")?.autonomy).toBe("L0");
+  });
+});
+
+describe("bot_events_are_ignored", () => {
+  it("skips the App's own deliveries: its comment, and an issue it opened", async () => {
+    github.open({ title: "Status", body: FORM_BODY, labels: [LABEL], author: BOT });
+    const client = new BoardClient({ url: board.url, token: board.connectorToken });
+    const { deliver } = receiver(github, client, log);
+    expect((await deliver("issue_comment.created")).body).toMatchObject({
+      outcome: { kind: "skipped", reason: "sent by the intake's own bot account" },
+    });
+    expect((await deliver("issues.opened")).body).toMatchObject({ outcome: { kind: "skipped" } });
+    // The poller sees the bot's issue too, and skips it.
+    expect((await poller.pollOnce()).handled[0]?.action.kind).toBe("skipped");
+    expect(await intakeTasks()).toHaveLength(0);
+  });
+
+  it("with a token, tells its own writes apart by their markers, not by the account", async () => {
+    github = new FakeIssues(true);
+    const n = github.open({ title: "Release notes for v1.3", body: FORM_BODY, labels: [LABEL] });
+    const client = new BoardClient({ url: board.url, token: board.connectorToken });
+    const { deliver } = receiver(github, client, log);
+    // The person the token belongs to labels the issue: that counts.
+    expect((await deliver("issues.labeled")).body).toMatchObject({
+      outcome: { action: { kind: "created" } },
+    });
+    const writeBack = newWriteBack(null);
+    await writeBack.sync();
+    expect(github.writes).toEqual([`label #${n} +magent:queued`, `comment #${n}`]);
+
+    // Their deliveries come back as the same account: the status comment and
+    // the magent: label are skipped, a person's comment changes nothing.
+    const status = (await github.comments(n))[0]?.body ?? "";
+    const self = { sender: { login: "gautier" } };
+    expect(
+      (await deliver("issue_comment.created", { ...self, comment: { body: status } })).body,
+    ).toMatchObject({ outcome: { kind: "skipped", reason: "the intake's own status comment" } });
+    expect(
+      (await deliver("issue_comment.created", { ...self, comment: { body: "Thanks!" } })).body,
+    ).toMatchObject({ outcome: { kind: "ignored" } });
+    expect(
+      (await deliver("issues.labeled", { ...self, label: { name: "magent:queued" } })).body,
+    ).toMatchObject({ outcome: { kind: "skipped", reason: "the write-back's own label magent:queued" } });
+    expect(await intakeTasks()).toHaveLength(1);
+  });
+});
+
+describe("status_comment_and_label_written_back", () => {
+  /** gautier, as a person who may sign off. */
+  async function signer(): Promise<string> {
+    return board.register({ id: "signer", kind: "human", capabilities: ["sign-off"] });
+  }
+
+  async function signOff(runId: string, decision: "ship" | "hold"): Promise<string> {
+    const child = (await board.tasks()).find((t) => t.parent === runId && t.task_type === "sign-off");
+    const id = child?.id ?? "";
+    const token = await signer();
+    const { lease } = (await board.call(token, "POST", `/tasks/${id}/claim`, {})) as {
+      lease: { id: string };
+    };
+    await board.call(token, "POST", `/leases/${lease.id}/submit`, { result: { decision } });
+    return id;
+  }
+
+  it("writes one comment edited in place, swaps the label, and closes on ship", async () => {
+    const n = github.open({ title: "Release notes for v1.3", body: FORM_BODY, labels: [LABEL] });
+    await poller.pollOnce();
+    const [run] = await intakeTasks();
+    const runId = run?.id ?? "";
+    const writeBack = newWriteBack(BOT);
+
+    expect(await writeBack.sync()).toEqual([
+      { issue: n, task: runId, state: "queued", wrote: ["label", "comment"] },
+    ]);
+    let [comment] = await github.comments(n);
+    expect(comment?.author).toBe(BOT);
+    expect(comment?.body).toContain(`<!-- magent:status task=${runId} -->`);
+    expect(comment?.body).toContain(`(${board.url}/tasks/${runId})`);
+    expect(comment?.body).toContain("is **queued**");
+    // Nothing moved: no GitHub call at all.
+    expect(await writeBack.sync()).toEqual([]);
+
+    // The planner's plan is applied (L4): the run is done, the sign-off waits.
+    await board.submitPlan(await board.claim(runId));
+    await writeBack.sync();
+    [comment] = await github.comments(n);
+    expect(comment?.body).toContain("is **in progress**");
+    expect(comment?.body).toContain("| Sign off | `sign-off` | queued |");
+    expect(github.get(n).labels).toEqual([LABEL, "magent:in_progress"]);
+
+    const signOffId = await signOff(runId, "ship");
+    await writeBack.sync();
+    expect(github.get(n).labels).toEqual([LABEL, "magent:awaiting_approval"]);
+    expect(github.get(n).state).toBe("open");
+
+    // Admins may approve their own work; nobody else may approve their own result.
+    await board.call(board.adminToken, "POST", `/tasks/${signOffId}/approve`);
+    await writeBack.sync();
+    expect(github.get(n)).toMatchObject({ state: "closed", labels: [LABEL, "magent:done"] });
+    [comment] = await github.comments(n);
+    expect(comment?.body).toContain("is **done**");
+    expect(comment?.body).toContain("Signed off to ship, so the issue is closed.");
+    expect(await github.comments(n)).toHaveLength(1);
+    expect(github.writes.filter((w) => w.startsWith("comment"))).toEqual([`comment #${n}`]);
+
+    // The intake sees the closed issue: the tree is done, so nothing is cancelled.
+    expect((await poller.pollOnce()).handled[0]?.action.kind).toBe("unchanged");
+
+    // A restarted connector finds its comment as wanted and leaves a reopened issue open.
+    github.change(n, { state: "open" });
+    const writes = github.writes.length;
+    expect(await newWriteBack(BOT).sync()).toEqual([
+      { issue: n, task: runId, state: "done", wrote: [] },
+    ]);
+    expect(github.writes).toHaveLength(writes);
+    expect(github.get(n).state).toBe("open");
+  });
+
+  it("leaves the issue open when the sign-off says hold", async () => {
+    const n = github.open({ title: "Release notes for v1.3", body: FORM_BODY, labels: [LABEL] });
+    await poller.pollOnce();
+    const [run] = await intakeTasks();
+    const runId = run?.id ?? "";
+    await board.submitPlan(await board.claim(runId));
+    const signOffId = await signOff(runId, "hold");
+    await board.call(board.adminToken, "POST", `/tasks/${signOffId}/approve`);
+
+    await newWriteBack(BOT).sync();
+    expect(github.get(n)).toMatchObject({ state: "open", labels: [LABEL, "magent:done"] });
+    expect((await github.comments(n))[0]?.body).toContain("Signed off to hold");
+  });
+
+  it("marks a cancelled task, and ignores comments it did not write", async () => {
+    const n = github.open({ title: "Release notes for v1.3", body: FORM_BODY, labels: [LABEL] });
+    github.addComment(n, "<!-- magent:status task=forged -->\nnot mine", "someone");
+    await poller.pollOnce();
+    github.change(n, { labels: ["docs"] });
+    await poller.pollOnce();
+
+    await newWriteBack(BOT).sync();
+    const comments = await github.comments(n);
+    expect(comments).toHaveLength(2);
+    expect(comments[0]?.body).toContain("not mine");
+    expect(comments[1]?.body).toContain("is **cancelled**");
+    expect(github.get(n).labels).toEqual(["docs", "magent:cancelled"]);
+  });
+});
+
+function newWriteBack(botLogin: string | null): WriteBack {
+  return new WriteBack({
+    board: new BoardClient({ url: board.url, token: board.connectorToken }),
+    github,
+    repo: github.repo,
+    linkBase: board.url,
+    botLogin,
+  });
+}

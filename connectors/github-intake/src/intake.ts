@@ -3,7 +3,7 @@
 // is safe to repeat: the create has an idempotency key, the update and the
 // cancel happen only when the task differs from the issue, and a comment
 // carries a marker the intake looks for before writing it again. The poller
-// (and Day 5's webhook) may therefore see the same issue any number of
+// and the webhook may therefore see the same issue any number of
 // times.
 
 import { BoardError, type BoardClient } from "./board.js";
@@ -33,8 +33,8 @@ export interface IntakeOptions {
   board: BoardClient;
   /** `owner/repo`. */
   repo: string;
-  /** The App's own account: issues it opened are skipped. */
-  botLogin: string;
+  /** The App's own account, whose issues are skipped; null with a token. */
+  botLogin: string | null;
   log?: (line: string) => void;
 }
 
@@ -61,7 +61,7 @@ function wouldCancel(task: Task, tasks: Map<string, Task>): boolean {
 export class Intake {
   private readonly board: BoardClient;
   private readonly repo: string;
-  private readonly botLogin: string;
+  private readonly botLogin: string | null;
   private readonly log: (line: string) => void;
   private labels = new Map<string, PolicyInfo>();
   /** Every task on the board, by id, as of the last refresh and the intake's own commands. */
@@ -104,7 +104,7 @@ export class Intake {
   }
 
   private async act(issue: Issue): Promise<Action> {
-    if (issue.author !== null && issue.author === this.botLogin) {
+    if (this.botLogin !== null && issue.author === this.botLogin) {
       return { kind: "skipped", reason: "opened by the intake's own bot account" };
     }
     const want = wanted(issue, this.labels);

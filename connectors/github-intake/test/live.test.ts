@@ -2,15 +2,16 @@
 //
 //   MAGENT_LIVE=1 npm test -- live
 //
-// It needs the GitHub App's settings (GITHUB_REPO, GITHUB_APP_ID and
+// It needs GITHUB_REPO and a way in (GITHUB_TOKEN, or GITHUB_APP_ID and
 // GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_FILE) and the board
-// binary. It reads issues only; the tasks go to a throwaway board.
+// binary. It reads issues only; the tasks go to a throwaway board, and the
+// write-back is not run.
 
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 import { BoardClient } from "../src/board.js";
 import { loadConfig } from "../src/config.js";
-import { GitHubAppSource } from "../src/github.js";
+import { GitHubRepo } from "../src/github.js";
 import { Intake } from "../src/intake.js";
 import { MemoryCursor, Poller } from "../src/poller.js";
 import { Board } from "./board.js";
@@ -26,20 +27,17 @@ afterAll(async () => {
   await board?.stop();
 });
 
-it.runIf(live)("polls the repository's issues as the GitHub App", async () => {
+it.runIf(live)("polls the repository's issues", async () => {
   if (board === undefined) throw new Error("no board");
   const config = loadConfig(
     { ...process.env, BOARD_URL: board.url, BOARD_TOKEN: board.connectorToken },
     [],
     process.cwd(),
   );
-  const source = new GitHubAppSource(config.repo, {
-    appId: config.appId,
-    privateKey: config.privateKey,
-    ...(config.installationId === undefined ? {} : { installationId: config.installationId }),
-  });
+  const source = new GitHubRepo(config.repo, { auth: config.auth });
   const botLogin = await source.botLogin();
-  expect(botLogin).toMatch(/\[bot\]$/);
+  if (config.auth.kind === "app") expect(botLogin).toMatch(/\[bot\]$/);
+  else expect(botLogin).toBeNull();
   const client = new BoardClient({ url: board.url, token: board.connectorToken });
   const intake = new Intake({ board: client, repo: config.repo, botLogin, log: console.error });
   const cursor = new MemoryCursor();
