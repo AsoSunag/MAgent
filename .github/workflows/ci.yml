@@ -164,8 +164,9 @@ jobs:
           echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
           mkdir -p "$HOME/.local/bin" && tar -xzf /tmp/gitleaks.tar.gz -C "$HOME/.local/bin" gitleaks
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      # A list that matches nothing, so the terms scan's code path runs too.
-      - run: echo zz-publish-gate-no-such-term > "$RUNNER_TEMP/terms.txt" && scripts/publish-gate.sh "$RUNNER_TEMP/terms.txt"
+      # A list that matches nothing (a fresh UUID, so not even this file), so
+      # the terms scan's code path runs too.
+      - run: cat /proc/sys/kernel/random/uuid > "$RUNNER_TEMP/terms.txt" && scripts/publish-gate.sh "$RUNNER_TEMP/terms.txt"
 
   publish-gate-ps51:
     runs-on: windows-latest
@@ -188,8 +189,9 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP 'gitleaks'
           Expand-Archive $zip -DestinationPath $dir
           Add-Content -Path $env:GITHUB_PATH -Value $dir
-      # A list that matches nothing, so the terms scan's code path runs too.
+      # A list that matches nothing (a fresh GUID, so not even this file), so
+      # the terms scan's code path runs too.
       - run: |
           $terms = Join-Path $env:RUNNER_TEMP 'terms.txt'
-          Set-Content -Path $terms -Value 'zz-publish-gate-no-such-term' -Encoding ASCII
+          Set-Content -Path $terms -Value ([guid]::NewGuid().ToString()) -Encoding ASCII
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\publish-gate.ps1 -Terms $terms; if ($LASTEXITCODE) { exit $LASTEXITCODE }
