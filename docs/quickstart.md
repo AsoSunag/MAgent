@@ -49,7 +49,7 @@ docker compose run --rm demo --yes                  # fake models only: approve 
 docker compose run --rm demo --help
 ```
 
-The range's tags must exist in the clone (`git tag` lists them). The demo reads the clone's git history read-only (only `.git`, mounted at `/repo/.git`, so your `.env` is not visible to it), so a tag you add with `git tag v0.4 <commit>` is seen at once.
+The range's tags must exist in the clone (`git tag` lists them). The demo reads the clone's git history read-only (only `.git`, mounted at `/clone/.git` outside the drafter's working directory, so neither your `.env` nor `.git/config` is visible to it), so a tag you add with `git tag v0.4 <commit>` is seen at once.
 
 ## Look around, and clean up
 
