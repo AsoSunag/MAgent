@@ -19,7 +19,7 @@ intake:
 | The issue is edited | `task.update` (title, inputs) while the task is blocked or queued; once it is claimed, one comment saying the edit was not applied |
 | The label is removed, or the issue is closed | `task.cancel` while the task is blocked or queued, or done with open children (they are cancelled with it); otherwise one comment |
 | The label is added again after the intake cancelled the task | a new task, keyed `...#<number>~2` (then `~3`) |
-| Someone cancelled the task on the board | nothing: the issue starts no new task, whatever happens to it next |
+| Anything other than the intake cancelled the task (a person, a pipeline, the system) | nothing: the issue starts no new task, whatever happens to it next |
 | The label changes to another type's | the old task is retired as above, and a task of the new type is created unless the old one is still being worked |
 | The issue was opened by the App's bot account | nothing |
 | The issue has two intake labels | treated as no intake label |

@@ -66,6 +66,8 @@ export class Intake {
   private labels = new Map<string, PolicyInfo>();
   /** Every task on the board, by id, as of the last refresh and the intake's own commands. */
   private tasks = new Map<string, Task>();
+  /** Whose cancel ended each cancelled task, by id; a cancel is final, so it never goes stale. */
+  private cancels = new Map<string, boolean>();
 
   constructor(options: IntakeOptions) {
     this.board = options.board;
@@ -115,10 +117,10 @@ export class Intake {
       return this.retire(issue, live, want.reason);
     }
 
-    // A task someone cancelled on the board stays cancelled: only a cancel
+    // A task cancelled by anyone but the intake stays cancelled: only a cancel
     // the intake made itself (the label went, the issue closed) lets the
     // issue start a new task. Otherwise the next poll, which sees the
-    // newest issue again, would undo a person's cancel.
+    // newest issue again, would undo that cancel.
     if (last !== undefined && live === undefined && !(await this.cancelledByIntake(last))) {
       return { kind: "unchanged", task: last.id };
     }
@@ -229,18 +231,25 @@ export class Intake {
     );
   }
 
-  /** Whether the task's cancel was the intake's own, not a person's on the board. */
+  /**
+   * Whether the task's cancel was the intake's own, not anyone else's (a
+   * person, a pipeline, the system). Cached per task: a cancelled task
+   * stays cancelled, so the answer cannot change.
+   */
   private async cancelledByIntake(task: Task): Promise<boolean> {
+    const known = this.cancels.get(task.id);
+    if (known !== undefined) return known;
     const cancel = (await this.board.events(task.id))
       .filter((e) => e.kind.type === "task_cancelled")
       .at(-1);
     if (cancel === undefined) return false;
     const reason = cancel.kind.reason;
-    return (
+    const own =
       cancel.actor?.kind === "connector" &&
       typeof reason === "string" &&
-      reason.startsWith(CANCEL_PREFIX)
-    );
+      reason.startsWith(CANCEL_PREFIX);
+    this.cancels.set(task.id, own);
+    return own;
   }
 
   /** Comment unless a comment with the same marker is already on the task. */
