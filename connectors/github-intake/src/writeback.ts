@@ -79,8 +79,8 @@ export interface StatusInput {
   children: readonly Task[];
   /** Each done sign-off's decision, by task id. */
   decisions: ReadonlyMap<string, Decision>;
-  /** The task's link, such as `http://127.0.0.1:7700/tasks/<id>`. */
-  link: string;
+  /** The task's page on a board others can reach; absent, the comment names the id only. */
+  link?: string;
 }
 
 export function status({ run, children, decisions, link }: StatusInput): Status {
@@ -93,9 +93,10 @@ export function status({ run, children, decisions, link }: StatusInput): Status 
     signed.length === signOffs.length &&
     signed.every((d) => d === "ship");
 
+  const id = link === undefined ? `\`${run.id}\`` : `[\`${run.id}\`](${link})`;
   const lines = [
     `${STATUS_MARKER} task=${run.id} -->`,
-    `**MAgent** task [\`${run.id}\`](${link}) (\`${run.task_type}\`) is **${words(state)}**.`,
+    `**MAgent** task ${id} (\`${run.task_type}\`) is **${words(state)}**.`,
   ];
   if (children.length > 0) {
     lines.push("", "| Step | Type | State |", "|---|---|---|");
@@ -114,6 +115,34 @@ export function status({ run, children, decisions, link }: StatusInput): Status 
     "_Kept up to date by the MAgent GitHub intake; edits to this comment are overwritten at the next update._",
   );
   return { state, label: `${LABEL_PREFIX}${state}`, body: lines.join("\n"), close };
+}
+
+/**
+ * The task's page under `base`, or undefined when there is no base or it is
+ * a loopback address: a link to 127.0.0.1 on an issue opens on the reader's
+ * own machine, not the board's.
+ */
+export function taskLink(base: string | undefined, id: string): string | undefined {
+  if (base === undefined || isLoopback(base)) return undefined;
+  return `${base.replace(/\/+$/, "")}/tasks/${encodeURIComponent(id)}`;
+}
+
+/** Whether `url` names this machine: localhost, 127.0.0.0/8, ::1 or 0.0.0.0. */
+export function isLoopback(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    /^127(\.\d{1,3}){3}$/.test(host) ||
+    host === "[::1]" ||
+    host === "0.0.0.0" ||
+    host === "[::]"
+  );
 }
 
 function words(state: TaskState): string {
@@ -149,8 +178,12 @@ export interface WriteBackOptions {
   github: IssueWriter;
   /** `owner/repo`. */
   repo: string;
-  /** The base of task links in the comment. */
-  linkBase: string;
+  /**
+   * The base of task links in the comment (BOARD_PUBLIC_URL). Absent, or a
+   * loopback address nobody else can open, the comment names the task id
+   * and carries no link.
+   */
+  linkBase?: string;
   /**
    * The account the connector writes as (the token's user, or the App's
    * bot): only a comment by it is taken as the status comment.
@@ -207,8 +240,10 @@ export class WriteBack {
         decisions.set(child.id, await this.decision(child.id));
       }
     }
-    const link = `${this.options.linkBase.replace(/\/+$/, "")}/tasks/${encodeURIComponent(run.id)}`;
-    const want = status({ run, children, decisions, link });
+    const link = taskLink(this.options.linkBase, run.id);
+    const want = status(
+      link === undefined ? { run, children, decisions } : { run, children, decisions, link },
+    );
     if (this.written.get(number) === want.body) return undefined;
 
     const { github } = this.options;

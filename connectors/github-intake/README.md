@@ -1,6 +1,6 @@
 # GitHub intake
 
-Turns labelled GitHub issues into MAgent tasks and writes each task's status back to its issue (week 3, D10). It reads and writes the issues of one repository with a fine-grained token or as a GitHub App, and talks to the board only through the task API with a `connector` token: it may create, update, cancel and comment, nothing else.
+Turns labelled GitHub issues into MAgent tasks and writes each task's status back to its issue (week 3, D10). It reads and writes the issues of one repository as a GitHub App (or, for a board one person runs, with a fine-grained token), and talks to the board only through the task API with a `connector` token: it may create, update, cancel and comment, nothing else.
 
 ## How an issue maps to a task
 
@@ -49,7 +49,7 @@ With `WEBHOOK_PORT` (or `--webhook-port`) set, the connector also serves `POST /
 
 Every 30 seconds (`--write-back-seconds`, 0 turns it off) the connector reads the board's tasks and, for each issue that started one (its newest task):
 
-- keeps one status comment on the issue, found by its first line `<!-- magent:status task=<id> -->` and its author, the account the connector writes as (the token's user from `GET /user`, or the App's bot), edited in place: the task's link (`BOARD_PUBLIC_URL/tasks/<id>`), its state, and a table of its children and their states. Child titles are escaped so they cannot break the table or mention anyone;
+- keeps one status comment on the issue, found by its first line `<!-- magent:status task=<id> -->` and its author, the account the connector writes as (the token's user from `GET /user`, or the App's bot), edited in place: the task's id, linked to `BOARD_PUBLIC_URL/tasks/<id>` only when `BOARD_PUBLIC_URL` is set to an address other people can open (with none, or a loopback one such as `http://127.0.0.1:7700`, the comment names the id with no link, since a loopback link would open on the reader's own machine), its state, and a table of its children and their states. Child titles are escaped so they cannot break the table or mention anyone;
 - sets one `magent:<state>` label (`magent:queued`, `magent:in_progress`, `magent:awaiting_approval`, `magent:done`, `magent:cancelled`...) and removes any other `magent:` label. Once the run is done, the state follows its children: awaiting approval if any waits for a person, in progress while any is open, done when all are;
 - closes the issue when every `sign-off` child was approved with `decision: ship`. A `hold` leaves it open and says so.
 
@@ -59,11 +59,23 @@ An intake label may not start with `magent:`: those are the write-back's, and th
 
 Every action is safe to repeat: the create's idempotency key, an update or cancel only when the task differs from the issue, and a comment only if no comment with the same `[github-intake ...]` marker is on the task yet.
 
+## Which sign-in
+
+| | GitHub App | Fine-grained token |
+|---|---|---|
+| Use it for | any board other people use or see | a board one person runs for themselves |
+| Writes appear as | `<app slug>[bot]` | the token's owner |
+| Its own events | skipped by account: every event the bot sends | told apart by their markers, so the owner's own label changes still count |
+| Expires | no; the key is revoked on the App's page | at the date set on the token |
+| Settings | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_FILE` | `GITHUB_TOKEN` |
+
+Set one of the two, never both. Every request asks for REST API version `2026-03-10` (`X-GitHub-Api-Version`), so GitHub's sunset of the 2022-11-28 default on 10 March 2028 does not touch the connector.
+
 ## Setting it up
 
 1. Give the connector a way in, one of:
-   - **A fine-grained personal access token** (the simplest): Settings, Developer settings, Fine-grained tokens, limited to this repository, with **Issues: read and write** (and Metadata: read, added automatically). Its writes appear under your account; the connector tells them apart by their markers, so your own label changes still count.
-   - **A GitHub App** with **Issues: read and write**, installed on the repository only, and its private key. Its writes appear as `<app slug>[bot]`, and every event that account sends is skipped.
+   - **A GitHub App**: see [Creating the GitHub App](#creating-the-github-app) below.
+   - **A fine-grained personal access token**: Settings, Developer settings, Fine-grained tokens, limited to this repository, with **Issues: read and write** (and Metadata: read, added automatically).
 2. Register the connector on the board with the admin token, and keep the token it prints:
 
    ```sh
@@ -95,7 +107,7 @@ Every action is safe to repeat: the create's idempotency key, an update or cance
 | Variable | |
 |---|---|
 | `BOARD_URL`, `BOARD_TOKEN` | the board, and the connector's token (required) |
-| `BOARD_PUBLIC_URL` | the base of task links in status comments, default `BOARD_URL` |
+| `BOARD_PUBLIC_URL` | the base of task links in status comments; unset, or a loopback address, the comments carry the task id and no link |
 | `GITHUB_REPO` | `owner/repo` (required) |
 | `GITHUB_TOKEN` | a fine-grained token for the repository; or the App's settings below, not both |
 | `GITHUB_APP_ID` | the App's id |
@@ -108,6 +120,52 @@ Every action is safe to repeat: the create's idempotency key, an update or cance
 | `WEBHOOK_SECRET` or `WEBHOOK_SECRET_FILE` | the webhook's secret, at least 16 characters (required with a port) |
 | `WEBHOOK_DELIVERIES` | the delivery ids' file, default `.github-intake-deliveries.json` |
 
+`github-intake --check` signs in with these settings, prints the account it writes as and, for an App, the installation and its permissions, reads one page of issues and exits: 0 when all is well, 1 when the sign-in or the read fails or the App lacks **Issues: read and write**. It writes nothing and needs no board.
+
+## Creating the GitHub App
+
+About 15 minutes on github.com, then one check from a terminal. Commands are for Windows PowerShell 5.1, with `sh` after them.
+
+1. **Create it.** Open [New GitHub App](https://github.com/settings/apps/new) (Settings, Developer settings, GitHub Apps, New GitHub App) and fill in:
+   - **GitHub App name**: a name nobody has taken, such as `magent-intake-<you>`. Its slug becomes the bot account, `<slug>[bot]`.
+   - **Homepage URL**: the repository's URL.
+   - **Webhook**: clear **Active**. An App's webhook goes to one fixed URL, which a laptop does not have; the poller, and `gh webhook forward` on the repository's own webhook, keep working as before.
+   - **Permissions**, under Repository permissions: **Issues: Read and write**. **Metadata: Read-only** is added by itself. Nothing else.
+   - **Where can this GitHub App be installed?**: **Only on this account**.
+
+   Then **Create GitHub App**.
+2. **Note its App ID**, shown at the top of the App's General page (a number).
+3. **Make a private key.** On the same page, under Private keys, **Generate a private key**. The browser downloads a `.pem` file. Move it next to your env file and keep it out of the repository:
+
+   ```powershell
+   Move-Item "$HOME\Downloads\<app slug>.*.private-key.pem" "$HOME\.magent\github-app.pem"
+   ```
+
+   ```sh
+   mv ~/Downloads/<app slug>.*.private-key.pem ~/.magent/github-app.pem && chmod 600 ~/.magent/github-app.pem
+   ```
+
+4. **Install it.** In the App's left menu, **Install App**, then **Install** next to your account, choose **Only select repositories**, pick the repository, and **Install**.
+5. **Switch the env file** (`$HOME\.magent\github-intake.env`, opened with `notepad`): put `#` before the `GITHUB_TOKEN=` line and add
+
+   ```text
+   GITHUB_APP_ID=<the App ID>
+   GITHUB_APP_PRIVATE_KEY_FILE=C:\Users\<you>\.magent\github-app.pem
+   ```
+
+   Use the full path: the intake reads a relative one from its own folder (the demo scripts read it from the env file's folder). Keep `GITHUB_REPO`, and the webhook settings if you forward deliveries.
+6. **Check it**, from `connectors/github-intake` after `npm.cmd run build` (`npm run build`). Node reads the env file itself:
+
+   ```powershell
+   node --env-file="$HOME\.magent\github-intake.env" dist\main.js --check
+   ```
+
+   ```sh
+   node --env-file="$HOME/.magent/github-intake.env" dist/main.js --check
+   ```
+
+   It should print `signed in as the GitHub App <id>, writing as <slug>[bot]`, the installation with `issues: write, metadata: read`, and `ok`. `Integration not found` means a wrong App ID, a 401 a key that is not this App's, and a 404 on `/repos/.../installation` an App not installed on the repository. `set GITHUB_TOKEN or GITHUB_APP_ID, not both` means a `GITHUB_TOKEN` is still set, in the file or in the terminal (`Remove-Item Env:GITHUB_TOKEN`, `unset GITHUB_TOKEN`), since Node lets the terminal's variables win over the file's. Once it says `ok`, revoke the fine-grained token on GitHub's Fine-grained tokens page if no other board uses it.
+
 The cursor is the newest `updated_at` handled, saved after each issue. With no cursor the first poll reads every issue. If the board cannot be reached the poll stops where it was and the next one retries.
 
 ## Tests
@@ -117,4 +175,4 @@ cargo build -p magent-cli      # the tests start a real board serve
 npm ci && npx tsc --noEmit && npx eslint . && npx vitest run
 ```
 
-`test/intake.test.ts` runs the poller, the webhook and the write-back against a real board and a fake repository (`test/fake-github.ts`), with webhook payloads in GitHub's shape under `test/payloads`, signed as GitHub signs them. `test/webhook.test.ts` covers the signature check, the HTTP server and the delivery ids. `test/live.test.ts` polls the real repository once with your token or App settings, only with `MAGENT_LIVE=1`; it reads issues, writes to a throwaway board and does not write back.
+`test/intake.test.ts` runs the poller, the webhook and the write-back against a real board and a fake repository (`test/fake-github.ts`), with webhook payloads in GitHub's shape under `test/payloads`, signed as GitHub signs them. `test/webhook.test.ts` covers the signature check, the HTTP server and the delivery ids. `test/github.test.ts` runs the GitHub client against a fake API: the App's bot login, the API version on every request (the close included) and `--check`'s report. `test/live.test.ts` polls the real repository once with your token or App settings, only with `MAGENT_LIVE=1`; it reads issues, writes to a throwaway board and does not write back.
