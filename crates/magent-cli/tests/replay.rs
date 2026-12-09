@@ -152,6 +152,27 @@ async fn read_only_commands_leave_the_file_unchanged() {
         );
     }
 
+    // A migration that failed is named as such, not as one to run.
+    let dirty = dir.path().join("dirty.sqlite");
+    std::fs::copy(&old, &dirty).unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(&dirty))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (9999, 'broken', 0, x'00', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let out = board(&["metrics", "--db", dirty.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("migration 9999 failed"), "{stderr}");
+
     // Once the server's open has migrated it, the same commands work.
     Store::open(&old).await.unwrap().close().await;
     for args in [

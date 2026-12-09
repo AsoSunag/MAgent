@@ -45,6 +45,13 @@ pub enum StoreError {
         list(.missing)
     )]
     SchemaBehind { missing: Vec<i64> },
+    /// A migration was started on the file and failed (`success = 0` in
+    /// `_sqlx_migrations`): `board serve` will not start on it either.
+    #[error(
+        "migration {version} failed on this database and is marked dirty; \
+         restore it from a backup (or fix and remove that migration row) before starting `board serve`"
+    )]
+    SchemaDirty { version: i64 },
     /// The file has migrations this build does not know: a newer board
     /// wrote it.
     #[error(

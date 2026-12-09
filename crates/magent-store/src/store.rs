@@ -88,7 +88,8 @@ where
 /// Compare the migrations the file has had with those this build knows,
 /// without running any: [`StoreError::SchemaBehind`] if any is missing,
 /// [`StoreError::SchemaAhead`] if the file has one this build does not know.
-/// A file with no migrations table at all is behind by every migration.
+/// A file with no migrations table at all is behind by every migration; one
+/// with a failed migration is [`StoreError::SchemaDirty`].
 async fn check_schema(pool: &SqlitePool) -> Result<(), StoreError> {
     let has_table: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' \
@@ -96,15 +97,18 @@ async fn check_schema(pool: &SqlitePool) -> Result<(), StoreError> {
     )
     .fetch_one(pool)
     .await?;
-    let applied: BTreeSet<i64> = if has_table {
-        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = 1")
+    let rows: Vec<(i64, bool)> = if has_table {
+        sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
             .fetch_all(pool)
             .await?
-            .into_iter()
-            .collect()
     } else {
-        BTreeSet::new()
+        Vec::new()
     };
+    // A failed migration is not "behind": `board serve` refuses it too.
+    if let Some((version, _)) = rows.iter().find(|(_, success)| !success) {
+        return Err(StoreError::SchemaDirty { version: *version });
+    }
+    let applied: BTreeSet<i64> = rows.into_iter().map(|(version, _)| version).collect();
     let known: BTreeSet<i64> = MIGRATOR.iter().map(|m| m.version).collect();
     let missing: Vec<i64> = known.difference(&applied).copied().collect();
     if !missing.is_empty() {
