@@ -266,6 +266,8 @@ describe("write-back", () => {
       "http://[::1]:7700",
       "http://0.0.0.0:7700",
       "http://[::ffff:127.0.0.1]:7700",
+      "http://[::ffff:127.1.2.3]",
+      "http://[::ffff:0.0.0.0]",
     ]) {
       expect(isLoopback(base), base).toBe(true);
       expect(taskLink(base, "01J"), base).toBeUndefined();

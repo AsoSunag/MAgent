@@ -382,7 +382,8 @@ export class GitHubRepo implements IssueSource, IssueWriter {
 /** `fetch` with the `X-GitHub-Api-Version` header set on every request. */
 export function versionedFetch(base: typeof fetch, version: string): typeof fetch {
   return (input, init) => {
-    const headers = new Headers(init?.headers);
+    // A Request's own headers count too, unless `init` replaces them.
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
     headers.set("x-github-api-version", version);
     return base(input, { ...init, headers });
   };

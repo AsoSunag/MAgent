@@ -14,6 +14,7 @@ import {
   GitHubRepo,
   apiVersionFor,
   missingPermissions,
+  versionedFetch,
 } from "../src/github.js";
 import { Serial, SerialTimeout } from "../src/serial.js";
 
@@ -142,6 +143,23 @@ function appRepo(url: string, apiVersion = GITHUB_API_VERSION): GitHubRepo {
     apiVersion,
   });
 }
+
+describe("versionedFetch", () => {
+  it("adds the version and keeps a Request's own headers", async () => {
+    const seen: Headers[] = [];
+    const base: typeof fetch = (_input, init) => {
+      seen.push(new Headers(init?.headers));
+      return Promise.resolve(new Response("{}"));
+    };
+    const send = versionedFetch(base, "2026-03-10");
+    await send(new Request("https://api.github.com/x", { headers: { authorization: "token t" } }));
+    await send("https://api.github.com/x", { headers: { accept: "application/json" } });
+    expect(seen.map((h) => [h.get("authorization"), h.get("accept"), h.get("x-github-api-version")])).toEqual([
+      ["token t", null, "2026-03-10"],
+      [null, "application/json", "2026-03-10"],
+    ]);
+  });
+});
 
 describe("the App path", () => {
   it("asks github.com for the current version, and a server elsewhere only when told", () => {
