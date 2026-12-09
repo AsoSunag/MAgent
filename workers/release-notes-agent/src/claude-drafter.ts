@@ -95,7 +95,9 @@ export const readOnly: CanUseTool = (toolName, input) => {
     return deny(
       "Only single read-only git commands are allowed (git log, show, diff, shortlog, " +
         "rev-list, rev-parse, describe, ls-files, cat-file, blame, tag --list), " +
-        "without pipes or redirections.",
+        "without pipes or redirections. Arguments, and option values after `=`, " +
+        "may not start with `/` or `~` or contain a `..` path segment; " +
+        "--no-index, --contents, --output, --ext-diff and --textconv are refused.",
     );
   }
   return deny(`${toolName} is not allowed here: this run may only read the repository.`);
