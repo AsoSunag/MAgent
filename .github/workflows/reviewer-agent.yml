@@ -3,8 +3,8 @@ name: Reviewer Agent
 on:
   pull_request:
     types: [opened, reopened, ready_for_review]
-  pull_request_review_comment:
-    types: [created]
+  # One event per review: every inline comment belongs to a review whose "submitted" event fires too,
+  # so pull_request_review_comment only started duplicate runs that the concurrency group cancelled.
   pull_request_review:
     types: [submitted]
   issue_comment:
@@ -31,9 +31,13 @@ jobs:
   reviewer-agent:
     # Job name must match the action's check-name input so the agent ignores its own check.
     name: reviewer-agent
+    # The third line skips a bot's review that has no body. claude[bot] posts each inline comment as
+    # such a review, then one summary comment, which starts the single run for the round. Without it,
+    # one round started several runs and the waiting ones were cancelled.
     if: >-
       (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request') &&
+      !(github.event_name == 'pull_request_review' && github.event.review.user.type == 'Bot' && github.event.review.body == '') &&
       github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 45
