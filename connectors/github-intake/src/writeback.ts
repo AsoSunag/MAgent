@@ -111,7 +111,7 @@ export function status({ run, children, decisions, link }: StatusInput): Status 
   }
   lines.push(
     "",
-    "_Kept up to date by the MAgent GitHub intake; edits to this comment are overwritten._",
+    "_Kept up to date by the MAgent GitHub intake; edits to this comment are overwritten at the next update._",
   );
   return { state, label: `${LABEL_PREFIX}${state}`, body: lines.join("\n"), close };
 }

@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# The week 3 demo (T6.2): register the release-notes workers on a running
+# board, start them (and the GitHub intake if asked), then follow one
+# release-notes run to its sign-off, asking you at each step a person owns,
+# and print `board metrics` at the end. scripts/demo.ps1 is the same for
+# Windows PowerShell.
+#
+#   scripts/demo.sh                              # wait for a labelled issue or a run created by hand
+#   scripts/demo.sh --range v0.2..v0.3           # create the run from the CLI
+#   scripts/demo.sh --intake-env ~/.magent/github-intake.env   # also start the GitHub intake
+#
+# Other options: --person ID (default gautier), --db FILE (default
+# board.sqlite, for the metrics), --poll-seconds N (the intake's, default 30).
+#
+# Start `board serve` first, in another terminal, from the repository root.
+# The admin token it printed is read from BOARD_ADMIN_TOKEN, or asked for
+# (hidden). Each run rotates the demo workers' tokens; they are kept in
+# .magent/demo/, which git ignores. The workers need Claude credentials:
+# ANTHROPIC_API_KEY, or a signed-in Claude Code. Ctrl-C stops everything.
+set -euo pipefail
+
+range="" intake_env="" person="gautier" db="board.sqlite" poll_seconds=30
+board_url="${BOARD_URL:-http://127.0.0.1:7700}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --range) range="$2"; shift 2 ;;
+    --intake-env) intake_env="$2"; shift 2 ;;
+    --person) person="$2"; shift 2 ;;
+    --db) db="$2"; shift 2 ;;
+    --poll-seconds) poll_seconds="$2"; shift 2 ;;
+    --board-url) board_url="$2"; shift 2 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    *) echo "demo: unknown option $1" >&2; exit 2 ;;
+  esac
+done
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+demo_dir="$root/.magent/demo"
+mkdir -p "$demo_dir"
+chmod 700 "$demo_dir"
+
+say() { echo "demo: $*" >&2; }
+fail() { say "$*"; exit 1; }
+
+board=""
+for candidate in target/release/board target/debug/board; do
+  if [ -x "$root/$candidate" ]; then board="$root/$candidate"; break; fi
+done
+[ -n "$board" ] || fail 'no board binary: run `cargo build --release -p magent-cli` first'
+worker_dir="$root/workers/release-notes-agent"
+intake_dir="$root/connectors/github-intake"
+[ -f "$worker_dir/dist/main.js" ] ||
+  fail "the workers are not built: (cd workers/release-notes-agent && npm ci && npm run build)"
+if [ -n "$intake_env" ]; then
+  [ -f "$intake_dir/dist/main.js" ] ||
+    fail "the intake is not built: (cd connectors/github-intake && npm ci && npm run build)"
+  [ -f "$intake_env" ] || fail "no file $intake_env"
+fi
+if [ -n "$range" ]; then
+  [[ "$range" =~ ^(v[0-9.]+)\.\.(v[0-9.]+)$ ]] || fail "--range must look like v0.2..v0.3, got $range"
+  for tag in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; do
+    git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null ||
+      fail "no tag $tag in this clone: git tag $tag <commit>"
+  done
+fi
+
+admin="${BOARD_ADMIN_TOKEN:-}"
+if [ -z "$admin" ]; then
+  read -r -s -p "Admin token (the one board serve printed; hidden): " admin
+  echo >&2
+fi
+[ -n "$admin" ] || fail "no admin token"
+
+# One `board` call as TOKEN; prints its JSON answer. Fails the script unless
+# the first argument is --quiet, which turns a failure into status 1. The
+# token goes in BOARD_TOKEN, not --token, so it never shows in `ps`.
+call() {
+  local quiet=0
+  if [ "$1" = "--quiet" ]; then quiet=1; shift; fi
+  local token="$1"; shift
+  local out err="$demo_dir/board.err"
+  if ! out="$(BOARD_TOKEN="$token" "$board" "$@" --url "$board_url" --json 2>"$err")"; then
+    [ "$quiet" = 1 ] && return 1
+    fail "board $* failed: $(cat "$err")"
+  fi
+  printf '%s' "$out"
+}
+# Read a JSON value from stdin with a JavaScript expression on `v`.
+js() { node -e "const v = JSON.parse(require('fs').readFileSync(0, 'utf8')); const r = ($1); if (r !== undefined && r !== null) process.stdout.write(typeof r === 'string' ? r : JSON.stringify(r));"; }
+
+say "board $board_url"
+call "$admin" worker list >/dev/null
+
+# id kind can role
+workers="release-notes-planner agent release-notes.run planner
+pr-summariser agent summarise-pr summariser
+release-notes-agent agent release-notes.draft drafter
+release-notes-translator agent translate translator
+$person human sign-off -
+github connector - -"
+token_of() { cat "$demo_dir/$1.token"; }
+
+while read -r id kind can role; do
+  if call --quiet "$admin" worker show "$id" >/dev/null; then
+    reply="$(call "$admin" worker rotate-token "$id")"
+    verb="new token for"
+  else
+    args=(worker register --id "$id" --kind "$kind" --owner "$person")
+    [ "$can" != "-" ] && args+=(--can "$can")
+    reply="$(call "$admin" "${args[@]}")"
+    verb="registered"
+  fi
+  (umask 077; printf '%s' "$reply" | js 'v.token' >"$demo_dir/$id.token")
+  say "$verb $id ($kind)"
+done <<<"$workers"
+
+pids=()
+stop() {
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  say "stopped the workers"
+}
+trap stop EXIT
+trap 'exit 130' INT TERM
+
+while read -r id kind can role; do
+  [ "$role" = "-" ] && continue
+  (cd "$worker_dir" && BOARD_URL="$board_url" BOARD_TOKEN="$(token_of "$id")" \
+    exec node dist/main.js --role "$role" --repo "$root") >"$demo_dir/$id.log" 2>&1 &
+  pids+=("$!")
+  say "started $id (pid $!), log .magent/demo/$id.log"
+done <<<"$workers"
+
+if [ -n "$intake_env" ]; then
+  (
+    cd "$intake_dir"
+    set -a
+    # shellcheck disable=SC1090
+    . "$intake_env"
+    set +a
+    # The connector token is this run's; the file's BOARD_TOKEN, if any, is ignored.
+    export BOARD_URL="$board_url" BOARD_TOKEN="$(token_of github)"
+    export INTAKE_STATE="$demo_dir/intake-state.json" WEBHOOK_DELIVERIES="$demo_dir/intake-deliveries.json"
+    exec node dist/main.js --poll-seconds "$poll_seconds"
+  ) >"$demo_dir/github-intake.log" 2>&1 &
+  pids+=("$!")
+  say "started github-intake (pid $!), settings from $intake_env, log .magent/demo/github-intake.log"
+fi
+
+runs() { call "$admin" task list --type release-notes.run | js 'v.map((t) => t.id).join("\n")'; }
+# The runs whose whole tree is finished; any other is picked up, so a run
+# still open from an earlier start of this script is followed again.
+finished_runs() {
+  for id in $(runs); do
+    call "$admin" task tree "$id" |
+      js "v.every((t) => t.state === 'done' || t.state === 'cancelled') ? '$id' : undefined"
+    echo
+  done
+}
+if [ -n "$range" ]; then
+  run="$(call "$(token_of "$person")" task create --type release-notes.run \
+    --title "Release notes for $range" --input "range=$range" | js 'v.task.id')"
+  say "created run $run for $range"
+else
+  before="$(finished_runs)"
+  say "waiting for a run: label an issue task:release-notes (with range: v0.2..v0.3 in a yaml block),"
+  say "or: board task create --type release-notes.run --title ... --input range=v0.2..v0.3"
+  run=""
+  while [ -z "$run" ]; do
+    sleep 5
+    run="$(comm -13 <(printf '%s\n' "$before" | sort) <(runs | sort) | head -n 1)"
+  done
+  say "run $run"
+fi
+
+declare -A asked=()
+last=""
+while true; do
+  tree="$(call "$admin" task tree "$run")"
+  view="$(printf '%s' "$tree" | js 'v.map((t) => `${t.state.padEnd(18)} ${t.task_type.padEnd(20)} ${t.title}`).join("\n")')"
+  if [ "$view" != "$last" ]; then printf '\n%s\n' "$view"; last="$view"; fi
+  status="$(printf '%s' "$tree" | js 'v[0].state === "cancelled" ? "cancelled" : v.length > 1 && v.every((t) => t.state === "done" || t.state === "cancelled") ? "finished" : "open"')"
+  [ "$status" = "cancelled" ] && { say "the run was cancelled"; break; }
+  [ "$status" = "finished" ] && break
+
+  for key in $(printf '%s' "$tree" | js 'v.filter((t) => t.state === "awaiting_approval").map((t) => `${t.id}/${t.version}`).join(" ")'); do
+    # The time to ask about it (again): never once answered, a minute on after a skip.
+    [ "${asked[$key]:-0}" -gt "$(date +%s)" ] && continue
+    asked[$key]=9999999999
+    id="${key%/*}"
+    title="$(printf '%s' "$tree" | js "v.find((t) => t.id === '$id').task_type + ': ' + v.find((t) => t.id === '$id').title")"
+    text="$(call "$admin" task events "$id" | js 'v.filter((e) => e.kind.type === "result_submitted").pop().kind.result' |
+      js 'v.markdown ?? v.text ?? JSON.stringify(v, null, 2)' |
+      sed -E 's/mg[tu]_[A-Za-z0-9_-]+/mg?_****/g')" # never show a board token, even in a result
+    printf '\n--- %s ---\n%s\n---\n' "$title" "$text"
+    read -r -p "Approve this result? [Y]es, [n]o (reject with feedback), [s]kip for now " answer
+    case "$answer" in
+      [nN]*)
+        read -r -p "Feedback for the next attempt: " feedback
+        call "$admin" reject "$id" --feedback "$feedback" >/dev/null
+        say "rejected $id" ;;
+      [sS]*)
+        asked[$key]=$(( $(date +%s) + 60 ))
+        say "skipped $id; asking again in a minute" ;;
+      *)
+        call "$admin" approve "$id" >/dev/null
+        say "approved $id" ;;
+    esac
+  done
+  for key in $(printf '%s' "$tree" | js 'v.filter((t) => t.task_type === "sign-off" && t.state === "queued").map((t) => `${t.id}/${t.version}`).join(" ")'); do
+    [ "${asked[$key]:-0}" -gt "$(date +%s)" ] && continue
+    asked[$key]=9999999999
+    id="${key%/*}"
+    read -r -p "Sign off the release notes: [S]hip or [h]old? " answer
+    decision=ship
+    case "$answer" in [hH]*) decision=hold ;; esac
+    lease="$(call "$(token_of "$person")" claim "$id" | js 'v.lease.id')"
+    call "$(token_of "$person")" submit "$lease" --result "{\"decision\":\"$decision\"}" >/dev/null
+    say "$person signed off: $decision (the admin token approves it next)"
+  done
+  sleep 5
+done
+
+echo
+say "the run's tree is finished. Metrics from $db:"
+"$board" metrics --db "$db"
+if [ -n "$intake_env" ]; then
+  read -r -p "The intake writes the final status comment within 30 s; press Enter once it shows on the issue. "
+fi

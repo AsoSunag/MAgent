@@ -1,7 +1,8 @@
 //! The `board` binary.
 //!
 //! `board serve` runs the board: the HTTP API and the lease sweeper on one
-//! SQLite file. `board replay` checks or rebuilds that file's projection.
+//! SQLite file. `board replay` checks or rebuilds that file's projection,
+//! and `board metrics` reads the ladder's rates from its event log.
 //! Every other command is a client of the HTTP API and nothing more: it goes
 //! through the same routes, tokens and policy checks as any worker, so the
 //! CLI can do nothing a `curl` could not.
@@ -9,6 +10,7 @@
 mod args;
 mod claim;
 mod client;
+mod metrics;
 mod output;
 mod redact;
 mod replay;
@@ -46,6 +48,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.command {
         Top::Serve(args) => serve::serve(args).await,
         Top::Replay(args) => replay::replay(args).await,
+        Top::Metrics(args) => metrics::metrics(args).await,
         Top::Task(args) => client::task(args).await,
         Top::Inbox(remote) => client::inbox(remote).await,
         Top::Claim(args) => client::claim(args).await,

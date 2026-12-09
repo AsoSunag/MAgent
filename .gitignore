@@ -22,3 +22,7 @@ connectors/*/dist/
 .github-intake-state.json
 # Its webhook delivery ids (WEBHOOK_DELIVERIES).
 .github-intake-deliveries.json
+
+# Local settings with secrets.
+.env
+*.env
