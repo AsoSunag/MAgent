@@ -6,6 +6,8 @@
 import { createAppAuth } from "@octokit/auth-app";
 import { Octokit } from "@octokit/rest";
 
+import { turnFetch } from "./turn.js";
+
 /** One issue, as the mapping needs it. */
 export interface Issue {
   number: number;
@@ -265,8 +267,12 @@ export class GitHubRepo implements IssueSource, IssueWriter {
     return this.client;
   }
 
-  private base(): { baseUrl?: string } {
-    return this.options.baseUrl === undefined ? {} : { baseUrl: this.options.baseUrl };
+  /** What every client shares: the API URL, and requests that carry the turn's signal. */
+  private base(): { baseUrl?: string; request: { fetch: typeof fetch } } {
+    const request = { fetch: turnFetch() };
+    return this.options.baseUrl === undefined
+      ? { request }
+      : { baseUrl: this.options.baseUrl, request };
   }
 }
 

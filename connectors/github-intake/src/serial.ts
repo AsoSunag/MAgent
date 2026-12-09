@@ -3,12 +3,14 @@
 //
 // Each turn has a deadline (week 4, T1.5). A turn whose work is still
 // running when it passes (a GitHub or board call that never answers) is
-// given up: its caller gets a SerialTimeout, its signal aborts, and the next
-// turn starts, so one hung call cannot hold up the poller, the webhook and
-// the write-back for good. The given-up work may still finish later,
-// alongside the next turn. That is safe for the board: every update and
-// cancel the intake sends names the version it read, so a late write based
-// on an old read is refused with 409, and a create is keyed by the issue.
+// given up: its caller gets a SerialTimeout at once, and its signal aborts.
+// The work runs inside that signal's turn (turn.ts), so its board and GitHub
+// requests abort with it and its next checkpoint throws before it touches
+// the task snapshot or the poll cursor. The next turn starts only once the
+// given-up work has settled, so two turns never run at once; every request
+// also has its own timeout, so a request that ignores the abort still ends.
+
+import { inTurn } from "./turn.js";
 
 /** How long one turn may hold the queue unless the Serial is told otherwise. */
 export const TURN_TIMEOUT_MS = 60_000;
@@ -31,28 +33,29 @@ export class Serial {
    * not. `work` gets a signal that aborts when its turn is given up.
    */
   run<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    const turn = () => this.turn(work);
-    const next = this.tail.then(turn, turn);
-    this.tail = next.catch(() => undefined);
-    return next;
-  }
-
-  private turn<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const abort = new AbortController();
     let timer: NodeJS.Timeout | undefined;
-    const deadline = new Promise<never>((_, reject) => {
+    let giveUp: (timeout: SerialTimeout) => void = () => undefined;
+    const given = new Promise<never>((_, reject) => {
+      giveUp = reject;
+    });
+    // The clock starts when the turn does, not while it waits in the queue.
+    const start = () => {
       timer = setTimeout(() => {
         const timeout = new SerialTimeout(this.timeoutMs);
         abort.abort(timeout);
-        reject(timeout);
+        giveUp(timeout);
       }, this.timeoutMs);
-    });
-    // A `work` that throws before its first await rejects like any other.
-    const running = Promise.resolve().then(() => work(abort.signal));
-    // Once given up, a late failure of the work is nobody's to handle.
-    running.catch(() => undefined);
-    return Promise.race([running, deadline]).finally(() => {
+      return inTurn(abort.signal, () => work(abort.signal));
+    };
+    const running = this.tail.then(start, start).finally(() => {
       clearTimeout(timer);
     });
+    // The queue waits for the work itself, given up or not, so turns never
+    // overlap; the caller waits for the work or the deadline, whichever is first.
+    this.tail = running.catch(() => undefined);
+    running.catch(() => undefined);
+    given.catch(() => undefined);
+    return Promise.race([running, given]);
   }
 }

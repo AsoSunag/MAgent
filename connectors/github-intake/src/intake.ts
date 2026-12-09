@@ -18,6 +18,7 @@ import {
   wanted,
 } from "./mapping.js";
 import type { PolicyInfo, Task, TaskState } from "./schemas.js";
+import { throwIfGivenUp } from "./turn.js";
 
 /** What handling one issue did, for the log and the tests. */
 export type Action =
@@ -78,8 +79,11 @@ export class Intake {
 
   /** Read the label mapping and the board's tasks; once per poll. */
   async refresh(): Promise<void> {
-    this.labels = labelMap(await this.board.policies());
-    this.tasks = new Map((await this.board.tasks()).map((t) => [t.id, t]));
+    const labels = labelMap(await this.board.policies());
+    const tasks = await this.board.tasks();
+    throwIfGivenUp();
+    this.labels = labels;
+    this.tasks = new Map(tasks.map((t) => [t.id, t]));
   }
 
   /** The intake labels the board knows. */
@@ -277,6 +281,8 @@ export class Intake {
 
   private remember(task: Task | null): Task {
     if (task === null) throw new Error("the board answered a task command without the task");
+    // A turn given up at its deadline leaves the snapshot to the next one.
+    throwIfGivenUp();
     this.tasks.set(task.id, task);
     return task;
   }

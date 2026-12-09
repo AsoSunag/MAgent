@@ -11,6 +11,7 @@ import { dirname } from "node:path";
 import type { IssueSource } from "./github.js";
 import { type Action, type Intake } from "./intake.js";
 import { Serial } from "./serial.js";
+import { throwIfGivenUp } from "./turn.js";
 
 /** Where the poll cursor is kept between runs. */
 export interface CursorStore {
@@ -82,6 +83,8 @@ export class Poller {
       handled.push({ issue: issue.number, action });
       if (since === undefined || Date.parse(issue.updatedAt) > Date.parse(since)) {
         since = issue.updatedAt;
+        // A poll given up at its deadline leaves the cursor to the next one.
+        throwIfGivenUp();
         await this.cursor.save(since);
       }
     }

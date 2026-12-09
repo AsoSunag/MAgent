@@ -6,6 +6,7 @@
 import { z } from "zod";
 
 import { CommandBody, ErrorBody, Event, PolicyInfo, Task } from "./schemas.js";
+import { turnFetch } from "./turn.js";
 
 /** A refusal or failure the board answered with its error body. */
 export class BoardError extends Error {
@@ -58,7 +59,8 @@ export class BoardClient {
   constructor(options: BoardClientOptions) {
     this.base = options.url.replace(/\/+$/, "");
     this.token = options.token;
-    this.fetch = options.fetch ?? globalThis.fetch;
+    // Every request carries the current turn's signal and a timeout (turn.ts).
+    this.fetch = turnFetch(options.fetch ?? globalThis.fetch);
   }
 
   /** Every task type, with its intake and input schema. */
