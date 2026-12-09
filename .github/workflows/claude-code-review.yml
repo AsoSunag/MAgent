@@ -12,6 +12,10 @@ on:
 
 jobs:
   claude-review:
+    # Public repo (T6.2): a fork's pull request gets no secrets, so the review
+    # would only fail. It runs on this repository's own branches, and on a
+    # manual run, which needs write access.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: read

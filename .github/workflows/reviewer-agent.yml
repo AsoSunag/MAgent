@@ -31,6 +31,10 @@ jobs:
   reviewer-agent:
     # Job name must match the action's check-name input so the agent ignores its own check.
     name: reviewer-agent
+    # Public repo (T6.2): issue_comment and workflow_run runs get the repository's secrets and a
+    # write token, and the agent builds and tests the pull request's code. So the last four lines keep
+    # it to this repository's own branches, and to comments and reviews by the owner, members,
+    # collaborators or claude[bot]; the fork step below covers a comment on a fork's pull request.
     # The third line skips a bot's review that has no body. claude[bot] posts each inline comment as
     # such a review, then one summary comment, which starts the single run for the round. Without it,
     # one round started several runs and the waiting ones were cancelled.
@@ -38,13 +42,32 @@ jobs:
       (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request') &&
       !(github.event_name == 'pull_request_review' && github.event.review.user.type == 'Bot' && github.event.review.body == '') &&
-      github.actor != 'github-actions[bot]'
+      github.actor != 'github-actions[bot]' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository) &&
+      (github.event_name != 'issue_comment' || github.event.comment.user.login == 'claude[bot]' ||
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) &&
+      (github.event_name != 'pull_request_review' || github.event.review.user.login == 'claude[bot]' ||
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     concurrency:
       group: reviewer-agent-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_branch || inputs.pr_number }}
       cancel-in-progress: false
     steps:
+      # An issue_comment or review event does not say where the pull request's head lives: look it
+      # up, and stop before checkout if it is a fork.
+      - name: skip a fork's pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+        run: |
+          [ -z "$PR" ] && exit 0
+          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.head.repo.full_name // ""')
+          if [ "$head" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::#$PR comes from ${head:-a deleted fork}; the reviewer agent runs only on this repository's branches."
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
