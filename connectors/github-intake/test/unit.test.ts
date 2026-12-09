@@ -19,6 +19,7 @@ import {
   yamlBlock,
 } from "../src/mapping.js";
 import type { PolicyInfo } from "../src/schemas.js";
+import { cell } from "../src/writeback.js";
 
 const RUN: PolicyInfo = {
   task_type: "release-notes.run",
@@ -220,5 +221,14 @@ describe("config", () => {
   it("splits owner/repo", () => {
     expect(splitRepo("AsoSunag/MAgent")).toEqual(["AsoSunag", "MAgent"]);
     expect(() => splitRepo("a/b/c")).toThrow();
+  });
+});
+
+describe("write-back", () => {
+  it("escapes child titles for a table cell", () => {
+    expect(cell("Fix | table\nbreak")).toBe("Fix \\| table break");
+    expect(cell("Thanks @someone for #12")).toBe("Thanks @\u200bsomeone for #\u200b12");
+    expect(cell("<b>*x*</b>")).toBe("\\<b\\>\\*x\\*\\</b\\>");
+    expect(cell("a".repeat(120))).toHaveLength(100);
   });
 });

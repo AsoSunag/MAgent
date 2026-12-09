@@ -122,12 +122,16 @@ function words(state: TaskState): string {
 /**
  * A child's title in a table cell. Titles come from workers, which may
  * copy PR titles: no line breaks or pipes that break the table, no
- * mentions that ping people, no HTML.
+ * mentions that ping people or `#123` cross-links (a zero-width space
+ * follows each `@` and `#`), no HTML. The run's id and type need none of
+ * this: the board makes the id (a ULID), and the type is a policy's name.
  */
 export function cell(text: string): string {
   const flat = text.replace(/\s+/g, " ").trim();
   const short = flat.length > 100 ? `${flat.slice(0, 99)}…` : flat;
-  return short.replace(/[\\|`*_[\]<>]/g, (c) => `\\${c}`).replace(/@/g, "@​");
+  return short
+    .replace(/[\\|`*_[\]<>]/g, (c) => `\\${c}`)
+    .replace(/[@#]/g, (c) => `${c}\u200b`);
 }
 
 /** What one pass did for one issue, for the log and the tests. */
