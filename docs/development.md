@@ -1,6 +1,6 @@
 # Developing MAgent
 
-How to build and test the code, run the board by hand, and the reference for the HTTP API, the CLI, pipelines, metrics, the demo scripts, session transcripts, the reference worker and the GitHub intake. The [README](../README.md) is the overview; [concepts.md](concepts.md) and [design-decisions.md](design-decisions.md) explain the model and why it is built this way.
+How to build and test the code, run the board by hand, and the reference for the HTTP API, the CLI, pipelines, metrics, the demo scripts, session transcripts, the reference worker and the GitHub intake. The [README](../README.md) is the overview; [concepts.md](concepts.md) and [design-decisions.md](design-decisions.md) explain the model and why it is built this way, and [publishing.md](publishing.md) holds the publish gate: the history scans and the steps that make the repository and its images public.
 
 ## Build and test
 

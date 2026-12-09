@@ -1,0 +1,16 @@
+# gitleaks configuration for the publish gate (T6.2): the default rules,
+# plus the fake secrets the redaction and webhook tests plant on purpose.
+# Each entry is a literal test value, never a pattern, so a real secret in
+# the same file still fails the scan.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Planted test secrets: redact.rs and the intake's webhook tests"
+regexTarget = "secret"
+regexes = [
+  '''^test-secret-0123456789$''',
+  '''^0123456789abcdef$''',
+  '''^cs-live-9fQ2Lr7Xw$''',
+  '''^q8Zt2LmX9vR4pK7wN3bY6cH1sD5fG0jA$''',
+]

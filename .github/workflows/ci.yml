@@ -145,3 +145,51 @@ jobs:
           cache-from: type=gha,scope=quickstart-demo
           cache-to: type=gha,scope=quickstart-demo,mode=max
       - run: scripts/quickstart-ci.sh
+
+  # T6.2: the publish gate's scans over the full history, on both shells.
+  # gitleaks is pinned and its archive checked against the release checksum.
+  # The terms scan needs Gautier's private list, so it runs only locally.
+  publish-gate:
+    runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: 8.28.0
+      GITLEAKS_SHA256: a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: install gitleaks
+        run: |
+          curl -sSfL -o /tmp/gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin" && tar -xzf /tmp/gitleaks.tar.gz -C "$HOME/.local/bin" gitleaks
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # A list that matches nothing, so the terms scan's code path runs too.
+      - run: echo zz-publish-gate-no-such-term > "$RUNNER_TEMP/terms.txt" && scripts/publish-gate.sh "$RUNNER_TEMP/terms.txt"
+
+  publish-gate-ps51:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    env:
+      GITLEAKS_VERSION: 8.28.0
+      GITLEAKS_SHA256: da6458e8864af553807de1c46a7a8eac0880bd6b99ba56288e87e86a45af884f
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: install gitleaks
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $zip = Join-Path $env:RUNNER_TEMP 'gitleaks.zip'
+          Invoke-WebRequest -UseBasicParsing -OutFile $zip "https://github.com/gitleaks/gitleaks/releases/download/v$env:GITLEAKS_VERSION/gitleaks_$($env:GITLEAKS_VERSION)_windows_x64.zip"
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:GITLEAKS_SHA256) { Write-Host 'gitleaks checksum mismatch'; exit 1 }
+          $dir = Join-Path $env:RUNNER_TEMP 'gitleaks'
+          Expand-Archive $zip -DestinationPath $dir
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+      # A list that matches nothing, so the terms scan's code path runs too.
+      - run: |
+          $terms = Join-Path $env:RUNNER_TEMP 'terms.txt'
+          Set-Content -Path $terms -Value 'zz-publish-gate-no-such-term' -Encoding ASCII
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\publish-gate.ps1 -Terms $terms; if ($LASTEXITCODE) { exit $LASTEXITCODE }
