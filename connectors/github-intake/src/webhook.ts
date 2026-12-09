@@ -95,10 +95,15 @@ export class FileDeliveries extends MemoryDeliveries {
   override async add(id: string): Promise<void> {
     await this.load();
     await super.add(id);
-    await mkdir(dirname(this.path), { recursive: true });
-    const temp = `${this.path}.tmp`;
-    await writeFile(temp, `${JSON.stringify(Object.fromEntries(this.ids))}\n`);
-    await rename(temp, this.path);
+    try {
+      await mkdir(dirname(this.path), { recursive: true });
+      const temp = `${this.path}.tmp`;
+      await writeFile(temp, `${JSON.stringify(Object.fromEntries(this.ids))}\n`);
+      await rename(temp, this.path);
+    } catch (error) {
+      // Kept in memory, so a repeat is still dropped until a restart.
+      throw new Error(`could not write ${this.path}: ${reason(error)}`, { cause: error });
+    }
   }
 
   private async load(): Promise<void> {
@@ -107,7 +112,8 @@ export class FileDeliveries extends MemoryDeliveries {
     try {
       text = await readFile(this.path, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+        throw new Error(`could not read ${this.path}: ${reason(error)}`, { cause: error });
       text = "{}";
     }
     let value: unknown;
@@ -197,26 +203,51 @@ export class Webhook {
 
     // In line with the poller, so the duplicate check and the handling of
     // one delivery cannot interleave with another's.
-    return this.options.serial.run(async () => {
-      if (await this.options.deliveries.has(delivery)) {
-        return { status: 200, body: { ok: true, outcome: { kind: "duplicate" } } } as const;
+    return this.options.serial.run(async (): Promise<Reply> => {
+      let seen: boolean;
+      try {
+        seen = await this.options.deliveries.has(delivery);
+      } catch (error) {
+        // Nothing was handled: a redelivery once the file is readable is safe.
+        this.log(
+          `delivery ${delivery} (${event}) not handled: the delivery ids could not be read ` +
+            `(${reason(error)}); fix the file or WEBHOOK_DELIVERIES, then redeliver it`,
+        );
+        return {
+          status: 500,
+          body: { ok: false, error: "the delivery ids could not be read; redeliver to retry" },
+        };
+      }
+      if (seen) {
+        return { status: 200, body: { ok: true, outcome: { kind: "duplicate" } } };
       }
       let outcome: Outcome;
       try {
         outcome = await this.dispatch(event, payload);
       } catch (error) {
         // Not recorded: GitHub (or a person, from the webhook's page) can redeliver it.
-        const message = error instanceof Error ? error.message : String(error);
-        this.log(`delivery ${delivery} (${event}) failed: ${message}`);
+        this.log(`delivery ${delivery} (${event}) failed: ${reason(error)}`);
         return {
           status: 500,
           body: { ok: false, error: "handling failed; redeliver to retry" },
-        } as const;
+        };
       }
-      await this.options.deliveries.add(delivery);
+      try {
+        await this.options.deliveries.add(delivery);
+      } catch (error) {
+        // The delivery was handled, so GitHub gets its 200: asking for a
+        // redelivery would only repeat work. The id is missing from the file,
+        // so after a restart a redelivery of it is handled again, which the
+        // intake's idempotency key turns into a no-op.
+        this.log(
+          `delivery ${delivery} (${event}) was handled, but its id was not saved ` +
+            `(${reason(error)}). A redelivery of it after a restart is handled again, ` +
+            `which changes nothing; check the disk and WEBHOOK_DELIVERIES`,
+        );
+      }
       if (outcome.kind === "handled")
         this.log(`delivery ${delivery}: #${outcome.issue} ${outcome.action.kind}`);
-      return { status: 200, body: { ok: true, outcome } } as const;
+      return { status: 200, body: { ok: true, outcome } };
     });
   }
 
@@ -339,4 +370,8 @@ function readBody(request: IncomingMessage): Promise<Buffer | null> {
     });
     request.on("error", fail);
   });
+}
+
+function reason(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

@@ -67,6 +67,47 @@ A person whose worker record may claim the type works a task the same way an age
 
 The end-to-end tests (`crates/magent-cli/tests/e2e.rs`) start a real `board serve` on a temp database and drive it with the CLI and raw HTTP, including a worker killed mid-task whose lease expires and whose task returns to the queue.
 
+## Pipelines
+
+A task type with a `spawn` block is a pipeline (week 3, D9): its result is a plan, a list of children with a `step` name, a `type`, a `title`, `inputs` and the steps it waits on (`deps`). Where the run's result takes effect (approved at L0 to L2, applied on submit at L3 and L4), the board checks the plan against `spawn` (the types it may name, `max_children`, `max_depth`, deps that name known steps, no cycles) and writes every child in one transaction, each keyed `<run id>:<step>`, or none and refuses the result with the reason. A retried run finds its children by those keys and creates nothing twice. A child whose deps are not all done waits `blocked`; when its last dep is done, the same transaction writes `task_unblocked` and the child joins the queue. A cancelled dep leaves its dependants blocked, and cancelling a run cancels its open children; a cancel is final. A claim of a child carries `dep_results`, each dep's step name and result, so a worker reads what came before it without new routes. `board task tree <run>` shows a run and everything below it.
+
+`release-notes.run` is the demo pipeline: the planner (L4) asks for one `summarise-pr` per merged PR (L4), a `release-notes.draft` in French that waits on every summary (L2), one `translate` per language that waits on the draft (L3: the type's first result and then one in every five wait for a person, the rest apply on submit), and a `sign-off` by a person (L0).
+
+## Ladder metrics
+
+`board metrics --db board.sqlite` reads the event log and prints, per task type and per worker version within it, the results submitted, applied without review (`result_applied`, L3 and L4), approved and rejected by a person, and reworked (submitted again after a rejection), with two rates:
+
+- **approval rate**: approved over approved plus rejected, so only the results a person reviewed count; `-` until one is.
+- **rework rate**: reworked over submitted.
+
+For example, after a draft was rejected once and a new drafter version shipped:
+
+```text
+TYPE / VERSION                        SUBMITTED  APPLIED  APPROVED  REJECTED  REWORKED  APPROVAL  REWORK
+release-notes.draft                           3        0         2         1         1       67%     33%
+  0.2.0+claude-opus-5-5.c85f79d0              2        0         1         1         1       50%     50%
+  0.3.0+claude-opus-5-5.0f3a91b2              1        0         1         0         0      100%      0%
+summarise-pr                                  7        7         0         0         0         -      0%
+  0.2.0+claude-haiku-5-5.5e1c07aa             7        7         0         0         0         -      0%
+```
+
+A result counts under the version of the worker that produced it, which `result_submitted`, `result_applied`, `result_approved` and `result_rejected` each record; week 1 events have none and count as `unknown`. `--type` keeps one task type and `--json` prints `{"by_type": [...], "by_version": [...]}`. Like `board replay`, it opens the database directly, read only, so it runs beside the server, and since it reads only the log a rebuilt projection gives the same numbers (`metrics_per_type_and_version` in `crates/magent-cli/tests/metrics.rs` checks both).
+
+## The demo
+
+`scripts/demo.sh` (or `scripts\demo.ps1` in Windows PowerShell) runs one release-notes run end to end on a board you started. It registers a worker for each role (or rotates its token if it exists), starts the four worker roles and, with `--intake-env FILE` (`-IntakeEnv`), the GitHub intake with the settings in that file, then waits for a run: from a labelled issue, or created at once with `--range v0.2..v0.3` (`-Range`). It prints the run's tree as it moves, shows each result that waits for a person and asks to approve or reject it, asks for the sign-off (ship or hold) and does it with the person's token, and ends with `board metrics`. The admin token comes from `BOARD_ADMIN_TOKEN` or a hidden prompt; the workers' tokens and logs go to `.magent/demo/`, which git ignores. Ctrl-C stops the workers.
+
+```sh
+cargo build --release -p magent-cli
+(cd workers/release-notes-agent && npm ci && npm run build)
+(cd connectors/github-intake && npm ci && npm run build)
+target/release/board serve                 # in its own terminal; note the admin token
+git tag v0.2 <commit> && git tag v0.3 <commit>   # the range the notes cover
+scripts/demo.sh --range v0.2..v0.3         # or --intake-env ~/.magent/github-intake.env and label an issue
+```
+
+The workers use real models (the summaries with `claude-haiku-5-5`, the draft and the translation with `claude-opus-5-5`), so they need `ANTHROPIC_API_KEY` or a signed-in Claude Code, and a run costs money. `demo_run_reaches_done_with_fakes` in the worker package is the same run with fake models, in CI.
+
 ## Session transcripts
 
 A person who works a task with Claude Code can attach the session's transcript to the result, so the reviewer sees how the result was made. Nothing leaves the machine unredacted and nothing is attached without the person saying so.

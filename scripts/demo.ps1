@@ -1,0 +1,211 @@
+# The week 3 demo (T6.2), for Windows PowerShell 5.1 and later: register the
+# release-notes workers on a running board, start them (and the GitHub intake
+# if asked), then follow one release-notes run to its sign-off, asking you at
+# each step a person owns, and print `board metrics` at the end.
+#
+#   .\scripts\demo.ps1                          # wait for a labelled issue or a run created by hand
+#   .\scripts\demo.ps1 -Range v0.2..v0.3        # create the run from the CLI
+#   .\scripts\demo.ps1 -IntakeEnv $HOME\.magent\github-intake.env   # also start the GitHub intake
+#
+# Start `board serve` first, in another window, from the repository root. The
+# admin token it printed is read from $env:BOARD_ADMIN_TOKEN, or asked for
+# (hidden). Each run rotates the demo workers' tokens; they are kept in
+# .magent\demo\, which git ignores. The workers need Claude credentials:
+# ANTHROPIC_API_KEY, or a signed-in Claude Code. Ctrl-C stops everything.
+[CmdletBinding()]
+param(
+    [string]$Range,
+    [string]$IntakeEnv,
+    [string]$Person = 'gautier',
+    [string]$BoardUrl = $(if ($env:BOARD_URL) { $env:BOARD_URL } else { 'http://127.0.0.1:7700' }),
+    [string]$Db = 'board.sqlite',
+    [int]$PollSeconds = 30
+)
+
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+Set-Location $root
+$demoDir = Join-Path $root '.magent\demo'
+New-Item -ItemType Directory -Force -Path $demoDir | Out-Null
+$utf8 = New-Object System.Text.UTF8Encoding $false
+
+function Say([string]$text) { Write-Host "demo: $text" }
+function Fail([string]$text) { Write-Host "demo: $text" -ForegroundColor Red; exit 1 }
+
+$board = @('target\release\board.exe', 'target\debug\board.exe') |
+    ForEach-Object { Join-Path $root $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $board) { Fail 'no board.exe: run `cargo build --release -p magent-cli` first' }
+$workerDir = Join-Path $root 'workers\release-notes-agent'
+$intakeDir = Join-Path $root 'connectors\github-intake'
+if (-not (Test-Path (Join-Path $workerDir 'dist\main.js'))) {
+    Fail 'the workers are not built: cd workers\release-notes-agent; npm ci; npm run build'
+}
+if ($IntakeEnv -and -not (Test-Path (Join-Path $intakeDir 'dist\main.js'))) {
+    Fail 'the intake is not built: cd connectors\github-intake; npm ci; npm run build'
+}
+if ($Range) {
+    if ($Range -notmatch '^(v[0-9.]+)\.\.(v[0-9.]+)$') { Fail "-Range must look like v0.2..v0.3, got $Range" }
+    foreach ($tag in $Matches[1], $Matches[2]) {
+        git rev-parse --quiet --verify "refs/tags/$tag" | Out-Null
+        if ($LASTEXITCODE) { Fail "no tag $tag in this clone: git tag $tag <commit>" }
+    }
+}
+
+$admin = $env:BOARD_ADMIN_TOKEN
+if (-not $admin) {
+    $secure = Read-Host 'Admin token (the one board serve printed; hidden)' -AsSecureString
+    $admin = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+        [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+}
+if (-not $admin) { Fail 'no admin token' }
+
+# One `board` call; returns its JSON answer parsed, or $null with -Quiet on failure.
+function Board([string]$token, [string[]]$arguments, [switch]$Quiet) {
+    $ErrorActionPreference = 'Continue'
+    $out = & $board @arguments --url $BoardUrl --token $token --json 2>&1
+    if ($LASTEXITCODE) {
+        if ($Quiet) { return $null }
+        Fail ("board $($arguments -join ' ') failed: " + ($out | Out-String).Trim())
+    }
+    $text = ($out | Where-Object { $_ -is [string] }) -join "`n"
+    if ($text) { return $text | ConvertFrom-Json }
+}
+
+Say "board $BoardUrl"
+Board $admin @('worker', 'list') | Out-Null
+
+# Register each worker, or give it a new token if it exists.
+$workers = @(
+    @{ id = 'release-notes-planner'; kind = 'agent'; can = 'release-notes.run'; role = 'planner' },
+    @{ id = 'pr-summariser'; kind = 'agent'; can = 'summarise-pr'; role = 'summariser' },
+    @{ id = 'release-notes-agent'; kind = 'agent'; can = 'release-notes.draft'; role = 'drafter' },
+    @{ id = 'release-notes-translator'; kind = 'agent'; can = 'translate'; role = 'translator' },
+    @{ id = $Person; kind = 'human'; can = 'sign-off' },
+    @{ id = 'github'; kind = 'connector' }
+)
+$tokens = @{}
+foreach ($w in $workers) {
+    if (Board $admin @('worker', 'show', $w.id) -Quiet) {
+        $reply = Board $admin @('worker', 'rotate-token', $w.id)
+        $verb = 'new token for'
+    } else {
+        $register = @('worker', 'register', '--id', $w.id, '--kind', $w.kind, '--owner', $Person)
+        if ($w.can) { $register += @('--can', $w.can) }
+        $reply = Board $admin $register
+        $verb = 'registered'
+    }
+    $tokens[$w.id] = $reply.token
+    [IO.File]::WriteAllText((Join-Path $demoDir "$($w.id).token"), $reply.token, $utf8)
+    Say "$verb $($w.id) ($($w.kind))"
+}
+
+# Start a process with extra environment variables, which it inherits.
+$processes = @()
+function Start-WithEnv([string]$name, [string]$dir, [string[]]$arguments, [hashtable]$vars) {
+    $saved = @{}
+    foreach ($k in $vars.Keys) {
+        $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+        [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Process')
+    }
+    try {
+        $log = Join-Path $demoDir "$name.log"
+        $p = Start-Process -FilePath 'node' -ArgumentList $arguments -WorkingDirectory $dir `
+            -NoNewWindow -PassThru -RedirectStandardOutput "$log.out" -RedirectStandardError $log
+    } finally {
+        foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
+    }
+    Say "started $name (pid $($p.Id)), log .magent\demo\$name.log"
+    $script:processes += $p
+}
+
+try {
+    foreach ($w in $workers | Where-Object { $_.role }) {
+        Start-WithEnv $w.id $workerDir @('dist/main.js', '--role', $w.role, '--repo', "`"$root`"") `
+            @{ BOARD_URL = $BoardUrl; BOARD_TOKEN = $tokens[$w.id] }
+    }
+    if ($IntakeEnv) {
+        if (-not (Test-Path $IntakeEnv)) { Fail "no file $IntakeEnv" }
+        $vars = @{}
+        foreach ($line in Get-Content $IntakeEnv) {
+            if ($line -match '^\s*(#|$)') { continue }
+            if ($line -notmatch '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') { continue }
+            $vars[$Matches[1]] = $Matches[2].Trim('"').Trim("'")
+        }
+        # The connector token is this run's; the file's BOARD_TOKEN, if any, is ignored.
+        $vars['BOARD_URL'] = $BoardUrl
+        $vars['BOARD_TOKEN'] = $tokens['github']
+        $vars['INTAKE_STATE'] = Join-Path $demoDir 'intake-state.json'
+        $vars['WEBHOOK_DELIVERIES'] = Join-Path $demoDir 'intake-deliveries.json'
+        Say "GitHub intake for $($vars['GITHUB_REPO']), settings from $IntakeEnv"
+        Start-WithEnv 'github-intake' $intakeDir @('dist/main.js', '--poll-seconds', "$PollSeconds") $vars
+    }
+
+    $seen = @{}
+    foreach ($t in @(Board $admin @('task', 'list', '--type', 'release-notes.run'))) { if ($t) { $seen[$t.id] = $true } }
+    if ($Range) {
+        $run = Board $tokens[$Person] @('task', 'create', '--type', 'release-notes.run',
+            '--title', "Release notes for $Range", '--input', "range=$Range")
+        $runId = $run.task.id
+        Say "created run $runId for $Range"
+    } else {
+        Say 'waiting for a run: label an issue task:release-notes (with range: v0.2..v0.3 in a yaml block),'
+        Say "or: board task create --type release-notes.run --title ... --input range=v0.2..v0.3"
+        $runId = $null
+        while (-not $runId) {
+            Start-Sleep -Seconds 5
+            foreach ($t in @(Board $admin @('task', 'list', '--type', 'release-notes.run'))) {
+                if ($t -and -not $seen[$t.id]) { $runId = $t.id; Say "run $runId : $($t.title)" }
+            }
+        }
+    }
+
+    $asked = @{}
+    $last = ''
+    while ($true) {
+        $tree = @(Board $admin @('task', 'tree', $runId))
+        $view = ($tree | ForEach-Object { "{0,-18} {1,-20} {2}" -f $_.state, $_.task_type, $_.title }) -join "`n"
+        if ($view -ne $last) { Write-Host "`n$view"; $last = $view }
+        $open = $tree | Where-Object { $_.state -ne 'done' -and $_.state -ne 'cancelled' }
+        if ($tree.Count -gt 1 -and -not $open) { break }
+        if ($tree[0].state -eq 'cancelled') { Say 'the run was cancelled'; break }
+
+        foreach ($t in $tree | Where-Object { $_.state -eq 'awaiting_approval' -and -not $asked["$($_.id)/$($_.version)"] }) {
+            $asked["$($t.id)/$($t.version)"] = $true
+            $events = @(Board $admin @('task', 'events', $t.id))
+            $result = ($events | Where-Object { $_.kind.type -eq 'result_submitted' } | Select-Object -Last 1).kind.result
+            $text = if ($result.markdown) { $result.markdown } elseif ($result.text) { $result.text } else { $result | ConvertTo-Json -Depth 8 }
+            Write-Host "`n--- $($t.task_type): $($t.title) ---`n$text`n---"
+            $answer = Read-Host 'Approve this result? [Y]es, [n]o (reject with feedback), [s]kip for now'
+            if ($answer -match '^[nN]') {
+                $feedback = Read-Host 'Feedback for the next attempt'
+                Board $admin @('reject', $t.id, '--feedback', $feedback) | Out-Null
+                Say "rejected $($t.id)"
+            } elseif ($answer -notmatch '^[sS]') {
+                Board $admin @('approve', $t.id) | Out-Null
+                Say "approved $($t.id)"
+            }
+        }
+        foreach ($t in $tree | Where-Object { $_.task_type -eq 'sign-off' -and $_.state -eq 'queued' -and -not $asked["$($_.id)/$($_.version)"] }) {
+            $asked["$($t.id)/$($t.version)"] = $true
+            $answer = Read-Host "`n$($t.title): [S]hip or [h]old?"
+            $decision = if ($answer -match '^[hH]') { 'hold' } else { 'ship' }
+            $lease = Board $tokens[$Person] @('claim', $t.id)
+            $file = Join-Path $demoDir 'sign-off.json'
+            [IO.File]::WriteAllText($file, "{`"decision`":`"$decision`"}", $utf8)
+            Board $tokens[$Person] @('submit', $lease.lease.id, '--result-file', $file) | Out-Null
+            Say "$Person signed off: $decision (the admin token approves it next)"
+        }
+        Start-Sleep -Seconds 5
+    }
+
+    Write-Host ''
+    Say "the run's tree is finished. Metrics from $Db :"
+    & $board metrics --db (Join-Path $root $Db)
+    if ($IntakeEnv) {
+        Say "the intake writes the final status comment within 30 s; press Enter once it shows on the issue"
+        Read-Host | Out-Null
+    }
+} finally {
+    foreach ($p in $processes) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue } }
+    Say 'stopped the workers'
+}

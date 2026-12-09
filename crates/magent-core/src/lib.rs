@@ -3,7 +3,8 @@
 //! Types for tasks, actors, commands and events, and the pure state machine:
 //! [`decide`] turns a command into events (or a [`Rejection`]) and [`apply`]
 //! folds one event into a task; [`apply_worker`] does the same for a worker's
-//! stream. Nothing here does I/O: storage, policy and
+//! stream, and [`metrics`] reads the ladder's rates from the log. Nothing
+//! here does I/O: storage, policy and
 //! HTTP live in other crates and call in.
 
 mod actor;
@@ -11,6 +12,7 @@ mod command;
 mod event;
 mod ids;
 mod machine;
+mod metrics;
 mod spawn;
 mod task;
 mod worker;
@@ -23,6 +25,7 @@ pub use machine::{
     ApplyError, Ctx, LiveLease, Rejection, TypePolicy, UploadedTranscript, apply, apply_worker,
     decide, decide_worker,
 };
+pub use metrics::{Counts, Metrics, MetricsRow, UNKNOWN_VERSION, metrics};
 pub use spawn::{
     Child, MAX_STEP_LEN, PIPELINE_SOURCE, Plan, PlanStep, SpawnLimits, child_key, plan_children,
 };

@@ -42,6 +42,9 @@ pub enum Top {
     /// Check the tasks and workers tables against the event log, or rebuild
     /// them.
     Replay(ReplayArgs),
+    /// Approval and rework rates per task type and worker version, read
+    /// from the event log.
+    Metrics(MetricsArgs),
 }
 
 /// Where the board is and who is asking. Global, so it may come before or
@@ -379,6 +382,19 @@ pub struct ReplayArgs {
     /// Throw the tasks table away and fold it again from the log.
     #[arg(long)]
     pub rebuild: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MetricsArgs {
+    /// The SQLite database file.
+    #[arg(long, default_value = "board.sqlite")]
+    pub db: PathBuf,
+    /// Only this task type.
+    #[arg(long = "type", value_name = "TYPE")]
+    pub task_type: Option<String>,
+    /// Print the report as one line of JSON instead of tables.
+    #[arg(long)]
+    pub json: bool,
 }
 
 fn split(raw: &str) -> Result<(&str, &str), String> {

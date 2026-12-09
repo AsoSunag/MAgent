@@ -2,7 +2,7 @@
 // before anything is parsed, a bad or missing one is refused with 401 and
 // creates nothing, and a delivery id is acted on once.
 
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -69,6 +69,67 @@ describe("delivery ids", () => {
       expect(corrupt).toEqual([path]);
       await store.add("ghi");
       expect(await new FileDeliveries(path).has("ghi")).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a deliveries file that fails", () => {
+  const ping = Buffer.from(JSON.stringify(payload("ping")));
+
+  function bare(deliveries: MemoryDeliveries, lines: string[]): Webhook {
+    return new Webhook({
+      secret: SECRET,
+      repo: "AsoSunag/MAgent",
+      botLogin: null,
+      deliveries,
+      readIssue: () => Promise.resolve(null),
+      handle: () => Promise.reject(new Error("not reached")),
+      serial: new Serial(),
+      log: (line) => lines.push(line),
+    });
+  }
+
+  it("answers 200 when the delivery was handled but its id could not be saved", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "magent-deliveries-"));
+    try {
+      // A directory where the temp file goes: the read finds no file, the write fails.
+      const path = join(dir, "deliveries.json");
+      await mkdir(`${path}.tmp`);
+      const lines: string[] = [];
+      const reply = await bare(new FileDeliveries(path), lines).receive(
+        headers("ping", ping, "d-unsaved"),
+        ping,
+      );
+      expect(reply.status).toBe(200);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("delivery d-unsaved (ping) was handled, but its id was not saved");
+      expect(lines[0]).toContain(`could not write ${path}`);
+      expect(lines[0]).toContain("WEBHOOK_DELIVERIES");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("answers 500 and handles nothing when the ids cannot be read", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "magent-deliveries-"));
+    try {
+      const blocker = join(dir, "blocker");
+      await writeFile(blocker, "");
+      const path = join(blocker, "deliveries.json");
+      const lines: string[] = [];
+      const reply = await bare(new FileDeliveries(path), lines).receive(
+        headers("ping", ping, "d-unread"),
+        ping,
+      );
+      expect(reply.status).toBe(500);
+      expect(reply.body).toEqual({
+        ok: false,
+        error: "the delivery ids could not be read; redeliver to retry",
+      });
+      expect(lines[0]).toContain("delivery d-unread (ping) not handled");
+      expect(lines[0]).toContain(`could not read ${path}`);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
