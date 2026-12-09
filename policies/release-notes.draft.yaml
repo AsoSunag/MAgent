@@ -2,16 +2,20 @@
 # Read and checked at startup: an unknown key, a bad value or a schema that
 # does not compile stops the server with this file's name and the reason.
 type: release-notes.draft
-autonomy: L2                # L0 to L2 wait for approval after submit; L3 and L4 go to done
+autonomy: L2                # L0 to L2 wait for approval; L4 applies on submit; L3 too, but a sample waits
 create:
   kinds: [human, pipeline, connector]   # who may create; only the creator or the admin updates or cancels
 claim:
   kinds: [agent]             # agent and human may claim; a person claims through a human worker record
   workers: [release-notes-agent]        # leave out to allow any worker with the capability
-approve:                    # who reviews a result awaiting approval; never its submitter
+approve:                    # who reviews a result awaiting approval; never its submitter, unless an admin
   kinds: [human]             # only humans approve: agent, pipeline or connector stops startup
   # a workers list (such as [gautier]) limits who reviews; left out, any person
 lease_seconds: 300
+transcripts:                # session transcripts a person attached on submit (D8)
+  retain_days: 90           # then the sweeper deletes them and writes transcript_expired
+  # a read block (kinds and workers, like approve) limits who reads them besides
+  # admins, the creator and the submitter; left out, whoever may approve. Never agents.
 # In a release-notes.run, the draft is a child that waits on one summarise-pr
 # per merged PR and builds the notes from their results (handed over on claim
 # from Day 2), in the run's language: French for the demo. Created on its

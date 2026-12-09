@@ -1,0 +1,26 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: "event(2, EventKind::ResultSubmitted\n{\n    lease: lease_id(1), result: json!({ \"text\": \"Release notes\" }), autonomy:\n    Autonomy::L3, worker_version: Some(\"1.4.0\".into()), review: true,\n})"
+---
+{
+  "seq": 2,
+  "id": "01M9AE35M000000000000009RJ",
+  "task_id": "01M9AE35M00000000000000001",
+  "version": 2,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "human",
+    "id": "gautier"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "result_submitted",
+    "lease": "01M9AE35M000000000000000Z9",
+    "result": {
+      "text": "Release notes"
+    },
+    "autonomy": "L3",
+    "worker_version": "1.4.0",
+    "review": true
+  }
+}

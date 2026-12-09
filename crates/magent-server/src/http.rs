@@ -23,8 +23,8 @@
 //! | `POST /leases/{id}/submit`   | submit the `result`, attaching the confirmed `transcripts` |
 //! | `POST /leases/{id}/transcripts` | upload a redacted transcript, with the claim's upload token; 201 |
 //! | `GET /leases/{id}/transcripts`  | the claim's uploads, for its holder     |
-//! | `GET /tasks/{id}/transcripts`   | the transcripts attached to a task     |
-//! | `GET /transcripts/{id}`         | one attached transcript, as JSON lines |
+//! | `GET /tasks/{id}/transcripts`   | the transcripts attached to a task, for its readers |
+//! | `GET /transcripts/{id}`         | one attached transcript, as JSON lines, for its readers |
 //! | `POST /workers`              | register a worker; 201 with its token     |
 //! | `GET /workers`               | every worker                              |
 //! | `GET /workers/{id}`          | one worker, with its events               |
@@ -37,6 +37,9 @@
 //! one claim, it uploads transcripts and does nothing else. An upload is not
 //! a command and writes no event; the submit that confirms it writes
 //! `transcript_attached`.
+//!
+//! A claim of a task with deps also answers with `dep_results`: each dep's
+//! step name (for a pipeline child) and its applied result (week 3, T2.2).
 //!
 //! A claim and a heartbeat also answer with the live `lease` (id, worker,
 //! expiry), so a worker knows its lease id and when to heartbeat next. Both
@@ -73,7 +76,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use ulid::Ulid;
 
-use crate::app::{App, HandleError, Outcome, Principal, Refusal};
+use crate::app::{App, DepResult, HandleError, Outcome, Principal, Refusal};
 use crate::inbox::Inbox;
 use crate::transcripts::{MAX_TRANSCRIPT_BYTES, UploadRefusal, UploadToken};
 
@@ -321,6 +324,10 @@ struct CommandBody {
     /// After a person's claim: the claim's transcript upload token, once.
     #[serde(skip_serializing_if = "Option::is_none")]
     upload: Option<UploadToken>,
+    /// After a claim of a task with deps: each dep's step and applied
+    /// result (week 3, T2.2).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dep_results: Vec<DepResult>,
     /// What the command set off in other tasks: a pipeline run's children,
     /// the cancels of a cancelled run's open children, `task_unblocked`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -530,6 +537,12 @@ async fn run(
                 }
                 _ => None,
             };
+            let dep_results = match (&command, &task) {
+                (Command::Claim { .. }, Some(task)) if !task.deps.is_empty() => {
+                    state.app.dep_results(task).await?
+                }
+                _ => Vec::new(),
+            };
             let lease = match live_lease_of(&command, &events) {
                 Some(id) => state
                     .app
@@ -544,6 +557,7 @@ async fn run(
                 events,
                 lease,
                 upload,
+                dep_results,
                 cascade,
             };
             Ok((success, Json(body)).into_response())
@@ -555,6 +569,7 @@ async fn run(
                 events: Vec::new(),
                 lease: None,
                 upload: None,
+                dep_results: Vec::new(),
                 cascade: Vec::new(),
             }),
         )
@@ -837,6 +852,7 @@ impl From<UploadRefusal> for ApiError {
             UploadRefusal::LeaseCancelled(_) => StatusCode::GONE,
             UploadRefusal::Invalid(_) => StatusCode::BAD_REQUEST,
             UploadRefusal::NotFound(_) => StatusCode::NOT_FOUND,
+            UploadRefusal::NotReader(_) => StatusCode::FORBIDDEN,
         };
         ApiError::new(status, refusal.rule(), refusal.reason())
     }
@@ -886,23 +902,24 @@ async fn claim_transcripts(
     Ok(Json(state.app.claim_transcripts(&principal, lease).await??))
 }
 
-/// The transcripts attached to a task, oldest first; any token may read.
+/// The transcripts attached to a task, oldest first, for the readers the
+/// type's `transcripts.read` rule allows (T2.4).
 async fn task_transcripts(
     State(state): State<ApiState>,
-    Caller(_): Caller,
+    Caller(principal): Caller,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<StoredTranscript>>, ApiError> {
     let id = task_id(&id)?;
     if state.app.store().task(id).await?.is_none() {
         return Err(ApiError::not_found(id));
     }
-    Ok(Json(state.app.store().task_transcripts(id).await?))
+    Ok(Json(state.app.task_transcripts(&principal, id).await??))
 }
 
 /// One attached transcript's file, as JSON lines.
 async fn download_transcript(
     State(state): State<ApiState>,
-    Caller(_): Caller,
+    Caller(principal): Caller,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let id: TranscriptId = id.parse().map_err(|_| {
@@ -912,7 +929,7 @@ async fn download_transcript(
             format!("{id:?} is not a transcript id"),
         )
     })?;
-    let (_, bytes) = state.app.attached_transcript(id).await??;
+    let (_, bytes) = state.app.attached_transcript(&principal, id).await??;
     Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], bytes).into_response())
 }
 

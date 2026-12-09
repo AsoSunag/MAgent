@@ -123,6 +123,7 @@ fn event_kinds() -> Vec<EventKind> {
             result: json!({ "markdown": "# v1.3" }),
             autonomy: Autonomy::L2,
             worker_version: Some("1.4.0".into()),
+            review: false,
         },
         EventKind::ResultApproved {
             worker_version: Some("1.4.0".into()),
@@ -154,6 +155,15 @@ fn event_kinds() -> Vec<EventKind> {
         },
         // Week 3, T1.1.
         EventKind::TaskUnblocked,
+        // Week 3, T2.3 and T2.4.
+        EventKind::ResultApplied {
+            worker_version: Some("1.4.0".into()),
+        },
+        EventKind::TranscriptExpired {
+            transcript: TranscriptId(ulid(500)),
+            attached_at: T0,
+            retain_days: 90,
+        },
     ]
 }
 
@@ -333,7 +343,7 @@ fn events_round_trip() {
 #[test]
 fn event_json_is_frozen() {
     let kinds = event_kinds();
-    assert_eq!(kinds.len(), 14, "one snapshot per event kind");
+    assert_eq!(kinds.len(), 16, "one snapshot per event kind");
     for (n, kind) in kinds.into_iter().enumerate() {
         let name = kind.name();
         insta::assert_json_snapshot!(name, event(n as u64 + 1, kind));
@@ -357,6 +367,21 @@ fn event_json_is_frozen() {
     );
     created.actor = Actor::Pipeline { task: task_id(9) };
     insta::assert_json_snapshot!("task_created_by_pipeline", created);
+    // Week 3, T2.3: an L3 result held back as the review sample says so;
+    // every other result reads as before.
+    insta::assert_json_snapshot!(
+        "result_submitted_for_review",
+        event(
+            2,
+            EventKind::ResultSubmitted {
+                lease: lease_id(1),
+                result: json!({ "text": "Release notes" }),
+                autonomy: Autonomy::L3,
+                worker_version: Some("1.4.0".into()),
+                review: true,
+            }
+        )
+    );
     // Change C: cancelling a claimed task names the lease it ends.
     let lease = lease_id(1);
     insta::assert_json_snapshot!(
@@ -382,6 +407,14 @@ fn command_json_is_frozen() {
             lease: lease_id(1),
             result: json!({ "markdown": "# v1.3" }),
             transcripts: vec![TranscriptId(ulid(500))],
+        }
+    );
+    // Week 3, T2.4: issued by the sweeper only.
+    insta::assert_json_snapshot!(
+        "expire_transcript",
+        Command::ExpireTranscript {
+            id: task_id(1),
+            transcript: TranscriptId(ulid(500)),
         }
     );
 }

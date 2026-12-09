@@ -58,6 +58,7 @@ const POLICIES: &[(&str, &str)] = &[
 
 struct Harness {
     app: App,
+    clock: Arc<FakeClock>,
     _dir: TempDir,
 }
 
@@ -80,7 +81,7 @@ async fn harness() -> Harness {
     let clock = Arc::new(FakeClock::new(
         OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap(),
     ));
-    let app = App::open(&config, clock).await.expect("app starts");
+    let app = App::open(&config, clock.clone()).await.expect("app starts");
     register(
         &app,
         new_worker(
@@ -90,7 +91,11 @@ async fn harness() -> Harness {
         ),
     )
     .await;
-    Harness { app, _dir: dir }
+    Harness {
+        app,
+        clock,
+        _dir: dir,
+    }
 }
 
 fn human() -> Actor {
@@ -690,4 +695,192 @@ async fn the_release_notes_run_spawns_its_tree() {
         ]
     );
     assert_eq!(children[2].deps, [children[0].id, children[1].id]);
+}
+
+/// Write a run's children straight to the store, as an earlier application
+/// of `result` would have (T2.1 tests a second one). Returns their ids.
+async fn write_children(h: &Harness, run: &Task, result: &Value) -> Vec<TaskId> {
+    let rule = magent_core::SpawnLimits {
+        types: vec!["step".into(), "review".into()],
+        max_children: 3,
+        max_depth: 1,
+    };
+    let children =
+        magent_core::plan_children(run, result, &rule, 0, || TaskId(Ulid::generate())).unwrap();
+    let ids = children.iter().map(|c| c.id).collect();
+    let note = NewEvent {
+        id: Ulid::generate(),
+        at: h.app.now(),
+        actor: human(),
+        kind: EventKind::CommentAdded {
+            body: "applied before the crash".into(),
+        },
+    };
+    let children = children
+        .iter()
+        .map(|c| NewChild {
+            id: c.id,
+            event: NewEvent {
+                id: Ulid::generate(),
+                at: h.app.now(),
+                actor: Actor::Pipeline { task: run.id },
+                kind: c.event(),
+            },
+        })
+        .collect();
+    h.app
+        .store()
+        .append_with(
+            Some(run.id),
+            Some(run),
+            vec![note],
+            children,
+            Ulid::generate,
+        )
+        .await
+        .unwrap();
+    ids
+}
+
+/// T2.1: a run whose result is applied a second time (a retry after a
+/// crash, or a second claim after the first lease expired) finds every
+/// child by its idempotency key `<run>:<step>` and creates none. The run
+/// still finishes. A plan that differs from the children already made is
+/// refused, not merged, and so is a key held by a task the run did not make.
+#[tokio::test]
+async fn retried_run_creates_no_duplicates() {
+    let h = harness().await;
+    let result = plan(vec![
+        step("first", "step", &[]),
+        step("second", "step", &["first"]),
+        step("check", "review", &["first", "second"]),
+    ]);
+
+    // The first application's children are in; the run is applied again
+    // by a second claim, after the first lease expired.
+    let run = h.create("run", vec![]).await;
+    h.claim(run.id).await;
+    h.clock.advance(time::Duration::seconds(61));
+    h.app.sweep().await.unwrap();
+    let run = h.task(run.id).await;
+    assert_eq!(run.state, TaskState::Queued);
+    let ids = write_children(&h, &run, &result).await;
+    let tasks = h.task_count().await;
+    let (events, done, cascade) = accepted(h.work(run.id, result.clone()).await);
+    assert_eq!(done.state, TaskState::Done);
+    assert!(
+        events.iter().any(|e| e.kind.name() == "result_applied"),
+        "{events:?}"
+    );
+    assert!(cascade.is_empty(), "no child is created twice: {cascade:?}");
+    assert_eq!(h.task_count().await, tasks);
+    let mut children: Vec<TaskId> = h
+        .app
+        .store()
+        .children(run.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    let mut ids = ids;
+    children.sort();
+    ids.sort();
+    assert_eq!(children, ids);
+
+    // A different plan on retry is refused with the reason; nothing lands.
+    for different in [
+        plan(vec![
+            step("first", "step", &[]),
+            step("second", "step", &["first"]),
+        ]),
+        plan(vec![
+            step("first", "step", &[]),
+            step("second", "step", &[]),
+            step("check", "review", &["first", "second"]),
+        ]),
+        plan(vec![
+            step("first", "step", &[]),
+            step("second", "step", &["first"]),
+            step("other", "review", &["first", "second"]),
+        ]),
+    ] {
+        let run = h.create("run", vec![]).await;
+        write_children(&h, &run, &result).await;
+        let tasks = h.task_count().await;
+        let lease = h.claim(run.id).await;
+        let refusal = refused(h.submit(lease, different).await);
+        match refusal {
+            Refusal::State(Rejection::InvalidPlan { reason }) => {
+                assert!(reason.contains("same plan"), "{reason}");
+            }
+            other => panic!("expected invalid_plan, got {other:?}"),
+        }
+        assert_eq!(h.task_count().await, tasks);
+        assert_eq!(h.state(run.id).await, TaskState::Claimed);
+    }
+
+    // A key someone else took is not adopted as the run's child.
+    let run = h.create("run", vec![]).await;
+    let squatter = NewTask {
+        task_type: "step".into(),
+        title: "Step first".into(),
+        inputs: json!({ "n": 1 }),
+        deps: vec![],
+        parent: Some(run.id),
+        priority: 0,
+        source: Source::system("pipeline"),
+        idempotency_key: Some(child_key(run.id, "first")),
+    };
+    accepted(
+        h.app
+            .handle(human(), Command::Create(squatter))
+            .await
+            .unwrap(),
+    );
+    let refusal = refused(h.work(run.id, plan(vec![step("first", "step", &[])])).await);
+    assert_eq!(refusal.rule(), "invalid_plan");
+    h.assert_replays().await;
+}
+
+/// T2.2: a claim hands the task its deps' applied results, each under its
+/// step name, so a child reads what the steps before it produced.
+#[tokio::test]
+async fn a_claim_carries_its_deps_results() {
+    let h = harness().await;
+    let run = h.create("run", vec![]).await;
+    let result = plan(vec![
+        step("first", "step", &[]),
+        step("second", "step", &[]),
+        step("check", "review", &["first", "second"]),
+    ]);
+    let (_, _, cascade) = accepted(h.work(run.id, result).await);
+    let ids: Vec<TaskId> = cascade.iter().map(|e| e.task_id.unwrap()).collect();
+    accepted(h.work(ids[0], json!({ "summary": "one" })).await);
+    accepted(h.work(ids[1], json!({ "summary": "two" })).await);
+
+    let check = h.task(ids[2]).await;
+    assert_eq!(check.state, TaskState::Queued);
+    let deps = h.app.dep_results(&check).await.unwrap();
+    let got: Vec<(Option<&str>, &Value)> = deps
+        .iter()
+        .map(|d| (d.step.as_deref(), &d.result))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Some("first"), &json!({ "summary": "one" })),
+            (Some("second"), &json!({ "summary": "two" }))
+        ]
+    );
+    assert_eq!(deps[0].task, ids[0]);
+    assert_eq!(deps[0].task_type, "step");
+
+    // A dep no pipeline made has no step name.
+    let plain = h.create("step", vec![]).await;
+    accepted(h.work(plain.id, json!({ "summary": "by hand" })).await);
+    let after = h.create("step", vec![plain.id]).await;
+    let deps = h.app.dep_results(&after).await.unwrap();
+    assert_eq!(deps[0].step, None);
+    assert_eq!(deps[0].result, json!({ "summary": "by hand" }));
 }

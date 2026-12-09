@@ -228,6 +228,39 @@ fn version_suffix(version: Option<&str>) -> String {
     version.map(|v| format!(" at {v}")).unwrap_or_default()
 }
 
+/// A run and the tasks below it, one line each, indented by depth:
+/// state, type, the step name for a pipeline child, and the id (T2.5).
+/// `tasks` is every task on the board; the tree starts at `root`.
+pub fn task_tree(root: &Task, tasks: &[Task]) -> String {
+    fn line(out: &mut String, task: &Task, depth: usize, tasks: &[Task]) {
+        let step = match (task.parent, &task.idempotency_key) {
+            (Some(parent), Some(key)) => key
+                .strip_prefix(&format!("{parent}:"))
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let deps = if task.deps.is_empty() {
+            String::new()
+        } else {
+            format!("  (deps {})", task.deps.len())
+        };
+        out.push_str(&format!(
+            "{}{:<17}  {}{step}  {}{deps}\n",
+            "  ".repeat(depth),
+            task.state.as_str(),
+            task.task_type,
+            task.id,
+        ));
+        for child in tasks.iter().filter(|t| t.parent == Some(task.id)) {
+            line(out, child, depth + 1, tasks);
+        }
+    }
+    let mut out = String::new();
+    line(&mut out, root, 0, tasks);
+    out
+}
+
 /// One line per event: version, time, actor, kind and what matters in it.
 pub fn event_line(event: &Event) -> String {
     let version = event
@@ -266,11 +299,22 @@ pub fn event_line(event: &Event) -> String {
         EventKind::ResultSubmitted {
             autonomy,
             worker_version,
+            review,
             ..
         } => format!(
-            "at {autonomy:?}{}",
+            "at {autonomy:?}{}{}",
+            version_suffix(worker_version.as_deref()),
+            if *review { ", held for review" } else { "" }
+        ),
+        EventKind::ResultApplied { worker_version } => format!(
+            "result{} applied without review",
             version_suffix(worker_version.as_deref())
         ),
+        EventKind::TranscriptExpired {
+            transcript,
+            retain_days,
+            ..
+        } => format!("transcript {transcript} deleted after {retain_days} days"),
         EventKind::TranscriptAttached {
             session,
             bytes,

@@ -209,6 +209,25 @@ pub async fn task(args: TaskArgs) -> anyhow::Result<ExitCode> {
                     .collect()
             })?;
         }
+        TaskCommand::Tree { id } => {
+            // Every task, then the run's subtree: the board has no tree
+            // route, and a run's children are found by their parent.
+            let root: Task =
+                serde_json::from_value(client.fetch(Method::GET, &task_path(id), &[], None).await?)
+                    .context("unexpected answer from the board")?;
+            let all: Vec<Task> =
+                serde_json::from_value(client.fetch(Method::GET, "/tasks", &[], None).await?)
+                    .context("unexpected answer from the board")?;
+            let mut tree = vec![root.clone()];
+            let mut n = 0;
+            while n < tree.len() {
+                let parent = tree[n].id;
+                tree.extend(all.iter().filter(|t| t.parent == Some(parent)).cloned());
+                n += 1;
+            }
+            let value = serde_json::to_value(&tree)?;
+            client.print(&value, |_: Vec<Task>| output::task_tree(&root, &tree))?;
+        }
         TaskCommand::Update(update) => task_update(&client, update).await?,
         TaskCommand::Cancel { id, reason } => {
             let path = format!("{}/cancel", task_path(id));

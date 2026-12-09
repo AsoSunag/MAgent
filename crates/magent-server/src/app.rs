@@ -2,14 +2,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use magent_core::{
-    ADMIN_ID, Actor, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, NewTask, Rejection,
-    Task, TaskId, TaskState, TokenId, Worker, WorkerId, WorkerKind, decide, decide_worker,
-    plan_children,
+    ADMIN_ID, Actor, Autonomy, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, NewTask,
+    Rejection, Task, TaskId, TaskState, TokenId, Worker, WorkerId, WorkerKind, child_key, decide,
+    decide_worker, plan_children,
 };
 use magent_policy::{
     Decision, Denial, LoadError, Policy, PolicySet, Scope, authorize_as, check_scope,
 };
-use magent_store::{Appended, AppendedWorker, NewChild, NewEvent, Store, StoreError, TokenOwner};
+use magent_store::{
+    Appended, AppendedWorker, NewChild, NewEvent, SampleGuard, Store, StoreError, TokenOwner,
+};
 use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
 
@@ -375,8 +377,17 @@ impl App {
                 .await;
         }
 
-        // 3. What the command does to the task.
-        let ctx = self
+        // 3. What the command does to the task. T2.3: an L3 submit is the
+        // review sample when the type's L3 count says so; the append checks
+        // the count again, so two submits racing cannot both skip review.
+        let guard = match &command {
+            Command::Submit { .. } if policy.autonomy() == Autonomy::L3 => Some(SampleGuard {
+                task_type: task_type.clone(),
+                prior: self.store.l3_results(&task_type).await?,
+            }),
+            _ => None,
+        };
+        let mut ctx = self
             .context(
                 &actor,
                 &command,
@@ -386,6 +397,9 @@ impl App {
                 now,
             )
             .await?;
+        if let Some(guard) = &guard {
+            ctx.review = policy.review().samples(guard.prior + 1);
+        }
         let kinds = match decide(&command, task.as_ref(), &ctx) {
             Ok(kinds) => kinds,
             Err(rejection) => {
@@ -468,12 +482,13 @@ impl App {
             let spawning = !children.is_empty();
             match self
                 .store
-                .append_with(
+                .append_guarded(
                     Some(task_id),
                     task.as_ref(),
                     events,
                     children,
                     Ulid::generate,
+                    guard,
                 )
                 .await
             {
@@ -585,6 +600,18 @@ impl App {
             if matches!(command, Command::Cancel { .. }) && task.state == TaskState::Done {
                 ctx.open_children = self.store.has_open_descendants(task.id).await?;
             }
+            // T2.4: a transcript expires once attached to this task for
+            // longer than the type keeps them.
+            if let Command::ExpireTranscript { transcript, .. } = command
+                && let Some(stored) = self.store.transcript(*transcript).await?
+                && stored.task == task.id
+                && let Some(attached_at) = stored.attached_at
+            {
+                let retain_days = policy.transcripts().retain_days;
+                if now > attached_at + Duration::days(i64::from(retain_days)) {
+                    ctx.expiring = Some((stored.id, attached_at, retain_days));
+                }
+            }
         }
         // D8: the transcripts a submit may attach are those still waiting
         // on its lease.
@@ -624,10 +651,12 @@ impl App {
         let (Some(rule), Some(run)) = (policy.spawn(), task) else {
             return Ok(Ok(Vec::new()));
         };
-        let applies = kinds.iter().any(|k| match k {
-            EventKind::ResultSubmitted { autonomy, .. } => !autonomy.requires_approval(),
-            EventKind::ResultApproved { .. } => true,
-            _ => false,
+        // Applied: an approval, or an L3 or L4 result that needs no review.
+        let applies = kinds.iter().any(|k| {
+            matches!(
+                k,
+                EventKind::ResultApplied { .. } | EventKind::ResultApproved { .. }
+            )
         });
         let result = match command {
             Command::Submit { result, .. } => result.clone(),
@@ -670,6 +699,12 @@ impl App {
         if !applies {
             return Ok(Ok(Vec::new()));
         }
+        // T2.1: a run applied again finds the children it already made.
+        match self.existing_children(run, &children).await? {
+            Existing::None => {}
+            Existing::Same => return Ok(Ok(Vec::new())),
+            Existing::Different(reason) => return Ok(Err(Rejection::InvalidPlan { reason })),
+        }
         let actor = Actor::Pipeline { task: run.id };
         Ok(Ok(children
             .iter()
@@ -683,6 +718,102 @@ impl App {
                 },
             })
             .collect()))
+    }
+
+    /// Whether a run's children already exist, as a result applied a second
+    /// time would find them (T2.1): looked up by their idempotency keys
+    /// `<run>:<step>`. The same plan finds every child, made by this run,
+    /// with the same type, title, inputs and deps, and no other child of the
+    /// run: nothing more is created. A plan that differs, or a key held by a
+    /// task this run did not make, is refused rather than merged.
+    async fn existing_children(
+        &self,
+        run: &Task,
+        plan: &[magent_core::Child],
+    ) -> Result<Existing, StoreError> {
+        let mut found = Vec::with_capacity(plan.len());
+        for child in plan {
+            found.push(
+                self.store
+                    .task_by_idempotency_key(&child_key(run.id, &child.step))
+                    .await?,
+            );
+        }
+        let made = self.store.children(run.id).await?;
+        let by_run = Actor::Pipeline { task: run.id };
+        let made_by_run = made.iter().filter(|t| t.created_by == by_run).count();
+        if found.iter().all(Option::is_none) && made_by_run == 0 {
+            return Ok(Existing::None);
+        }
+        let differ = |why: String| {
+            Ok(Existing::Different(format!(
+                "run {} already created children and this plan differs from them: {why}; \
+                 a retried run must send the same plan",
+                run.id
+            )))
+        };
+        // The new ids the plan minted, mapped to the ids already in use.
+        let mut ids = std::collections::BTreeMap::new();
+        for (child, existing) in plan.iter().zip(&found) {
+            match existing {
+                Some(task) => {
+                    ids.insert(child.id, task.id);
+                }
+                None => return differ(format!("step {:?} has no child", child.step)),
+            }
+        }
+        for (child, existing) in plan.iter().zip(&found) {
+            let task = existing.as_ref().expect("checked above");
+            let deps: Vec<TaskId> = child.task.deps.iter().map(|d| ids[d]).collect();
+            let same = task.created_by == by_run
+                && task.parent == Some(run.id)
+                && task.task_type == child.task.task_type
+                && task.title == child.task.title
+                && task.inputs == child.task.inputs
+                && task.deps == deps;
+            if !same {
+                return differ(format!("step {:?} does not match its child", child.step));
+            }
+        }
+        if made_by_run != plan.len() {
+            return differ(format!(
+                "the run has {made_by_run} children, the plan {}",
+                plan.len()
+            ));
+        }
+        Ok(Existing::Same)
+    }
+
+    /// What a claimed task's deps produced (T2.2): for each dep, in the
+    /// task's order, its step name in the run's plan (for a pipeline child)
+    /// and its applied result. The drafter reads the summaries this way and
+    /// the translator the draft, with no extra route. A dep that is not done
+    /// has no applied result, and shows `null`.
+    pub async fn dep_results(&self, task: &Task) -> Result<Vec<DepResult>, StoreError> {
+        let mut out = Vec::with_capacity(task.deps.len());
+        for dep in &task.deps {
+            let Some(dep) = self.store.task(*dep).await? else {
+                continue;
+            };
+            let step = match (dep.parent, &dep.idempotency_key) {
+                (Some(parent), Some(key)) if dep.source.system == magent_core::PIPELINE_SOURCE => {
+                    key.strip_prefix(&format!("{parent}:")).map(str::to_owned)
+                }
+                _ => None,
+            };
+            let result = if dep.state == TaskState::Done {
+                self.submitted_result(dep.id).await?
+            } else {
+                None
+            };
+            out.push(DepResult {
+                task: dep.id,
+                step,
+                task_type: dep.task_type,
+                result: result.unwrap_or(serde_json::Value::Null),
+            });
+        }
+        Ok(out)
     }
 
     /// The result awaiting approval: the task's latest `result_submitted`.
@@ -901,6 +1032,30 @@ impl App {
             .await?;
         Ok(appended.worker)
     }
+}
+
+/// One dep's applied result, as a claim returns it (T2.2).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct DepResult {
+    pub task: TaskId,
+    /// The dep's step name in its run's plan; absent for a dep that no
+    /// pipeline created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    pub task_type: String,
+    /// The result that was approved or applied; `null` if the dep is not
+    /// done.
+    pub result: serde_json::Value,
+}
+
+/// What a run's plan finds when it is applied (T2.1).
+enum Existing {
+    /// No child yet: create them all.
+    None,
+    /// Every child already exists as the plan describes it.
+    Same,
+    /// Some exist, and the plan does not match them.
+    Different(String),
 }
 
 enum Loaded {

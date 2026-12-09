@@ -16,7 +16,8 @@ mod tokens;
 mod transcripts;
 
 pub use app::{
-    ADMIN_ACTOR_ID, App, Config, HandleError, MAX_ATTEMPTS, Outcome, Principal, Refusal, StartError,
+    ADMIN_ACTOR_ID, App, Config, DepResult, HandleError, MAX_ATTEMPTS, Outcome, Principal, Refusal,
+    StartError,
 };
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use http::{ApiError, refusal_status, router};

@@ -22,6 +22,82 @@ pub struct Policy {
     input_schema: Schema,
     output_schema: Option<Schema>,
     spawn: Option<SpawnRule>,
+    review: ReviewRule,
+    transcripts: TranscriptsRule,
+}
+
+/// How often a person reviews an L3 result (week 3, T2.3): the first result
+/// of the type, then one in every `sample_every`, counted per task type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewRule {
+    #[serde(default = "ReviewRule::default_sample_every")]
+    pub sample_every: u32,
+}
+
+impl ReviewRule {
+    pub const DEFAULT_SAMPLE_EVERY: u32 = 5;
+
+    fn default_sample_every() -> u32 {
+        Self::DEFAULT_SAMPLE_EVERY
+    }
+
+    /// Whether the `n`th L3 result of the type (counting from 1) is held
+    /// for review: the 1st, then every `sample_every`th after it.
+    pub fn samples(&self, n: u64) -> bool {
+        n >= 1 && (n - 1).is_multiple_of(u64::from(self.sample_every.max(1)))
+    }
+}
+
+impl Default for ReviewRule {
+    fn default() -> Self {
+        ReviewRule {
+            sample_every: Self::DEFAULT_SAMPLE_EVERY,
+        }
+    }
+}
+
+/// How long a type's session transcripts are kept, and who may read them
+/// (week 3, T2.4, carried over from the week 2 gate review).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptsRule {
+    /// Days from attachment until the sweeper deletes the file and writes
+    /// `transcript_expired`.
+    #[serde(default = "TranscriptsRule::default_retain_days")]
+    pub retain_days: u32,
+    /// Who may read them besides admins, the task's creator and the
+    /// submitter. Left out, the type's `approve` rule decides.
+    #[serde(default)]
+    pub read: Option<ReadRule>,
+}
+
+impl TranscriptsRule {
+    pub const DEFAULT_RETAIN_DAYS: u32 = 90;
+
+    fn default_retain_days() -> u32 {
+        Self::DEFAULT_RETAIN_DAYS
+    }
+}
+
+impl Default for TranscriptsRule {
+    fn default() -> Self {
+        TranscriptsRule {
+            retain_days: Self::DEFAULT_RETAIN_DAYS,
+            read: None,
+        }
+    }
+}
+
+/// Who may read a type's transcripts, like `approve`: people only.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadRule {
+    #[serde(default = "ApproveRule::default_kinds")]
+    pub kinds: Vec<ActorKind>,
+    /// The human workers allowed to read. Absent means any person.
+    #[serde(default)]
+    pub workers: Option<Vec<WorkerId>>,
 }
 
 /// What a pipeline type's run may create when its result is applied (week
@@ -172,6 +248,10 @@ struct PolicyFile {
     output_schema: Option<Value>,
     #[serde(default)]
     spawn: Option<SpawnRule>,
+    #[serde(default)]
+    review: Option<ReviewRule>,
+    #[serde(default)]
+    transcripts: TranscriptsRule,
 }
 
 impl Policy {
@@ -259,6 +339,38 @@ impl Policy {
                 ));
             }
         }
+        if let Some(review) = &file.review {
+            if file.autonomy != Autonomy::L3 {
+                return Err(format!(
+                    "review: only an L3 type samples results for review, this type is {:?}",
+                    file.autonomy
+                ));
+            }
+            if review.sample_every < 1 {
+                return Err("review.sample_every: must be at least 1".to_owned());
+            }
+        }
+        if file.transcripts.retain_days < 1 {
+            return Err("transcripts.retain_days: must be at least 1".to_owned());
+        }
+        if let Some(read) = &file.transcripts.read {
+            // Agents and connectors never read a person's session.
+            if read.kinds.is_empty() {
+                return Err("transcripts.read.kinds: must name at least one actor kind".to_owned());
+            }
+            if let Some(kind) = read.kinds.iter().find(|k| !matches!(k, ActorKind::Human)) {
+                return Err(format!(
+                    "transcripts.read.kinds: only humans can read transcripts, found {}",
+                    kind.as_str()
+                ));
+            }
+            if read.workers.as_ref().is_some_and(Vec::is_empty) {
+                return Err(
+                    "transcripts.read.workers: must name at least one worker, or be left out to allow any person"
+                        .to_owned(),
+                );
+            }
+        }
         let input_schema =
             Schema::compile(file.input_schema).map_err(|e| format!("input_schema: {e}"))?;
         let output_schema = file
@@ -276,6 +388,8 @@ impl Policy {
             input_schema,
             output_schema,
             spawn: file.spawn,
+            review: file.review.unwrap_or_default(),
+            transcripts: file.transcripts,
         })
     }
 
@@ -314,6 +428,16 @@ impl Policy {
     /// The pipeline rule, for a type whose runs create children.
     pub fn spawn(&self) -> Option<&SpawnRule> {
         self.spawn.as_ref()
+    }
+
+    /// How often an L3 result waits for review.
+    pub fn review(&self) -> &ReviewRule {
+        &self.review
+    }
+
+    /// Transcript retention and readers.
+    pub fn transcripts(&self) -> &TranscriptsRule {
+        &self.transcripts
     }
 
     /// The values `magent_core::decide` takes from the policy.

@@ -109,6 +109,8 @@ pub enum TaskCommand {
     Show { id: TaskId },
     /// Show a task's events, refusals included.
     Events { id: TaskId },
+    /// Show a pipeline run and every task below it, with their states.
+    Tree { id: TaskId },
     /// Change a task's title, inputs or priority while it is not claimed.
     Update(UpdateArgs),
     /// Cancel a task; a claimed one loses its lease.

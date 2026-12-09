@@ -372,3 +372,212 @@ async fn inbox_lists_what_the_token_may_claim_and_review() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(api.inbox(&api.dana).await, (vec![], vec![by_agent]));
 }
+
+/// Decided 9 December 2026: an admin may approve their own work, so the
+/// one person on a small board can sign off. gautier submits through his
+/// desk record, cannot review it there, and approves it with the admin
+/// token; it shows in the admin's inbox. Everyone else is still refused
+/// (above).
+#[tokio::test]
+async fn an_admin_approves_their_own_work() {
+    let api = api().await;
+    let admin = api
+        .app
+        .bootstrap_admin()
+        .await
+        .unwrap()
+        .expect("a new board issues the admin token");
+    let id = api.create().await;
+    api.submit(&id, &api.desk).await;
+    let refusal = api.approve(&id, &api.desk).await;
+    api.refused(refusal, StatusCode::FORBIDDEN, "policy.self_approval");
+    assert_eq!(api.inbox(&admin).await, (vec![], vec![id.clone()]));
+
+    let (status, body) = api.approve(&id, &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["task"]["state"], "done");
+    assert_eq!(body["events"][0]["actor"]["id"], "admin");
+    api.assert_projection_exact().await;
+}
+
+// ---- week 3, T2.3: L3 sampling and L4 auto-apply ---------------------------
+
+mod ladder {
+    use super::*;
+    use magent_core::{Actor, ClaimTarget, Command, EventKind, NewTask, Source, TaskId, WorkerId};
+    use magent_server::Outcome;
+
+    const WORKER: &str = "ladder-agent";
+
+    /// An L4 type, two L3 types (one sampled every third result, one at the
+    /// default of five) and their agent.
+    async fn board() -> (App, TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let policies = dir.path().join("policies");
+        std::fs::create_dir(&policies).unwrap();
+        let common = "create: {kinds: [human]}\nclaim: {kinds: [agent]}\nlease_seconds: 60\n\
+                      input_schema: {type: object}\n";
+        for (name, extra) in [
+            ("summary", "autonomy: L4\n"),
+            ("translation", "autonomy: L3\nreview: {sample_every: 3}\n"),
+            ("caption", "autonomy: L3\n"),
+        ] {
+            std::fs::write(
+                policies.join(format!("{name}.yaml")),
+                format!("type: {name}\n{extra}{common}"),
+            )
+            .unwrap();
+        }
+        let config = Config {
+            database: dir.path().join("board.sqlite"),
+            data_dir: dir.path().join("board.data"),
+            policies,
+        };
+        let clock = Arc::new(FakeClock::new(
+            OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap(),
+        ));
+        let app = App::open(&config, clock).await.unwrap();
+        register(
+            &app,
+            new_worker(
+                WORKER,
+                WorkerKind::Agent,
+                &["summary", "translation", "caption"],
+            ),
+        )
+        .await;
+        (app, dir)
+    }
+
+    fn agent() -> Actor {
+        Actor::Agent {
+            worker: WorkerId::from(WORKER),
+            version: "0.1.0".to_owned(),
+        }
+    }
+
+    /// Create, claim and submit one task of `task_type`: the submit's
+    /// events, by kind, and the task's state after it.
+    async fn work(app: &App, task_type: &str) -> (TaskId, Vec<EventKind>, &'static str) {
+        let new = NewTask {
+            task_type: task_type.to_owned(),
+            title: format!("A {task_type}"),
+            inputs: json!({}),
+            deps: vec![],
+            parent: None,
+            priority: 0,
+            source: Source::system("cli"),
+            idempotency_key: None,
+        };
+        let Outcome::Accepted {
+            task: Some(task), ..
+        } = app
+            .handle(Actor::human(HUMAN), Command::Create(new))
+            .await
+            .unwrap()
+        else {
+            panic!("create refused");
+        };
+        let claim = Command::Claim {
+            target: ClaimTarget::Task { id: task.id },
+        };
+        let Outcome::Accepted { events, .. } = app.handle(agent(), claim).await.unwrap() else {
+            panic!("claim refused");
+        };
+        let EventKind::TaskClaimed { lease, .. } = events[0].kind else {
+            panic!("no claim");
+        };
+        let submit = Command::Submit {
+            lease,
+            result: json!({ "text": "done" }),
+            transcripts: vec![],
+        };
+        let Outcome::Accepted {
+            events,
+            task: Some(after),
+            ..
+        } = app.handle(agent(), submit).await.unwrap()
+        else {
+            panic!("submit refused");
+        };
+        (
+            task.id,
+            events.into_iter().map(|e| e.kind).collect(),
+            after.state.as_str(),
+        )
+    }
+
+    /// An L4 result is applied on submit: `result_applied`, with the worker
+    /// version, in the submit's own append; the task is done and no person
+    /// sees it.
+    #[tokio::test]
+    async fn l4_results_apply_on_submit() {
+        let (app, _dir) = board().await;
+        for _ in 0..6 {
+            let (_, events, state) = work(&app, "summary").await;
+            assert_eq!(state, "done");
+            let names: Vec<&str> = events.iter().map(EventKind::name).collect();
+            assert_eq!(names, ["result_submitted", "result_applied"]);
+            assert_eq!(
+                events[1],
+                EventKind::ResultApplied {
+                    worker_version: Some("0.1.0".into())
+                }
+            );
+        }
+        assert!(app.store().check_projection().await.unwrap().is_empty());
+    }
+
+    /// An L3 result is applied on submit too, except a deterministic
+    /// sample: the type's first result, then every `review.sample_every`th
+    /// (five by default), counted per task type. A sampled result says so
+    /// on `result_submitted`, waits in `awaiting_approval` like an L2
+    /// result, and a person approves it.
+    #[tokio::test]
+    async fn l3_samples_wait_for_review() {
+        let (app, _dir) = board().await;
+        let mut held = Vec::new();
+        for n in 1..=7 {
+            let (id, events, state) = work(&app, "translation").await;
+            // Another L3 type's results do not move this type's count.
+            work(&app, "caption").await;
+            let sampled = matches!(n, 1 | 4 | 7);
+            let EventKind::ResultSubmitted { review, .. } = &events[0] else {
+                panic!("{events:?}");
+            };
+            assert_eq!(*review, sampled, "result {n}");
+            if sampled {
+                assert_eq!(state, "awaiting_approval", "result {n}");
+                assert_eq!(events.len(), 1, "no result_applied while it waits");
+                held.push(id);
+            } else {
+                assert_eq!(state, "done", "result {n}");
+                assert_eq!(events[1].name(), "result_applied");
+            }
+        }
+        // The default: the 1st and 6th of seven captions wait.
+        let tasks = app.store().tasks().await.unwrap();
+        let waiting: Vec<_> = tasks
+            .iter()
+            .filter(|t| t.task_type == "caption" && t.state.as_str() == "awaiting_approval")
+            .collect();
+        assert_eq!(waiting.len(), 2);
+
+        for id in held {
+            let Outcome::Accepted {
+                task: Some(task),
+                events,
+                ..
+            } = app
+                .handle(Actor::human("dana"), Command::Approve { id })
+                .await
+                .unwrap()
+            else {
+                panic!("approve refused");
+            };
+            assert_eq!(task.state.as_str(), "done");
+            assert_eq!(events[0].kind.name(), "result_approved");
+        }
+        assert!(app.store().check_projection().await.unwrap().is_empty());
+    }
+}

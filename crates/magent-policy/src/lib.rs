@@ -13,8 +13,10 @@
 mod authorize;
 mod policy;
 
-pub use authorize::{Decision, Denial, DenyRule, Scope, authorize, authorize_as, check_scope};
+pub use authorize::{
+    Decision, Denial, DenyRule, Scope, authorize, authorize_as, check_scope, check_transcript_read,
+};
 pub use policy::{
     ApproveRule, ClaimRule, CreateRule, LoadError, MAX_LEASE_SECONDS, Policy, PolicyError,
-    PolicySet, Schema, SpawnRule,
+    PolicySet, ReadRule, ReviewRule, Schema, SpawnRule, TranscriptsRule,
 };

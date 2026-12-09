@@ -183,6 +183,69 @@ fn a_spawn_rule_needs_types_and_limits() {
     }
 }
 
+/// Week 3, T2.3 and T2.4: the review sample and the transcript rule have
+/// defaults (one L3 result in five, 90 days, readers by the approve rule),
+/// and the loader refuses values that make no sense.
+#[test]
+fn review_and_transcript_rules_are_checked() {
+    let text = |autonomy: &str, extra: &str| {
+        format!(
+            "type: t\nautonomy: {autonomy}\ncreate: {{kinds: [human]}}\n\
+             claim: {{kinds: [agent]}}\nlease_seconds: 5\n{extra}input_schema: {{type: object}}\n"
+        )
+    };
+    let plain = Policy::from_yaml(&text("L3", "")).unwrap();
+    assert_eq!(plain.review().sample_every, 5);
+    assert_eq!(plain.transcripts().retain_days, 90);
+    assert_eq!(plain.transcripts().read, None);
+    let set = Policy::from_yaml(&text(
+        "L3",
+        "review: {sample_every: 2}\ntranscripts: {retain_days: 7, read: {workers: [dana-cli]}}\n",
+    ))
+    .unwrap();
+    assert_eq!(set.review().sample_every, 2);
+    assert!(set.review().samples(1) && !set.review().samples(2) && set.review().samples(3));
+    assert_eq!(set.transcripts().retain_days, 7);
+    let read = set.transcripts().read.as_ref().unwrap();
+    assert_eq!(read.kinds, [ActorKind::Human]);
+    assert_eq!(read.workers, Some(vec![WorkerId::from("dana-cli")]));
+
+    for (autonomy, extra, want) in [
+        ("L2", "review: {sample_every: 5}\n", "only an L3 type"),
+        ("L3", "review: {sample_every: 0}\n", "review.sample_every"),
+        ("L3", "review: {every: 5}\n", "every"),
+        (
+            "L2",
+            "transcripts: {retain_days: 0}\n",
+            "transcripts.retain_days",
+        ),
+        (
+            "L2",
+            "transcripts: {read: {kinds: [agent]}}\n",
+            "only humans",
+        ),
+        (
+            "L2",
+            "transcripts: {read: {kinds: [connector]}}\n",
+            "only humans",
+        ),
+        (
+            "L2",
+            "transcripts: {read: {kinds: []}}\n",
+            "transcripts.read.kinds",
+        ),
+        (
+            "L2",
+            "transcripts: {read: {workers: []}}\n",
+            "transcripts.read.workers",
+        ),
+        ("L2", "transcripts: {keep: 5}\n", "keep"),
+    ] {
+        let err = Policy::from_yaml(&text(autonomy, extra)).unwrap_err();
+        assert!(err.contains(want), "{extra}: {err}");
+    }
+}
+
 #[test]
 fn optional_keys_have_defaults_and_other_files_are_ignored() {
     // valid/ also holds a README.md, which the loader skips.

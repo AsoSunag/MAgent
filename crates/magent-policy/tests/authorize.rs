@@ -758,8 +758,11 @@ fn models_and_intakes_never_review() {
     }
 }
 
+/// Everyone but an admin is refused a review of their own result. An admin
+/// may approve their own work (decided 9 December 2026), so the one person
+/// on a small board can sign off.
 #[test]
-fn the_submitter_never_reviews_its_own_result() {
+fn only_an_admin_reviews_their_own_result() {
     let policy = policy();
     // A human who claimed and submitted, through any of their workers.
     let cli = person("gautier", WorkerKind::Human);
@@ -769,18 +772,32 @@ fn the_submitter_never_reviews_its_own_result() {
         ..cli.clone()
     };
     for command in reviews(&task) {
-        for (actor, record, scope) in [
-            (cli.actor(), Some(&cli), Scope::Worker),
-            (laptop.actor(), Some(&laptop), Scope::Worker),
-            // Not even an admin token acting as that person.
-            (Actor::human("gautier"), None, Scope::Admin),
-        ] {
+        for (actor, record) in [(cli.actor(), Some(&cli)), (laptop.actor(), Some(&laptop))] {
             let denial = denied(
-                authorize_as(&command, &actor, scope, Some(&task), &policy, record),
+                authorize_as(
+                    &command,
+                    &actor,
+                    Scope::Worker,
+                    Some(&task),
+                    &policy,
+                    record,
+                ),
                 DenyRule::SelfApproval,
             );
             assert_eq!(denial.rule.as_str(), "policy.self_approval");
         }
+        // An admin token acting as that same person may.
+        assert!(
+            authorize_as(
+                &command,
+                &Actor::human("gautier"),
+                Scope::Admin,
+                Some(&task),
+                &policy,
+                None
+            )
+            .is_allowed()
+        );
         // Someone else may.
         let dana = person("dana", WorkerKind::Human);
         assert!(authorize(&command, &dana.actor(), Some(&task), &policy, Some(&dana)).is_allowed());

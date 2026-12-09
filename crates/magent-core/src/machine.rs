@@ -72,6 +72,14 @@ pub struct Ctx {
     /// child, or theirs) is still blocked, queued, claimed or in progress.
     /// Cancelling the run then withdraws them (week 3).
     pub open_children: bool,
+    /// For a submit at L3: this result is the type's review sample
+    /// (`review.sample_every`), so it waits for a person like an L2 result.
+    /// Ignored at every other autonomy (week 3, T2.3).
+    pub review: bool,
+    /// For a transcript expiry: the caller found this transcript attached
+    /// to the task and past its type's retention, attached at that time,
+    /// with that retention (week 3, T2.4).
+    pub expiring: Option<(TranscriptId, OffsetDateTime, u32)>,
 }
 
 impl Ctx {
@@ -96,6 +104,8 @@ impl Ctx {
             worker_version: None,
             transcripts: Vec::new(),
             open_children: false,
+            review: false,
+            expiring: None,
         }
     }
 }
@@ -325,12 +335,22 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
             require_state(cmd, task, &[TaskState::Claimed, TaskState::InProgress])?;
             check_holder(cmd, *lease, task, ctx)?;
             let mut events = attach(transcripts, *lease, ctx)?;
+            // T2.3: L4 applies at once; L3 too, unless this result is the
+            // review sample; L0 to L2 always wait for a person.
+            let autonomy = ctx.policy.autonomy;
+            let review = autonomy == Autonomy::L3 && ctx.review;
             events.push(EventKind::ResultSubmitted {
                 lease: *lease,
                 result: result.clone(),
-                autonomy: ctx.policy.autonomy,
+                autonomy,
                 worker_version: ctx.worker_version.clone(),
+                review,
             });
+            if !autonomy.requires_approval() && !review {
+                events.push(EventKind::ResultApplied {
+                    worker_version: ctx.worker_version.clone(),
+                });
+            }
             Ok(events)
         }
         Command::ExpireLease { lease } => {
@@ -346,6 +366,23 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
                 lease: *lease,
                 last_heartbeat: live.last_heartbeat,
             }])
+        }
+        Command::ExpireTranscript { transcript, .. } => {
+            if ctx.actor != Actor::System {
+                return Err(not_allowed(cmd, ctx));
+            }
+            match ctx.expiring {
+                Some((id, attached_at, retain_days)) if id == *transcript => {
+                    Ok(vec![EventKind::TranscriptExpired {
+                        transcript: id,
+                        attached_at,
+                        retain_days,
+                    }])
+                }
+                _ => Err(invalid(
+                    "the transcript is not attached to this task, or not past its retention",
+                )),
+            }
         }
         Command::RegisterWorker(_)
         | Command::ChangeCapabilities { .. }
@@ -639,6 +676,7 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
         EventKind::ResultSubmitted {
             autonomy,
             worker_version,
+            review,
             ..
         } => {
             from(&[Claimed, InProgress])?;
@@ -646,7 +684,7 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
                 event: name,
                 state: task.state,
             })?;
-            task.state = if autonomy.requires_approval() {
+            task.state = if autonomy.requires_approval() || *review {
                 AwaitingApproval
             } else {
                 Done
@@ -657,6 +695,18 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
                 worker_version: worker_version.clone(),
             });
         }
+        // Rides along with the L3 or L4 submit that finished the task.
+        EventKind::ResultApplied { .. } => {
+            from(&[Done])?;
+            if task.submission.is_none() {
+                return Err(ApplyError::InvalidTransition {
+                    event: name,
+                    state: task.state,
+                });
+            }
+        }
+        // A record of the removal: the task is unchanged beyond its version.
+        EventKind::TranscriptExpired { .. } => {}
         EventKind::ResultApproved { .. } => {
             from(&[AwaitingApproval])?;
             task.state = Done;
@@ -780,6 +830,8 @@ pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Work
         | EventKind::ResultSubmitted { .. }
         | EventKind::ResultApproved { .. }
         | EventKind::ResultRejected { .. }
+        | EventKind::ResultApplied { .. }
+        | EventKind::TranscriptExpired { .. }
         // Handled before the version check.
         | EventKind::WorkerRegistered { .. }
         | EventKind::CommandRejected { .. } => unreachable!("handled above"),

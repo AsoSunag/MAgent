@@ -249,6 +249,30 @@ impl Store {
             .transpose()
     }
 
+    /// Every attached transcript with its task's type, oldest first: the
+    /// sweeper checks each against its type's retention (T2.4).
+    pub async fn attached_transcripts(
+        &self,
+    ) -> Result<Vec<(StoredTranscript, String)>, StoreError> {
+        #[derive(FromRow)]
+        struct Row {
+            #[sqlx(flatten)]
+            transcript: TranscriptRow,
+            task_type: String,
+        }
+        sqlx::query_as::<_, Row>(
+            "SELECT tr.id, tr.task_id, tr.lease_id, tr.session_id, tr.path, tr.bytes, \
+             tr.sha256, tr.redactions, tr.uploaded_at, tr.attached_at, t.task_type \
+             FROM transcripts tr JOIN tasks t ON t.id = tr.task_id \
+             WHERE tr.attached_at IS NOT NULL ORDER BY tr.id",
+        )
+        .fetch_all(self.read_pool())
+        .await?
+        .into_iter()
+        .map(|row| Ok((StoredTranscript::try_from(row.transcript)?, row.task_type)))
+        .collect()
+    }
+
     /// A lease ended: forget every transcript still waiting on it. Returns
     /// their paths, for the caller to delete the files. The lease's upload
     /// token is kept until it expires, so a late upload learns that the

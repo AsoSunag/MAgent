@@ -1146,3 +1146,79 @@ fn submit_confirms_attached_sessions() {
     );
     board.replay_check().success();
 }
+
+/// Week 3, T2.5: `board task tree` prints a run and its children, each
+/// with its state, type and step, indented under the run; `--json` gives
+/// the tasks of the tree. Served with every repo policy, so the run is the
+/// real `release-notes.run`.
+#[test]
+fn task_tree_shows_a_run_and_its_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let policies = dir.path().join("policies");
+    std::fs::create_dir(&policies).unwrap();
+    for entry in std::fs::read_dir(repo("policies")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::copy(&path, policies.join(path.file_name().unwrap())).unwrap();
+    }
+    let mut board = Board::serve(dir, &policies);
+    board.human = board.register(&["--id", "gautier", "--kind", "human"]);
+    let planner = board.register(&[
+        "--id",
+        "planner",
+        "--kind",
+        "agent",
+        "--can",
+        "release-notes.run",
+    ]);
+
+    let reply = board.json(
+        &board.human,
+        &[
+            "task",
+            "create",
+            "--type",
+            "release-notes.run",
+            "--input",
+            "range=v1.2..v1.3",
+        ],
+    );
+    let run = reply["task"]["id"].as_str().unwrap().to_owned();
+    let reply = board.json(&planner, &["claim", &run]);
+    let lease = reply["lease"]["id"].as_str().unwrap().to_owned();
+    let plan = json!({ "children": [
+        { "step": "pr-12", "type": "summarise-pr", "title": "Summarise PR 12",
+          "inputs": { "pr": 12, "range": "v1.2..v1.3" } },
+        { "step": "draft", "type": "release-notes.draft", "title": "Draft",
+          "inputs": { "range": "v1.2..v1.3", "language": "fr" }, "deps": ["pr-12"] },
+        { "step": "translate-en", "type": "translate", "title": "Translate to en",
+          "inputs": { "language": "en" }, "deps": ["draft"] },
+        { "step": "sign-off", "type": "sign-off", "title": "Sign off",
+          "inputs": { "range": "v1.2..v1.3" }, "deps": ["translate-en"] },
+    ]});
+    let reply = board.json(&planner, &["submit", &lease, "--result", &plan.to_string()]);
+    assert_eq!(reply["task"]["state"], "done");
+    assert_eq!(reply["events"][1]["kind"]["type"], "result_applied");
+
+    let out = board
+        .cli(&board.human, &["task", "tree", &run])
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "{text}");
+    assert!(lines[0].starts_with("done "), "{text}");
+    assert!(lines[0].contains(&run), "{text}");
+    for (line, (state, step)) in lines[1..].iter().zip([
+        ("queued", "[pr-12]"),
+        ("blocked", "[draft]"),
+        ("blocked", "[translate-en]"),
+        ("blocked", "[sign-off]"),
+    ]) {
+        assert!(line.starts_with(&format!("  {state} ")), "{text}");
+        assert!(line.contains(step), "{text}");
+    }
+    let tree = board.json(&board.human, &["task", "tree", &run]);
+    assert_eq!(tree.as_array().unwrap().len(), 5);
+    assert_eq!(tree[0]["id"], run.as_str());
+    board.replay_check().success();
+}
