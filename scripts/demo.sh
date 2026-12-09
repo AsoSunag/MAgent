@@ -104,7 +104,10 @@ call() {
 }
 # Text as it may be shown: stdin masked by `board redact`, the same rules as
 # a transcript (T2.1), with this run's admin token hunted by value too.
-# Fails closed: text that cannot be redacted is not shown.
+# Fails closed: text that cannot be redacted is not shown. It runs in
+# pipelines and command substitutions, where `fail` ends only the subshell:
+# `set -e` and `pipefail` are what stop the script, so never add `|| true`
+# to a line that calls it.
 redact() {
   BOARD_ADMIN_TOKEN="$admin" "$board" redact || fail "board redact failed, so nothing is shown"
 }

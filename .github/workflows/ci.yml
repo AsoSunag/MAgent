@@ -87,7 +87,7 @@ jobs:
       - name: the demo's logs
         if: always()
         # Through `board redact`: serve.log holds the admin token.
-        run: Get-ChildItem .magent\demo\*.log, .magent\demo-ci\*.log -ErrorAction SilentlyContinue | ForEach-Object { "=== $($_.Name)"; Get-Content $_.FullName -Raw | & .\target\debug\board.exe redact }
+        run: $OutputEncoding = New-Object System.Text.UTF8Encoding $false; Get-ChildItem .magent\demo\*.log, .magent\demo-ci\*.log -ErrorAction SilentlyContinue | ForEach-Object { "=== $($_.Name)"; Get-Content $_.FullName -Raw -Encoding UTF8 | & .\target\debug\board.exe redact }
 
   # The same run with scripts/demo.sh on Ubuntu.
   demo-sh:
