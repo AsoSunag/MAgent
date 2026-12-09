@@ -1,0 +1,9 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: "Command::ExpireTranscript\n{ id: task_id(1), transcript: TranscriptId(ulid(500)), }"
+---
+{
+  "type": "expire_transcript",
+  "id": "01M9AE35M00000000000000001",
+  "transcript": "01M9AE35M000000000000000FM"
+}

@@ -1,6 +1,7 @@
 # The release notes translated into one language. A child of a
 # release-notes.run that waits on the draft. At L3 most results apply on
-# submit; from Day 2 a sample of them waits for a person (review.sample_every).
+# submit (result_applied); the type's first result, then one in every
+# review.sample_every, waits for a person like an L2 result.
 type: translate
 autonomy: L3
 create:
@@ -8,6 +9,8 @@ create:
 claim:
   kinds: [agent]
 lease_seconds: 300
+review:
+  sample_every: 5           # counted per task type
 input_schema:
   type: object
   required: [language]

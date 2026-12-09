@@ -133,6 +133,19 @@ pub enum EventKind {
         /// Absent from week 1 events.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worker_version: Option<String>,
+        /// An L3 result the board held back for a person to review: the
+        /// deterministic sample of `review.sample_every` (week 3, T2.3). It
+        /// waits in `awaiting_approval` like an L2 result. Absent (false)
+        /// from earlier events and from every other result.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        review: bool,
+    },
+    /// An L3 or L4 result took effect without review, in the submit's own
+    /// transaction (week 3, T2.3). D11 counts it as applied without review.
+    ResultApplied {
+        /// The version of the worker whose result this was (D11).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_version: Option<String>,
     },
     /// A human accepted the result: the task is done.
     ResultApproved {
@@ -146,6 +159,16 @@ pub enum EventKind {
         /// The version of the worker whose result this was (D11).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worker_version: Option<String>,
+    },
+    /// An attached session transcript passed its type's
+    /// `transcripts.retain_days`: the sweeper deleted the file, and this
+    /// records the removal in the task's history (week 3, T2.4).
+    TranscriptExpired {
+        transcript: TranscriptId,
+        /// When it was attached; the retention counts from here.
+        #[serde(with = "time::serde::rfc3339")]
+        attached_at: OffsetDateTime,
+        retain_days: u32,
     },
     WorkerRegistered {
         worker: NewWorker,
@@ -190,6 +213,8 @@ impl EventKind {
             EventKind::LeaseExpired { .. } => "lease_expired",
             EventKind::TranscriptAttached { .. } => "transcript_attached",
             EventKind::ResultSubmitted { .. } => "result_submitted",
+            EventKind::ResultApplied { .. } => "result_applied",
+            EventKind::TranscriptExpired { .. } => "transcript_expired",
             EventKind::ResultApproved { .. } => "result_approved",
             EventKind::ResultRejected { .. } => "result_rejected",
             EventKind::WorkerRegistered { .. } => "worker_registered",
@@ -217,6 +242,8 @@ impl EventKind {
             | EventKind::LeaseExpired { .. }
             | EventKind::TranscriptAttached { .. }
             | EventKind::ResultSubmitted { .. }
+            | EventKind::ResultApplied { .. }
+            | EventKind::TranscriptExpired { .. }
             | EventKind::ResultApproved { .. }
             | EventKind::ResultRejected { .. } => Some(Stream::Task),
             EventKind::WorkerRegistered { .. }

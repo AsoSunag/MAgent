@@ -11,7 +11,8 @@
 
 use std::path::Path;
 
-use magent_core::{ActorKind, Event, EventKind, LeaseId, TaskId, TranscriptId};
+use magent_core::{Actor, ActorKind, Event, EventKind, LeaseId, Task, TaskId, TranscriptId};
+use magent_policy::{DenyRule, check_transcript_read};
 use magent_store::{StoreError, StoredTranscript, UploadGrant};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -56,6 +57,9 @@ pub enum UploadRefusal {
     Invalid(String),
     /// No such transcript, or not attached to a task: 404.
     NotFound(String),
+    /// The type's `transcripts.read` rule does not let the caller read the
+    /// task's transcripts: 403 (week 3, T2.4).
+    NotReader(String),
 }
 
 impl UploadRefusal {
@@ -67,6 +71,7 @@ impl UploadRefusal {
             UploadRefusal::LeaseCancelled(_) => "lease_cancelled",
             UploadRefusal::Invalid(_) => "invalid_input",
             UploadRefusal::NotFound(_) => "transcript_not_found",
+            UploadRefusal::NotReader(_) => DenyRule::TranscriptReader.as_str(),
         }
     }
 
@@ -75,7 +80,8 @@ impl UploadRefusal {
             UploadRefusal::Unauthorized(r)
             | UploadRefusal::Forbidden(r)
             | UploadRefusal::Invalid(r)
-            | UploadRefusal::NotFound(r) => r.clone(),
+            | UploadRefusal::NotFound(r)
+            | UploadRefusal::NotReader(r) => r.clone(),
             UploadRefusal::LeaseEnded(lease) => format!("lease {lease} is not live"),
             UploadRefusal::LeaseCancelled(lease) => {
                 format!("lease {lease} ended: its task was cancelled")
@@ -256,9 +262,67 @@ impl App {
         Ok(Ok(self.store().lease_transcripts(lease).await?))
     }
 
-    /// An attached transcript and its file, for a reviewer.
+    /// May this caller read the task's transcripts (T2.4)? See
+    /// [`check_transcript_read`]: admins, the creator, a submitter, and
+    /// whoever the type's `transcripts.read` rule allows; never an agent or
+    /// a connector. A task whose type has no policy is readable by admins
+    /// only.
+    pub async fn may_read_transcripts(
+        &self,
+        principal: &Principal,
+        task: &Task,
+    ) -> Result<Result<(), UploadRefusal>, StoreError> {
+        if principal.scope == magent_policy::Scope::Admin {
+            return Ok(Ok(()));
+        }
+        let Some(policy) = self.policies().get(&task.task_type) else {
+            return Ok(Err(UploadRefusal::NotReader(format!(
+                "no policy for task type {:?}",
+                task.task_type
+            ))));
+        };
+        let worker = match principal.actor.worker() {
+            Some(id) => self.store().worker(id).await?,
+            None => None,
+        };
+        let submitters: Vec<Actor> = self
+            .store()
+            .task_events(task.id)
+            .await?
+            .into_iter()
+            .filter(|e| matches!(e.kind, EventKind::TranscriptAttached { .. }))
+            .map(|e| e.actor)
+            .collect();
+        Ok(check_transcript_read(
+            &principal.actor,
+            principal.scope,
+            task,
+            policy,
+            worker.as_ref(),
+            &submitters,
+        )
+        .map_err(|denial| UploadRefusal::NotReader(denial.reason)))
+    }
+
+    /// The transcripts attached to a task, for a reader it allows.
+    pub async fn task_transcripts(
+        &self,
+        principal: &Principal,
+        id: TaskId,
+    ) -> Result<Result<Vec<StoredTranscript>, UploadRefusal>, StoreError> {
+        let Some(task) = self.store().task(id).await? else {
+            return Ok(Err(UploadRefusal::NotFound(format!("task {id} not found"))));
+        };
+        if let Err(refusal) = self.may_read_transcripts(principal, &task).await? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(self.store().task_transcripts(id).await?))
+    }
+
+    /// An attached transcript and its file, for a reader its task allows.
     pub async fn attached_transcript(
         &self,
+        principal: &Principal,
         id: TranscriptId,
     ) -> Result<Result<(StoredTranscript, Vec<u8>), UploadRefusal>, HandleError> {
         let not_found = || UploadRefusal::NotFound(format!("transcript {id} not found"));
@@ -267,6 +331,12 @@ impl App {
         };
         if stored.attached_at.is_none() {
             return Ok(Err(not_found()));
+        }
+        let Some(task) = self.store().task(stored.task).await? else {
+            return Ok(Err(not_found()));
+        };
+        if let Err(refusal) = self.may_read_transcripts(principal, &task).await? {
+            return Ok(Err(refusal));
         }
         let bytes = std::fs::read(self.data_dir().join(&stored.path)).map_err(HandleError::Io)?;
         Ok(Ok((stored, bytes)))
@@ -295,7 +365,7 @@ impl App {
         }
     }
 
-    fn delete_file(&self, path: &str) {
+    pub(crate) fn delete_file(&self, path: &str) {
         let full = self.data_dir().join(path);
         if let Err(err) = std::fs::remove_file(&full)
             && err.kind() != std::io::ErrorKind::NotFound

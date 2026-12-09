@@ -8,12 +8,18 @@
 //! [`App::handle`], the same path every other command takes. That writes
 //! `lease_expired`, deletes the lease row and returns the task to `queued`.
 //!
-//! The sweeper only ever sends `ExpireLease`, and only as `System`: no API
-//! token maps to `System`, so nothing else can.
+//! Week 3, T2.4: the same sweep deletes attached session transcripts older
+//! than their type's `transcripts.retain_days` (90 by default). Each goes
+//! through `ExpireTranscript`, which writes `transcript_expired` on the
+//! task and drops the transcript's row; the sweep then deletes the file.
+//!
+//! The sweeper only ever sends `ExpireLease` and `ExpireTranscript`, and
+//! only as `System`: no API token maps to `System`, so nothing else can.
 
 use std::time::Duration;
 
-use magent_core::{Actor, Command, LeaseId, TaskId};
+use magent_core::{Actor, Command, LeaseId, TaskId, TranscriptId};
+use time::Duration as Days;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -29,6 +35,8 @@ pub struct Sweep {
     /// and the command, such as a submit or a release landing first; the
     /// refusal is recorded as `command_rejected` like any other.
     pub refused: Vec<(LeaseId, Refusal)>,
+    /// Transcripts past their retention that were deleted, with their task.
+    pub transcripts: Vec<(TranscriptId, TaskId)>,
 }
 
 impl App {
@@ -58,7 +66,51 @@ impl App {
         }
         // Upload tokens outlive their claims until they expire (D8).
         self.store().purge_upload_tokens(now).await?;
+        self.expire_transcripts(now, &mut sweep).await?;
         Ok(sweep)
+    }
+
+    /// T2.4: expire every attached transcript older than its type keeps
+    /// them. A refusal (the task changed under the sweep) is left for the
+    /// next sweep, which reads the transcript again.
+    async fn expire_transcripts(
+        &self,
+        now: time::OffsetDateTime,
+        sweep: &mut Sweep,
+    ) -> Result<(), HandleError> {
+        for (stored, task_type) in self.store().attached_transcripts().await? {
+            let Some(attached_at) = stored.attached_at else {
+                continue;
+            };
+            // A type whose policy is gone keeps its transcripts: the board
+            // refuses every command on it, this one included.
+            let Some(policy) = self.policies().get(&task_type) else {
+                continue;
+            };
+            let retain_days = policy.transcripts().retain_days;
+            if now <= attached_at + Days::days(i64::from(retain_days)) {
+                continue;
+            }
+            let command = Command::ExpireTranscript {
+                id: stored.task,
+                transcript: stored.id,
+            };
+            match self.handle(Actor::System, command).await? {
+                Outcome::Accepted { .. } => {
+                    self.delete_file(&stored.path);
+                    sweep.transcripts.push((stored.id, stored.task));
+                }
+                Outcome::Refused { refusal, .. } => {
+                    tracing::warn!(transcript = %stored.id, rule = refusal.rule(), "transcript expiry refused");
+                }
+                Outcome::Existing { .. }
+                | Outcome::NothingToClaim
+                | Outcome::WorkerAccepted { .. } => {
+                    unreachable!("ExpireTranscript is not a create, a claim or a registry command")
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -78,6 +130,9 @@ pub fn spawn_sweeper(app: App, every: Duration) -> JoinHandle<()> {
                 Ok(sweep) => {
                     for (lease, task) in &sweep.expired {
                         tracing::info!(%lease, %task, "lease expired, task back in the queue");
+                    }
+                    for (transcript, task) in &sweep.transcripts {
+                        tracing::info!(%transcript, %task, "transcript past its retention, deleted");
                     }
                     for (lease, refusal) in &sweep.refused {
                         tracing::warn!(%lease, rule = refusal.rule(), "lease expiry refused");

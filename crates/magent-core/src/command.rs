@@ -53,6 +53,12 @@ pub enum Command {
     ExpireLease {
         lease: LeaseId,
     },
+    /// Issued only by the sweeper, as the `System` actor: delete an
+    /// attached transcript past its type's retention (week 3, T2.4).
+    ExpireTranscript {
+        id: TaskId,
+        transcript: TranscriptId,
+    },
     /// Accept a result that awaits approval: the task is done. Only the
     /// type's `approve` rule may, and never the submitter.
     Approve {
@@ -113,6 +119,7 @@ impl Command {
             Command::Release { .. } => "release",
             Command::Submit { .. } => "submit",
             Command::ExpireLease { .. } => "lease.expire",
+            Command::ExpireTranscript { .. } => "transcript.expire",
             Command::Approve { .. } => "task.approve",
             Command::Reject { .. } => "task.reject",
             Command::RegisterWorker(_) => "worker.register",
@@ -131,7 +138,8 @@ impl Command {
             | Command::Cancel { id, .. }
             | Command::Comment { id, .. }
             | Command::Approve { id }
-            | Command::Reject { id, .. } => Some(*id),
+            | Command::Reject { id, .. }
+            | Command::ExpireTranscript { id, .. } => Some(*id),
             Command::Claim {
                 target: ClaimTarget::Task { id },
             } => Some(*id),

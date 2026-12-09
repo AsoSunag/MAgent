@@ -70,7 +70,8 @@ impl fmt::Display for TaskState {
 }
 
 /// How much a task type may do without a human: L0 to L2 wait for approval
-/// after submit, L3 and L4 go straight to done.
+/// after submit; L4 is applied on submit (`result_applied`), and so is L3,
+/// except the review sample, which waits like L2 (week 3, T2.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Autonomy {
     L0,

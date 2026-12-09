@@ -48,6 +48,24 @@ pub struct NewChild {
     pub event: NewEvent,
 }
 
+/// What an append expects of the L3 review count (week 3, T2.3): the
+/// caller decided whether a submit is the type's review sample from the
+/// number of L3 results the type had before it. The append checks that
+/// number again inside its transaction and fails with
+/// [`StoreError::VersionConflict`] if another submit of the type landed in
+/// between, so the caller decides again and the sample stays deterministic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleGuard {
+    pub task_type: String,
+    /// L3 `result_submitted` events of the type before this one.
+    pub prior: u64,
+}
+
+/// How many L3 results of a type the log holds.
+const COUNT_L3_RESULTS: &str = "SELECT COUNT(*) FROM events e JOIN tasks t ON t.id = e.stream_id \
+     WHERE e.stream = 'task' AND e.kind = 'result_submitted' AND t.task_type = ? \
+     AND json_extract(e.payload, '$.autonomy') = 'L3'";
+
 /// Why the board cancels the open tasks below a cancelled pipeline run.
 pub fn run_cancelled(run: TaskId) -> String {
     format!("run {run} was cancelled")
@@ -145,7 +163,22 @@ impl Store {
         current: Option<&Task>,
         events: Vec<NewEvent>,
         children: Vec<NewChild>,
+        mint: impl FnMut() -> Ulid,
+    ) -> Result<Appended, StoreError> {
+        self.append_guarded(task_id, current, events, children, mint, None)
+            .await
+    }
+
+    /// [`Store::append_with`], checking a [`SampleGuard`] first, in the same
+    /// transaction.
+    pub async fn append_guarded(
+        &self,
+        task_id: Option<TaskId>,
+        current: Option<&Task>,
+        events: Vec<NewEvent>,
+        children: Vec<NewChild>,
         mut mint: impl FnMut() -> Ulid,
+        guard: Option<SampleGuard>,
     ) -> Result<Appended, StoreError> {
         if events.is_empty() {
             return Err(StoreError::InvalidAppend("no events"));
@@ -218,6 +251,18 @@ impl Store {
         }
 
         let mut tx = self.write.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(guard) = guard {
+            let prior: i64 = sqlx::query_scalar(COUNT_L3_RESULTS)
+                .bind(&guard.task_type)
+                .fetch_one(&mut *tx)
+                .await?;
+            if u64::try_from(prior).ok() != Some(guard.prior) {
+                return Err(match task_id {
+                    Some(task) => StoreError::VersionConflict { task },
+                    None => StoreError::InvalidAppend("a sampled submit needs a task_id"),
+                });
+            }
+        }
         for (event, insert) in folded.iter_mut().zip(&inserts) {
             event.seq = insert_event(&mut tx, insert, || match task_id {
                 Some(task) => StoreError::VersionConflict { task },
@@ -426,6 +471,15 @@ impl Store {
         .map(LeaseRow::decode)
         .transpose()?
         .map(|(_, lease)| lease))
+    }
+
+    /// How many L3 results of a type were submitted so far (T2.3).
+    pub async fn l3_results(&self, task_type: &str) -> Result<u64, StoreError> {
+        let n: i64 = sqlx::query_scalar(COUNT_L3_RESULTS)
+            .bind(task_type)
+            .fetch_one(&self.read)
+            .await?;
+        u64::try_from(n).map_err(|_| StoreError::corrupt("events", format!("count {n}")))
     }
 
     /// A task's children: the tasks a pipeline run created, in id order.
@@ -756,6 +810,14 @@ pub(crate) async fn sync_lease(
                 ));
             }
         }
+        // T2.4: the expired transcript's row goes with the event; the
+        // server deletes the file once the append commits.
+        EventKind::TranscriptExpired { transcript, .. } => {
+            sqlx::query("DELETE FROM transcripts WHERE id = ? AND attached_at IS NOT NULL")
+                .bind(transcript.to_string())
+                .execute(&mut **tx)
+                .await?;
+        }
         EventKind::TaskCreated { .. }
         | EventKind::TaskUpdated { .. }
         | EventKind::TaskCancelled { lease: None, .. }
@@ -764,6 +826,7 @@ pub(crate) async fn sync_lease(
         | EventKind::TaskStarted { .. }
         | EventKind::ResultApproved { .. }
         | EventKind::ResultRejected { .. }
+        | EventKind::ResultApplied { .. }
         | EventKind::CommandRejected { .. } => {}
         // append() folds with apply(), which refuses worker events.
         EventKind::WorkerRegistered { .. }

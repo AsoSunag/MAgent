@@ -7,7 +7,7 @@ create:
 claim:
   kinds: [human]             # a person claims through their human worker record
 approve:
-  kinds: [human]             # never the person who submitted the sign-off
+  kinds: [human]             # never the person who submitted it, unless with the admin token
 lease_seconds: 3600
 input_schema:
   type: object

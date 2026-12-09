@@ -30,11 +30,18 @@ struct Api {
     /// gautier's record that may claim: a person at the CLI.
     desk: String,
     data: PathBuf,
+    clock: Arc<FakeClock>,
     _dir: TempDir,
 }
 
 /// The repo policy, with people allowed to claim through `gautier-desk`.
 async fn api() -> Api {
+    api_with("").await
+}
+
+/// [`api`], with `extra` YAML added to the policy (week 3: a `transcripts`
+/// block).
+async fn api_with(extra: &str) -> Api {
     let dir = tempfile::tempdir().unwrap();
     let policies = dir.path().join("policies");
     std::fs::create_dir(&policies).unwrap();
@@ -48,7 +55,21 @@ async fn api() -> Api {
             1,
         );
     assert!(policy.contains("gautier-desk"));
-    std::fs::write(policies.join(file), policy).unwrap();
+    // `extra` replaces the repo policy's own transcripts block.
+    let mut in_block = false;
+    let policy: String = policy
+        .lines()
+        .filter(|line| {
+            if line.starts_with("transcripts:") {
+                in_block = !extra.is_empty();
+            } else if !line.starts_with(' ') {
+                in_block = false;
+            }
+            !in_block
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(policies.join(file), format!("{policy}{extra}")).unwrap();
 
     let clock = Arc::new(FakeClock::new(
         OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap(),
@@ -59,7 +80,7 @@ async fn api() -> Api {
         policies,
         data_dir: data.clone(),
     };
-    let app = App::open(&config, clock).await.unwrap();
+    let app = App::open(&config, clock.clone()).await.unwrap();
     let admin = app.bootstrap_admin().await.unwrap().unwrap();
     let tokens = register_workers(&app).await;
     let desk = register(&app, new_worker("gautier-desk", WorkerKind::Human, &[TYPE])).await;
@@ -70,6 +91,7 @@ async fn api() -> Api {
         admin,
         desk,
         data,
+        clock,
         _dir: dir,
     }
 }
@@ -152,6 +174,41 @@ impl Api {
             .raw(Method::POST, &uri, token, Body::from(text.to_owned()))
             .await;
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// Claim `task` at the desk, upload one session and submit with it
+    /// attached: the transcript's id.
+    async fn attach(&self, task: &str) -> String {
+        let (lease, upload) = self.claim(task, &self.desk).await;
+        let (status, body) = self
+            .upload(&lease, upload.as_deref(), "session-1", TRANSCRIPT)
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["transcript"]["id"].as_str().unwrap().to_owned();
+        let (status, body) = self
+            .post(
+                &format!("/leases/{lease}/submit"),
+                &self.desk,
+                Some(json!({"result": {"markdown": "# v1.3"}, "transcripts": [id]})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        id
+    }
+
+    /// The two reads of a task's transcripts as the holder of `token`: the
+    /// list's status and the file's.
+    async fn read(&self, task: &str, transcript: &str, token: &str) -> (StatusCode, StatusCode) {
+        let list = format!("/tasks/{task}/transcripts");
+        let (list, body) = self.call(Method::GET, &list, token, None).await;
+        if list == StatusCode::FORBIDDEN {
+            assert_eq!(body["error"]["rule"], "policy.transcript_read", "{body}");
+        }
+        let file = format!("/transcripts/{transcript}");
+        let (file, _) = self
+            .raw(Method::GET, &file, Some(token), Body::empty())
+            .await;
+        (list, file)
     }
 
     /// A refusal: the status and the rule it names.
@@ -434,4 +491,148 @@ async fn an_upload_to_a_cancelled_claim_is_refused() {
         "lease_cancelled",
     );
     assert!(api.files().is_empty());
+}
+
+/// Week 3, T2.4: an attached transcript is kept for its type's
+/// `transcripts.retain_days`. Past that, the sweep deletes the file and the
+/// row and writes `transcript_expired` on the task, by the board, so the
+/// task's history shows the removal. Nothing else changes.
+#[tokio::test]
+async fn expired_transcripts_are_deleted_and_logged() {
+    let api = api_with("transcripts:\n  retain_days: 30\n").await;
+    let task = api.create("v1.2..v1.3").await;
+    let transcript = api.attach(&task).await;
+    let kept = api.create("v1.3..v1.4").await;
+    assert_eq!(api.files().len(), 1);
+
+    // Day 30: still kept, to the second.
+    api.clock.advance(time::Duration::days(30));
+    let sweep = api.app.sweep().await.unwrap();
+    assert!(sweep.transcripts.is_empty(), "{sweep:?}");
+    assert_eq!(api.files().len(), 1);
+    let file = format!("/transcripts/{transcript}");
+    let (status, _) = api
+        .raw(Method::GET, &file, Some(&api.admin), Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The day after, the sweep deletes it.
+    api.clock.advance(time::Duration::days(1));
+    let state = api
+        .app
+        .store()
+        .task(task.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .state;
+    let sweep = api.app.sweep().await.unwrap();
+    assert_eq!(sweep.transcripts.len(), 1, "{sweep:?}");
+    assert_eq!(sweep.transcripts[0].0.to_string(), transcript);
+    assert!(api.files().is_empty(), "{:?}", api.files());
+    let (status, _) = api
+        .raw(Method::GET, &file, Some(&api.admin), Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, listed) = api
+        .call(
+            Method::GET,
+            &format!("/tasks/{task}/transcripts"),
+            &api.admin,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed, json!([]));
+
+    let events = api
+        .app
+        .store()
+        .task_events(task.parse().unwrap())
+        .await
+        .unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.kind.name(), "transcript_expired");
+    assert_eq!(last.actor, magent_core::Actor::System);
+    let kind = serde_json::to_value(&last.kind).unwrap();
+    assert_eq!(kind["transcript"], transcript.as_str());
+    assert_eq!(kind["retain_days"], 30);
+    let after = api
+        .app
+        .store()
+        .task(task.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.state, state, "only the history changes");
+    assert_eq!(
+        api.app
+            .store()
+            .task(kept.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        1
+    );
+
+    // Nothing is left to expire.
+    let sweep = api.app.sweep().await.unwrap();
+    assert!(sweep.transcripts.is_empty(), "{sweep:?}");
+    assert!(api.app.store().check_projection().await.unwrap().is_empty());
+}
+
+/// Week 3, T2.4: with no `transcripts.read` block, a task's transcripts are
+/// read by admins, its creator, its submitter and whoever may approve it
+/// (any person here); never by an agent, a connector or a copilot. A
+/// `read` block narrows the reviewers to the workers it lists. A refused
+/// read is 403 `policy.transcript_read` and writes nothing.
+#[tokio::test]
+async fn transcript_read_follows_policy() {
+    for narrowed in [false, true] {
+        let extra = if narrowed {
+            "transcripts:\n  read:\n    kinds: [human]\n    workers: [dana-cli]\n"
+        } else {
+            ""
+        };
+        let api = api_with(extra).await;
+        let person = |id: &str, owner: &str, kind| magent_core::NewWorker {
+            owner: owner.to_owned(),
+            ..new_worker(id, kind, &[])
+        };
+        let dana = register(&api.app, person("dana-cli", "dana", WorkerKind::Human)).await;
+        let sam = register(&api.app, person("sam-cli", "sam", WorkerKind::Human)).await;
+        let copilot = register(
+            &api.app,
+            person("dana-copilot", "dana", WorkerKind::Copilot),
+        )
+        .await;
+        let task = api.create("v1.2..v1.3").await;
+        let transcript = api.attach(&task).await;
+        let before = api.app.store().log().await.unwrap().len();
+
+        let ok = (StatusCode::OK, StatusCode::OK);
+        let no = (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN);
+        // Always: the admin, the creator (gautier at the CLI) and the
+        // submitter (gautier at the desk), and the reviewer dana.
+        for token in [&api.admin, &api.tokens.human, &api.desk, &dana] {
+            assert_eq!(api.read(&task, &transcript, token).await, ok);
+        }
+        // Never: models, intakes, assistants.
+        for token in [&api.tokens.agent, &api.tokens.connector, &copilot] {
+            assert_eq!(api.read(&task, &transcript, token).await, no);
+        }
+        // sam may approve, so reads, unless the read block leaves him out.
+        let want = if narrowed { no } else { ok };
+        assert_eq!(
+            api.read(&task, &transcript, &sam).await,
+            want,
+            "narrowed: {narrowed}"
+        );
+        assert_eq!(
+            api.app.store().log().await.unwrap().len(),
+            before,
+            "reads write nothing"
+        );
+    }
 }

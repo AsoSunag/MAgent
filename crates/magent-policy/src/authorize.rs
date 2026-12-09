@@ -52,6 +52,9 @@ pub enum DenyRule {
     SelfApproval,
     /// The type's `approve.workers` does not list the reviewer's worker.
     NotApprover,
+    /// A read of a task's session transcripts by someone the type's
+    /// `transcripts.read` rule does not allow (week 3, T2.4).
+    TranscriptReader,
 }
 
 impl DenyRule {
@@ -70,6 +73,7 @@ impl DenyRule {
             DenyRule::NotCreator => "policy.not_creator",
             DenyRule::SelfApproval => "policy.self_approval",
             DenyRule::NotApprover => "policy.approve_workers",
+            DenyRule::TranscriptReader => "policy.transcript_read",
         }
     }
 
@@ -262,7 +266,7 @@ fn check(
         | Command::Heartbeat { .. }
         | Command::Release { .. }
         | Command::Submit { .. } => &policy.claim().kinds,
-        Command::ExpireLease { .. } => &[ActorKind::System],
+        Command::ExpireLease { .. } | Command::ExpireTranscript { .. } => &[ActorKind::System],
         Command::Approve { .. } | Command::Reject { .. } => &policy.approve().kinds,
         // check_scope keeps these to admins; they name no task type.
         Command::RegisterWorker(_)
@@ -312,7 +316,8 @@ fn check(
         | Command::Comment { .. }
         | Command::Heartbeat { .. }
         | Command::Release { .. }
-        | Command::ExpireLease { .. } => Ok(()),
+        | Command::ExpireLease { .. }
+        | Command::ExpireTranscript { .. } => Ok(()),
         // Registry commands returned after the scope check above.
         Command::RegisterWorker(_)
         | Command::ChangeCapabilities { .. }
@@ -378,8 +383,13 @@ fn check_claim(policy: &Policy, worker: &Worker) -> Result<(), Denial> {
 }
 
 /// The approval gate, past the actor kind: a person, not through a copilot
-/// worker; never the one who submitted the result; and, when the policy
-/// lists reviewers, one of them (an admin is always one).
+/// worker; never the one who submitted the result, unless they review with
+/// the admin token; and, when the policy lists reviewers, one of them (an
+/// admin is always one).
+///
+/// Admins may approve their own work (decided 9 December 2026): on a
+/// one-person board the admin is also the only person who can sign off.
+/// Everyone else still cannot review a result they submitted.
 fn check_review(
     command: &Command,
     actor: &Actor,
@@ -401,6 +411,9 @@ fn check_review(
             ),
         ));
     }
+    if scope == Scope::Admin {
+        return Ok(());
+    }
     if let Some(submission) = &task.submission
         && submission.by.same_principal(actor)
     {
@@ -408,9 +421,6 @@ fn check_review(
             DenyRule::SelfApproval,
             format!("the submitter of a result cannot {} it", command.name()),
         ));
-    }
-    if scope == Scope::Admin {
-        return Ok(());
     }
     if let Some(allowed) = &policy.approve().workers
         && !worker.is_some_and(|w| allowed.contains(&w.id))
@@ -437,4 +447,70 @@ fn check_inputs(policy: &Policy, inputs: &serde_json::Value) -> Result<(), Denia
             ),
         )
     })
+}
+
+/// May the holder of a token read `task`'s session transcripts (week 3,
+/// T2.4)? Reading is not a command and writes no event; the routes that
+/// serve transcripts ask this first.
+///
+/// Admins always may. Otherwise only a person, not through a copilot
+/// worker: the task's creator, someone who submitted a result with a
+/// transcript (`submitters`, read from the task's history), or whoever the
+/// type's `transcripts.read` rule allows, which defaults to its `approve`
+/// rule. Agents and connectors are refused, even as the task's creator.
+pub fn check_transcript_read(
+    actor: &Actor,
+    scope: Scope,
+    task: &Task,
+    policy: &Policy,
+    worker: Option<&Worker>,
+    submitters: &[Actor],
+) -> Result<(), Denial> {
+    if scope == Scope::Admin {
+        return Ok(());
+    }
+    let task_type = policy.task_type();
+    let refuse = |why: String| Err(Denial::new(DenyRule::TranscriptReader, why));
+    if actor.kind() != ActorKind::Human {
+        return refuse(format!(
+            "{} actors cannot read {task_type} transcripts",
+            actor.kind().as_str()
+        ));
+    }
+    if let Some(worker) = worker
+        && worker.kind == WorkerKind::Copilot
+    {
+        return refuse(format!(
+            "a person reads {task_type} transcripts themselves, not through copilot worker {}",
+            worker.id
+        ));
+    }
+    if actor.same_principal(&task.created_by)
+        || task
+            .submission
+            .as_ref()
+            .is_some_and(|s| s.by.same_principal(actor))
+        || submitters.iter().any(|s| s.same_principal(actor))
+    {
+        return Ok(());
+    }
+    let (kinds, workers) = match &policy.transcripts().read {
+        Some(read) => (&read.kinds, &read.workers),
+        None => (&policy.approve().kinds, &policy.approve().workers),
+    };
+    if !kinds.contains(&actor.kind()) {
+        return refuse(format!(
+            "the {task_type} policy does not let {} actors read its transcripts",
+            actor.kind().as_str()
+        ));
+    }
+    if let Some(allowed) = workers
+        && !worker.is_some_and(|w| allowed.contains(&w.id))
+    {
+        let who = worker.map_or_else(|| "this person".to_owned(), |w| format!("worker {}", w.id));
+        return refuse(format!(
+            "the {task_type} policy does not let {who} read its transcripts"
+        ));
+    }
+    Ok(())
 }
