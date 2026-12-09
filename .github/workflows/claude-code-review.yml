@@ -3,32 +3,31 @@ name: Claude Code Review
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
-    # Optional: Only run on specific file changes
-    # paths:
-    #   - "src/**/*.ts"
-    #   - "src/**/*.tsx"
-    #   - "src/**/*.js"
-    #   - "src/**/*.jsx"
+  # Re-run the reviewer on any PR, open or merged, from the Actions tab.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to review
+        required: true
 
 jobs:
   claude-review:
-    # Optional: Filter by PR author
-    # if: |
-    #   github.event.pull_request.user.login == 'external-contributor' ||
-    #   github.event.pull_request.user.login == 'new-developer' ||
-    #   github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR'
-
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
       issues: read
       id-token: write
+
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          # On a manual run, review the PR's own head, not the default branch.
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/head', inputs.pr_number) || '' }}
           fetch-depth: 1
 
       - name: Run Claude Code Review
@@ -36,10 +35,50 @@ jobs:
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
-          plugins: 'code-review@claude-code-plugins'
-          prompt: '/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}'
-          claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment"'
-          # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
-          # or https://code.claude.com/docs/en/cli-reference for available options
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR: ${{ env.PR_NUMBER }}
 
+            Review this PR. Read the diff with `gh pr diff ${{ env.PR_NUMBER }}` and the
+            description with `gh pr view ${{ env.PR_NUMBER }}`. Follow CLAUDE.md if present.
+            Read the surrounding code (Read, Grep, Glob), not just the diff: most real bugs
+            are in how the change interacts with code it does not touch.
+
+            General checks: bugs, edge cases, error handling, panics/unwrap/expect, unsafe,
+            concurrency, performance, API design and missing tests.
+
+            Project-specific checks (MAgent is a task board that workers claim work from):
+            - Claim and lease races: two workers claiming the same task, a lease expiring
+              or being renewed while work completes, the sweeper reclaiming a live lease,
+              cancel racing a claim, non-atomic read-then-write in the store.
+            - Policy and approval rules: an action that skips the approval gate, a policy
+              check done after the side effect, approve/reject on a task in the wrong state,
+              a default that allows instead of denies (crates/magent-policy, policies/).
+            - Migrations (crates/magent-store/migrations): edits to an already shipped
+              migration, missing indexes or constraints, changes that break replay of
+              existing events or rows written by an older version.
+            - Token scopes: a route reachable with a token of the wrong kind or scope,
+              tokens compared or logged in plaintext instead of by hash, a new token
+              type without a recognisable prefix.
+            - Transcript redaction: secrets (mgt_/mgu_ tokens, API keys, env values)
+              that can reach a stored transcript, a log line or CLI output unredacted.
+
+            Rules for findings:
+            - Label each finding [blocker], [should-fix] or [nit].
+            - Every [blocker] and [should-fix] must name the exact path that breaks: the
+              file and line, plus the input, call sequence or interleaving that triggers
+              it (for example "worker A claims, lease expires, sweeper requeues, worker A
+              completes -> task completed twice"). If you cannot name a concrete trigger,
+              it is at most a [nit] or a question, not a should-fix.
+            - At most 5 [nit]s. Keep the most useful ones and drop the rest.
+            - No praise, no restating what the PR does.
+
+            Output:
+            - Post each finding that points at specific lines as an inline comment with
+              mcp__github_inline_comment__create_inline_comment.
+            - Post one summary with `gh pr comment ${{ env.PR_NUMBER }} --body ...`: the
+              counts per label, a one-line list of the findings, and a "Checked" section.
+            - If you find nothing, say so and list what you checked: the files and
+              functions you read and which of the checks above applied to this diff.
+          claude_args: |
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Read,Grep,Glob"
