@@ -100,6 +100,57 @@ if (-not (Test-Path (Join-Path $workerDir 'dist\main.js'))) {
 if ($IntakeEnv -and -not (Test-Path (Join-Path $intakeDir 'dist\main.js'))) {
     Fail 'the intake is not built: cd connectors\github-intake; npm.cmd ci; npm.cmd run build'
 }
+# A build older than its sources runs yesterday's code: a board with no
+# `redact`, workers that ignore MAGENT_FAKE_MODELS and call real models.
+# Only files under a src folder count: a test edited since needs no rebuild.
+function Assert-Built([string]$built, [string]$sources, [string[]]$include, [string]$hint) {
+    $newest = Get-ChildItem -Path $sources -Recurse -File -Include $include -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -like '*\src\*' } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+    if ($newest -and $newest.LastWriteTimeUtc -gt (Get-Item $built).LastWriteTimeUtc) {
+        Fail "$built is older than $($newest.FullName); rebuild it: $hint"
+    }
+}
+$cargoHint = if ($board -like '*\release\*') { 'cargo build --release -p magent-cli' } else { 'cargo build -p magent-cli' }
+Assert-Built $board (Join-Path $root 'crates') @('*.rs') $cargoHint
+Assert-Built (Join-Path $workerDir 'dist\main.js') (Join-Path $workerDir 'src') @('*.ts') `
+    'cd workers\release-notes-agent; npm.cmd ci; npm.cmd run build'
+if ($IntakeEnv) {
+    Assert-Built (Join-Path $intakeDir 'dist\main.js') (Join-Path $intakeDir 'src') @('*.ts') `
+        'cd connectors\github-intake; npm.cmd ci; npm.cmd run build'
+}
+# The intake's settings: a GitHub App (GITHUB_APP_ID and its key) or a
+# fine-grained token (GITHUB_TOKEN), one of the two. A relative key file is
+# found next to the env file.
+$intakeVars = @{}
+# The write-back's log line for a finished tree.
+$finalWrite = ': wrote .*\((done|cancelled)\)$'
+if ($IntakeEnv) {
+    if (-not (Test-Path $IntakeEnv)) { Fail "no file $IntakeEnv" }
+    $intakeEnvDir = Split-Path -Parent (Resolve-Path $IntakeEnv).Path
+    foreach ($line in Get-Content $IntakeEnv) {
+        if ($line -match '^\s*(#|$)') { continue }
+        if ($line -notmatch '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') { continue }
+        $intakeVars[$Matches[1]] = $Matches[2].Trim('"').Trim("'")
+    }
+    if ($intakeVars['GITHUB_TOKEN'] -and $intakeVars['GITHUB_APP_ID']) {
+        Fail "$IntakeEnv sets both GITHUB_TOKEN and GITHUB_APP_ID: comment one out"
+    }
+    if ($intakeVars['GITHUB_APP_ID']) {
+        $keyFile = $intakeVars['GITHUB_APP_PRIVATE_KEY_FILE']
+        if ($keyFile) {
+            if (-not [IO.Path]::IsPathRooted($keyFile)) { $keyFile = Join-Path $intakeEnvDir $keyFile }
+            if (-not (Test-Path $keyFile)) { Fail "no App key file $keyFile (GITHUB_APP_PRIVATE_KEY_FILE)" }
+            $intakeVars['GITHUB_APP_PRIVATE_KEY_FILE'] = $keyFile
+        } elseif (-not $intakeVars['GITHUB_APP_PRIVATE_KEY']) {
+            Fail "$IntakeEnv sets GITHUB_APP_ID but no GITHUB_APP_PRIVATE_KEY_FILE"
+        }
+        $intakeSignIn = "the GitHub App $($intakeVars['GITHUB_APP_ID'])"
+    } elseif ($intakeVars['GITHUB_TOKEN']) {
+        $intakeSignIn = 'a token'
+    } else {
+        Fail "$IntakeEnv sets neither GITHUB_APP_ID nor GITHUB_TOKEN"
+    }
+}
 if ($Range) {
     if ($Range -notmatch '^(v[0-9.]+)\.\.(v[0-9.]+)$') { Fail "-Range must look like v0.2..v0.3, got $Range" }
     foreach ($tag in $Matches[1], $Matches[2]) {
@@ -197,19 +248,20 @@ try {
             @{ BOARD_URL = $BoardUrl; BOARD_TOKEN = $tokens[$w.id] }
     }
     if ($IntakeEnv) {
-        if (-not (Test-Path $IntakeEnv)) { Fail "no file $IntakeEnv" }
+        # The file alone decides how the intake signs in: a GITHUB_TOKEN set in
+        # this window (for gh, say) must not clash with the file's App.
         $vars = @{}
-        foreach ($line in Get-Content $IntakeEnv) {
-            if ($line -match '^\s*(#|$)') { continue }
-            if ($line -notmatch '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') { continue }
-            $vars[$Matches[1]] = $Matches[2].Trim('"').Trim("'")
-        }
+        foreach ($k in 'GITHUB_TOKEN', 'GITHUB_APP_ID', 'GITHUB_APP_PRIVATE_KEY', 'GITHUB_APP_PRIVATE_KEY_FILE',
+            'GITHUB_INSTALLATION_ID', 'GITHUB_BOT_LOGIN') { $vars[$k] = '' }
+        foreach ($k in $intakeVars.Keys) { $vars[$k] = $intakeVars[$k] }
         # The connector token is this run's; the file's BOARD_TOKEN, if any, is ignored.
         $vars['BOARD_URL'] = $BoardUrl
         $vars['BOARD_TOKEN'] = $tokens['github']
         $vars['INTAKE_STATE'] = Join-Path $demoDir 'intake-state.json'
         $vars['WEBHOOK_DELIVERIES'] = Join-Path $demoDir 'intake-deliveries.json'
-        Say "GitHub intake for $($vars['GITHUB_REPO']), settings from $IntakeEnv"
+        Say "GitHub intake for $($vars['GITHUB_REPO']) as $intakeSignIn, settings from $IntakeEnv"
+        $intakeLog = Join-Path $demoDir 'github-intake.log'
+        $finalWrites = @(Select-String -Path $intakeLog -Pattern $finalWrite -ErrorAction SilentlyContinue).Count
         Start-Node 'github-intake' $intakeDir @('dist/main.js', '--poll-seconds', "$PollSeconds") $vars
     }
 
@@ -294,6 +346,17 @@ try {
     if ($IntakeEnv -and -not $Yes) {
         Say "the intake writes the final status comment within 30 s; press Enter once it shows on the issue"
         Read-Host | Out-Null
+    } elseif ($IntakeEnv) {
+        # Unattended: wait for the write-back's last pass (every 30 s) before
+        # stopping the intake, so the issue gets its done label and close.
+        Say 'waiting for the intake to write the final status to the issue'
+        $deadline = (Get-Date).AddSeconds(90)
+        while ((Get-Date) -lt $deadline -and
+            @(Select-String -Path $intakeLog -Pattern $finalWrite -ErrorAction SilentlyContinue).Count -le $finalWrites) {
+            Start-Sleep -Seconds 3
+        }
+        if ((Get-Date) -ge $deadline) { Say 'the intake wrote no final status within 90 s; see .magent\demo\github-intake.log' }
+        else { Say 'the intake wrote the final status' }
     }
 } finally {
     # cmd.exe and the node under it go together.

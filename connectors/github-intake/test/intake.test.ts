@@ -535,7 +535,7 @@ describe("status_comment_and_label_written_back", () => {
     let [comment] = await github.comments(n);
     expect(comment?.author).toBe(BOT);
     expect(comment?.body).toContain(`<!-- magent:status task=${runId} -->`);
-    expect(comment?.body).toContain(`(${board.url}/tasks/${runId})`);
+    expect(comment?.body).toContain(`[\`${runId}\`](${PUBLIC}/tasks/${runId})`);
     expect(comment?.body).toContain("is **queued**");
     // Nothing moved: no GitHub call at all.
     expect(await writeBack.sync()).toEqual([]);
@@ -612,7 +612,7 @@ describe("status_comment_and_label_written_back", () => {
       board: new BoardClient({ url: board.url, token: board.connectorToken }),
       github,
       repo: github.repo,
-      linkBase: board.url,
+      linkBase: PUBLIC,
       selfLogin: BOT,
       log: (line) => lines.push(line),
     });
@@ -641,12 +641,35 @@ describe("status_comment_and_label_written_back", () => {
   });
 });
 
-function newWriteBack(selfLogin: string): WriteBack {
+describe("status_comment_has_no_loopback_link", () => {
+  it("names the task id with no link when the board is only on this machine", async () => {
+    const n = github.open({ title: "Release notes for v1.3", body: FORM_BODY, labels: [LABEL] });
+    await poller.pollOnce();
+    const [run] = await intakeTasks();
+    const runId = run?.id ?? "";
+    // BOARD_PUBLIC_URL unset, then set to a loopback address such as the board's own.
+    for (const linkBase of [null, board.url, "http://localhost:7700"]) {
+      github = new FakeIssues();
+      github.open({ title: "Release notes for v1.3", body: FORM_BODY, labels: [LABEL] });
+      await newWriteBack(BOT, linkBase).sync();
+      const body = (await github.comments(n))[0]?.body ?? "";
+      const head = `**MAgent** task \`${runId}\` (\`${RUN}\`) is **queued**.`;
+      expect(body, String(linkBase)).toContain(head);
+      expect(body, String(linkBase)).not.toContain("](");
+      expect(body, String(linkBase)).not.toMatch(/127\.0\.0\.1|localhost|\/tasks\//);
+    }
+  });
+});
+
+/** BOARD_PUBLIC_URL in these tests, unless one passes null (unset) or another. */
+const PUBLIC = "https://board.example";
+
+function newWriteBack(selfLogin: string, linkBase: string | null = PUBLIC): WriteBack {
   return new WriteBack({
     board: new BoardClient({ url: board.url, token: board.connectorToken }),
     github,
     repo: github.repo,
-    linkBase: board.url,
+    ...(linkBase === null ? {} : { linkBase }),
     selfLogin,
   });
 }

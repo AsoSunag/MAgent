@@ -14,6 +14,8 @@ export interface Config {
   repo: string;
   auth: GitHubAuth;
   githubApiUrl?: string;
+  /** The `X-GitHub-Api-Version` to send, for a GitHub Enterprise Server. */
+  githubApiVersion?: string;
   /** Overrides the bot account read from `GET /app`. */
   botLogin?: string;
   /** The poll cursor's file. */
@@ -24,8 +26,11 @@ export interface Config {
   webhook?: { port: number; host: string; secret: string; deliveriesPath: string };
   /** Seconds between write-back passes; 0 turns the write-back off. */
   writeBackSeconds: number;
-  /** The base of task links in status comments. */
-  boardPublicUrl: string;
+  /**
+   * The base of task links in status comments, as BOARD_PUBLIC_URL gave it.
+   * Absent, or a loopback address, the comments name the task id only.
+   */
+  boardPublicUrl?: string;
 }
 
 export const DEFAULT_POLL_SECONDS = 180;
@@ -35,6 +40,7 @@ export const DEFAULT_WRITE_BACK_SECONDS = 30;
 export const DEFAULT_WEBHOOK_HOST = "127.0.0.1";
 
 export const USAGE = `Usage: github-intake [--once] [--poll-seconds N] [--webhook-port N] [--write-back-seconds N]
+       github-intake --check
 
 Turns labelled GitHub issues into board tasks, and writes each task's
 status back to its issue. Each task type whose policy has an intake block
@@ -45,7 +51,8 @@ set. Stop it with Ctrl-C.
 Environment:
   BOARD_URL                    the board's base URL (required)
   BOARD_TOKEN                  a connector token, from board worker register --kind connector (required)
-  BOARD_PUBLIC_URL             the base of task links in status comments (default BOARD_URL)
+  BOARD_PUBLIC_URL             the base of task links in status comments (default: no link;
+                               a loopback address such as 127.0.0.1 gives no link either)
   GITHUB_REPO                  owner/repo to read issues from (required)
 
   Sign in to GitHub with a token, or as a GitHub App (one of the two):
@@ -57,6 +64,8 @@ Environment:
   GITHUB_BOT_LOGIN             the App's bot account (default: <app slug>[bot])
 
   GITHUB_API_URL               default https://api.github.com
+  GITHUB_API_VERSION           the REST API version to ask for (default 2026-03-10 on
+                               github.com; on another GITHUB_API_URL, the server's default)
   INTAKE_STATE                 the poll cursor's file (default ${DEFAULT_STATE})
   WEBHOOK_PORT                 serve POST /github/webhook on this port (default: no webhook)
   WEBHOOK_HOST                 the address to listen on (default ${DEFAULT_WEBHOOK_HOST})
@@ -64,6 +73,8 @@ Environment:
   WEBHOOK_DELIVERIES           the delivery ids' file (default ${DEFAULT_DELIVERIES})
 
 Options:
+  --check                 sign in to GitHub, print the account and what it may do,
+                          read one page of issues and exit; writes nothing, needs no board
   --once                  poll once, write back once and exit
   --poll-seconds N        seconds between polls (default ${DEFAULT_POLL_SECONDS})
   --webhook-port N        as WEBHOOK_PORT
@@ -90,40 +101,42 @@ export function loadConfig(
     throw new ConfigError(`BOARD_URL is not a URL: ${boardUrl}`);
   }
   const boardToken = required("BOARD_TOKEN");
-  const repo = required("GITHUB_REPO");
-  try {
-    splitRepo(repo);
-  } catch {
-    throw new ConfigError(`GITHUB_REPO must be owner/repo, got ${repo}`);
-  }
-  const auth = githubAuth(env, cwd);
+  const github = loadGitHubConfig(env, cwd);
   const secret = secretFrom(env, cwd, "WEBHOOK_SECRET");
 
   const config: Config = {
+    ...github,
     boardUrl,
     boardToken,
-    repo,
-    auth,
     statePath: resolve(cwd, env.INTAKE_STATE?.trim() || DEFAULT_STATE),
     pollSeconds: DEFAULT_POLL_SECONDS,
     once: false,
     writeBackSeconds: DEFAULT_WRITE_BACK_SECONDS,
-    boardPublicUrl: env.BOARD_PUBLIC_URL?.trim() || boardUrl,
   };
+  const publicUrl = env.BOARD_PUBLIC_URL?.trim();
+  if (publicUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(publicUrl);
+    } catch {
+      throw new ConfigError(`BOARD_PUBLIC_URL is not a URL: ${publicUrl}`);
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new ConfigError(`BOARD_PUBLIC_URL must be http or https, got ${publicUrl}`);
+    }
+    // It is printed on public issues: no credentials, and only a base that
+    // `/tasks/<id>` can follow.
+    if (parsed.username !== "" || parsed.password !== "") {
+      throw new ConfigError("BOARD_PUBLIC_URL must not carry a user name or password");
+    }
+    if (parsed.search !== "" || parsed.hash !== "") {
+      throw new ConfigError("BOARD_PUBLIC_URL must not have a query or a fragment");
+    }
+    config.boardPublicUrl = publicUrl;
+  }
   let port = env.WEBHOOK_PORT?.trim()
     ? portNumber(env.WEBHOOK_PORT.trim(), "WEBHOOK_PORT")
     : undefined;
-  const api = env.GITHUB_API_URL?.trim();
-  if (api) config.githubApiUrl = api;
-  const bot = env.GITHUB_BOT_LOGIN?.trim();
-  if (bot) {
-    if (auth.kind === "token") {
-      // A token acts as a person: skipping their events would skip the
-      // labels they set. Its own writes are told apart by their markers.
-      throw new ConfigError("GITHUB_BOT_LOGIN goes with a GitHub App, not with GITHUB_TOKEN");
-    }
-    config.botLogin = bot;
-  }
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -158,6 +171,43 @@ export function loadConfig(
       secret,
       deliveriesPath: resolve(cwd, env.WEBHOOK_DELIVERIES?.trim() || DEFAULT_DELIVERIES),
     };
+  }
+  return config;
+}
+
+/** The GitHub settings alone, for `--check`: no board, no webhook. */
+export function loadGitHubConfig(
+  env: Record<string, string | undefined>,
+  cwd: string,
+): Pick<Config, "repo" | "auth" | "githubApiUrl" | "githubApiVersion" | "botLogin"> {
+  const repo = env.GITHUB_REPO?.trim();
+  if (!repo) throw new ConfigError("GITHUB_REPO is not set");
+  try {
+    splitRepo(repo);
+  } catch {
+    throw new ConfigError(`GITHUB_REPO must be owner/repo, got ${repo}`);
+  }
+  const config: Pick<Config, "repo" | "auth" | "githubApiUrl" | "githubApiVersion" | "botLogin"> = {
+    repo,
+    auth: githubAuth(env, cwd),
+  };
+  const api = env.GITHUB_API_URL?.trim();
+  if (api) config.githubApiUrl = api;
+  const version = env.GITHUB_API_VERSION?.trim();
+  if (version) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(version)) {
+      throw new ConfigError(`GITHUB_API_VERSION must be a date such as 2022-11-28, got ${version}`);
+    }
+    config.githubApiVersion = version;
+  }
+  const bot = env.GITHUB_BOT_LOGIN?.trim();
+  if (bot) {
+    if (config.auth.kind === "token") {
+      // A token acts as a person: skipping their events would skip the
+      // labels they set. Its own writes are told apart by their markers.
+      throw new ConfigError("GITHUB_BOT_LOGIN goes with a GitHub App, not with GITHUB_TOKEN");
+    }
+    config.botLogin = bot;
   }
   return config;
 }

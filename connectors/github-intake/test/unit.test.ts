@@ -5,9 +5,10 @@ import {
   DEFAULT_POLL_SECONDS,
   DEFAULT_WRITE_BACK_SECONDS,
   loadConfig,
+  loadGitHubConfig,
 } from "../src/config.js";
 import type { Issue } from "../src/github.js";
-import { splitRepo } from "../src/github.js";
+import { missingPermissions, splitRepo } from "../src/github.js";
 import {
   formFields,
   idempotencyKey,
@@ -19,7 +20,7 @@ import {
   yamlBlock,
 } from "../src/mapping.js";
 import type { PolicyInfo } from "../src/schemas.js";
-import { cell } from "../src/writeback.js";
+import { cell, isLoopback, taskLink } from "../src/writeback.js";
 
 const RUN: PolicyInfo = {
   task_type: "release-notes.run",
@@ -143,8 +144,9 @@ describe("config", () => {
       pollSeconds: DEFAULT_POLL_SECONDS,
       once: false,
       writeBackSeconds: DEFAULT_WRITE_BACK_SECONDS,
-      boardPublicUrl: "http://127.0.0.1:7700",
     });
+    // No BOARD_PUBLIC_URL: status comments carry no link, not BOARD_URL's.
+    expect(config).not.toHaveProperty("boardPublicUrl");
     expect(config.auth).not.toHaveProperty("installationId");
     expect(config.webhook).toBeUndefined();
   });
@@ -212,10 +214,31 @@ describe("config", () => {
       [{}, ["--webhook"], "unknown argument"],
       [{}, ["--write-back-seconds", "2"], "--write-back-seconds"],
       [{ GITHUB_APP_ID: undefined }, [], "GITHUB_TOKEN or GITHUB_APP_ID"],
+      [{ BOARD_PUBLIC_URL: "board.example" }, [], "BOARD_PUBLIC_URL is not a URL"],
+      [{ BOARD_PUBLIC_URL: "ftp://board.example" }, [], "http or https"],
+      [{ BOARD_PUBLIC_URL: "https://me:pw@board.example" }, [], "user name or password"],
+      [{ BOARD_PUBLIC_URL: "https://board.example/?x" }, [], "query or a fragment"],
+      [{ BOARD_PUBLIC_URL: "https://board.example/#top" }, [], "query or a fragment"],
+      [{ GITHUB_API_VERSION: "latest" }, [], "GITHUB_API_VERSION must be a date"],
     ] as const) {
       expect(() => loadConfig({ ...env, ...patch }, argv, "/work")).toThrow(ConfigError);
       expect(() => loadConfig({ ...env, ...patch }, argv, "/work")).toThrow(message);
     }
+  });
+
+  it("reads the GitHub settings alone for --check, with no board", () => {
+    const app = { GITHUB_REPO: "AsoSunag/MAgent", GITHUB_APP_ID: "123", GITHUB_APP_PRIVATE_KEY: "k" };
+    expect(loadGitHubConfig(app, "/work")).toEqual({
+      repo: "AsoSunag/MAgent",
+      auth: { kind: "app", appId: "123", privateKey: "k" },
+    });
+    const file = { ...app, GITHUB_APP_PRIVATE_KEY: undefined, GITHUB_APP_PRIVATE_KEY_FILE: "k.pem" };
+    expect(() => loadGitHubConfig(file, "/nonexistent")).toThrow(
+      "cannot read GITHUB_APP_PRIVATE_KEY_FILE",
+    );
+    expect(() => loadGitHubConfig({ ...app, GITHUB_REPO: undefined }, "/work")).toThrow(
+      "GITHUB_REPO is not set",
+    );
   });
 
   it("splits owner/repo", () => {
@@ -231,5 +254,44 @@ describe("write-back", () => {
     expect(cell("<b>*x*</b>")).toBe("\\<b\\>\\*x\\*\\</b\\>");
     expect(cell("a".repeat(120))).toHaveLength(100);
     expect(cell("&#64;user")).toBe("&amp;#\u200b64;user");
+  });
+
+  it("links a task only under a URL others can open", () => {
+    expect(taskLink(undefined, "01J")).toBeUndefined();
+    for (const base of [
+      "http://127.0.0.1:7700",
+      "http://127.1.2.3",
+      "http://localhost:7700/",
+      "http://localhost.:7700",
+      "http://board.localhost",
+      "http://[::1]:7700",
+      "http://0.0.0.0:7700",
+      "http://[::ffff:127.0.0.1]:7700",
+      "http://[::ffff:127.1.2.3]",
+      "http://[::ffff:0.0.0.0]",
+    ]) {
+      expect(isLoopback(base), base).toBe(true);
+      expect(taskLink(base, "01J"), base).toBeUndefined();
+    }
+    expect(isLoopback("https://127.0.0.1.example.com")).toBe(false);
+    expect(isLoopback("http://[::ffff:10.0.0.1]")).toBe(false);
+    // Not a valid address: the URL parser refuses it, so no link is made from it either way.
+    expect(isLoopback("http://127.999.0.1")).toBe(false);
+    expect(taskLink("https://board.example/magent/", "01J")).toBe(
+      "https://board.example/magent/tasks/01J",
+    );
+  });
+});
+
+describe("the App's permissions", () => {
+  it("needs Issues read and write, and Metadata", () => {
+    expect(missingPermissions({ issues: "write", metadata: "read" })).toEqual([]);
+    expect(missingPermissions({ issues: "read", metadata: "read" })).toEqual([
+      "Issues: read and write (the installation has read)",
+    ]);
+    expect(missingPermissions({})).toEqual([
+      "Issues: read and write (the installation has none)",
+      "Metadata: read-only",
+    ]);
   });
 });

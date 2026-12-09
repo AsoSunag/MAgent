@@ -69,10 +69,65 @@ export type GitHubAuth =
   | { kind: "token"; token: string }
   | { kind: "app"; appId: string; privateKey: string; installationId?: number };
 
+/** What `GitHubRepo.check` found. */
+export interface SignInCheck {
+  /** The account the connector writes as. */
+  login: string;
+  /** With an App: its installation on the repository. */
+  installation?: { id: number; permissions: Record<string, string>; events: string[] };
+  /** How many issues (or pull requests) the first page listed, at most 5. */
+  issuesRead: number;
+}
+
+/**
+ * What the App needs on the repository, as the installation reports it:
+ * Issues read and write (Metadata read comes with every App). Each missing
+ * one, as a line to print.
+ */
+export function missingPermissions(permissions: Readonly<Record<string, string>>): string[] {
+  const missing: string[] = [];
+  if (permissions.issues !== "write") {
+    missing.push(`Issues: read and write (the installation has ${permissions.issues ?? "none"})`);
+  }
+  if (permissions.metadata === undefined) missing.push("Metadata: read-only");
+  return missing;
+}
+
 export interface GitHubOptions {
   auth: GitHubAuth;
   /** Such as `https://api.github.com`. */
   baseUrl?: string;
+  /** The `X-GitHub-Api-Version` to send; default `apiVersionFor(baseUrl)`. */
+  apiVersion?: string;
+}
+
+/**
+ * The REST API version every request asks for. Without one GitHub answers
+ * as 2022-11-28, which it marked deprecated on 10 March 2026 (a
+ * `Deprecation` header on the close, with `Sunset: 10 March 2028`). Nothing
+ * the connector reads changed in 2026-03-10: it drops the singular
+ * `assignee`, and the issues list still marks pull requests.
+ */
+export const GITHUB_API_VERSION = "2026-03-10";
+
+/**
+ * The API version to ask for: the one given (GITHUB_API_VERSION), else
+ * `GITHUB_API_VERSION` on github.com and ghe.com, else none. A GitHub
+ * Enterprise Server answers a version it does not know with 400, so there
+ * the server's own default stands unless one is set.
+ */
+export function apiVersionFor(baseUrl: string | undefined, given?: string): string | undefined {
+  if (given !== undefined) return given;
+  if (baseUrl === undefined) return GITHUB_API_VERSION;
+  try {
+    const host = new URL(baseUrl).hostname;
+    // github.com, and GitHub Enterprise Cloud with data residency
+    // (`api.<subdomain>.ghe.com`), which follows github.com's versions.
+    const cloud = host === "api.github.com" || /^api\.[a-z0-9-]+\.ghe\.com$/.test(host);
+    return cloud ? GITHUB_API_VERSION : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** One repository's issues, read and written through the REST API. */
@@ -130,6 +185,43 @@ export class GitHubRepo implements IssueSource, IssueWriter {
       () => (this.self = undefined),
     );
     return this.self;
+  }
+
+  /**
+   * Sign in and read, writing nothing: who the connector is, the App's
+   * installation on the repository with what it may do, and how many
+   * issues one page lists. `github-intake --check` prints it.
+   */
+  async check(): Promise<SignInCheck> {
+    const auth = this.options.auth;
+    const login = await this.selfLogin();
+    let installation: SignInCheck["installation"];
+    if (auth.kind === "app") {
+      const { data } = await this.appClient(auth).rest.apps.getRepoInstallation({
+        owner: this.owner,
+        repo: this.name,
+      });
+      if (auth.installationId !== undefined && auth.installationId !== data.id) {
+        throw new Error(
+          `GITHUB_INSTALLATION_ID is ${String(auth.installationId)}, but the App's installation on ${this.repo} is ${String(data.id)}`,
+        );
+      }
+      installation = {
+        id: data.id,
+        permissions: { ...data.permissions },
+        events: data.events,
+      };
+    }
+    const octokit = await this.octokit();
+    const { data } = await octokit.rest.issues.listForRepo({
+      owner: this.owner,
+      repo: this.name,
+      state: "all",
+      per_page: 5,
+    });
+    return installation === undefined
+      ? { login, issuesRead: data.length }
+      : { login, installation, issuesRead: data.length };
   }
 
   async *issuesSince(since: string | undefined): AsyncIterable<Issue> {
@@ -276,13 +368,29 @@ export class GitHubRepo implements IssueSource, IssueWriter {
     return this.client;
   }
 
-  /** What every client shares: the API URL, and requests that carry the turn's signal. */
+  /**
+   * What every client shares: the API URL, and requests that carry the
+   * turn's signal and ask for the API version (`apiVersionFor`). The App's own requests
+   * (its JWT reads and installation tokens) go through the same fetch.
+   */
   private base(): { baseUrl?: string; request: { fetch: typeof fetch } } {
-    const request = { fetch: turnFetch() };
+    const version = apiVersionFor(this.options.baseUrl, this.options.apiVersion);
+    const fetch = turnFetch();
+    const request = { fetch: version === undefined ? fetch : versionedFetch(fetch, version) };
     return this.options.baseUrl === undefined
       ? { request }
       : { baseUrl: this.options.baseUrl, request };
   }
+}
+
+/** `fetch` with the `X-GitHub-Api-Version` header set on every request. */
+export function versionedFetch(base: typeof fetch, version: string): typeof fetch {
+  return (input, init) => {
+    // A Request's own headers count too, unless `init` replaces them.
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    headers.set("x-github-api-version", version);
+    return base(input, { ...init, headers });
+  };
 }
 
 /**

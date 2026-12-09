@@ -68,10 +68,61 @@ worker_dir="$root/workers/release-notes-agent"
 intake_dir="$root/connectors/github-intake"
 [ -f "$worker_dir/dist/main.js" ] ||
   fail "the workers are not built: (cd workers/release-notes-agent && npm ci && npm run build)"
+# A build older than its sources runs yesterday's code: a board with no
+# `redact`, workers that ignore MAGENT_FAKE_MODELS and call real models.
+# Only files under a src folder count: a test edited since needs no rebuild.
+assert_built() { # built, sources dir, hint, name patterns...
+  local built="$1" dir="$2" hint="$3" newer
+  shift 3
+  local match=() pattern
+  for pattern in "$@"; do match+=(-o -name "$pattern"); done
+  newer="$(find "$dir" -type f -path '*/src/*' \( "${match[@]:1}" \) -newer "$built" -print -quit)"
+  [ -z "$newer" ] || fail "$built is older than $newer; rebuild it: $hint"
+}
+case "$board" in
+  */release/*) cargo_hint="cargo build --release -p magent-cli" ;;
+  *) cargo_hint="cargo build -p magent-cli" ;;
+esac
+assert_built "$board" "$root/crates" "$cargo_hint" '*.rs'
+assert_built "$worker_dir/dist/main.js" "$worker_dir/src" \
+  "(cd workers/release-notes-agent && npm ci && npm run build)" '*.ts'
+github_sign_in_vars="GITHUB_TOKEN GITHUB_APP_ID GITHUB_APP_PRIVATE_KEY GITHUB_APP_PRIVATE_KEY_FILE GITHUB_INSTALLATION_ID GITHUB_BOT_LOGIN"
 if [ -n "$intake_env" ]; then
   [ -f "$intake_dir/dist/main.js" ] ||
     fail "the intake is not built: (cd connectors/github-intake && npm ci && npm run build)"
   [ -f "$intake_env" ] || fail "no file $intake_env"
+  assert_built "$intake_dir/dist/main.js" "$intake_dir/src" \
+    "(cd connectors/github-intake && npm ci && npm run build)" '*.ts'
+  # A GitHub App (GITHUB_APP_ID and its key) or a fine-grained token
+  # (GITHUB_TOKEN), one of the two. A relative key file is found next to
+  # the env file. The file alone decides: a GITHUB_TOKEN exported in this
+  # shell (for gh, say) must not clash with the file's App.
+  intake_sign_in="$(
+    # shellcheck disable=SC2086
+    unset $github_sign_in_vars
+    set -a
+    # shellcheck disable=SC1090
+    . "$intake_env"
+    if [ -n "${GITHUB_TOKEN:-}" ] && [ -n "${GITHUB_APP_ID:-}" ]; then
+      echo "both"
+    elif [ -n "${GITHUB_APP_ID:-}" ]; then
+      echo "app ${GITHUB_APP_ID} ${GITHUB_APP_PRIVATE_KEY_FILE:-}"
+    elif [ -n "${GITHUB_TOKEN:-}" ]; then
+      echo "token"
+    fi
+  )"
+  case "$intake_sign_in" in
+    both) fail "$intake_env sets both GITHUB_TOKEN and GITHUB_APP_ID: comment one out" ;;
+    "") fail "$intake_env sets neither GITHUB_APP_ID nor GITHUB_TOKEN" ;;
+    app\ *)
+      read -r _ app_id key_file <<<"$intake_sign_in"
+      if [ -n "$key_file" ]; then
+        case "$key_file" in /*) ;; *) key_file="$(cd "$(dirname "$intake_env")" && pwd)/$key_file" ;; esac
+        [ -f "$key_file" ] || fail "no App key file $key_file (GITHUB_APP_PRIVATE_KEY_FILE)"
+      fi
+      intake_sign_in="the GitHub App $app_id" ;;
+    token) intake_sign_in="a token" ;;
+  esac
 fi
 if [ -n "$range" ]; then
   [[ "$range" =~ ^(v[0-9.]+)\.\.(v[0-9.]+)$ ]] || fail "--range must look like v0.2..v0.3, got $range"
@@ -166,10 +217,16 @@ while read -r id kind can role; do
   say "started $id (pid $!), log .magent/demo/$id.log"
 done <<<"$workers"
 
+# The write-back's log line for a finished tree.
+final_write=': wrote .*\((done|cancelled)\)$'
+final_writes() { { grep -E "$final_write" "$demo_dir/github-intake.log" 2>/dev/null || true; } | wc -l; }
 if [ -n "$intake_env" ]; then
+  final_writes_before="$(final_writes)"
   log_start github-intake
   (
     cd "$intake_dir"
+    # shellcheck disable=SC2086
+    unset $github_sign_in_vars
     set -a
     # shellcheck disable=SC1090
     . "$intake_env"
@@ -177,10 +234,11 @@ if [ -n "$intake_env" ]; then
     # The connector token is this run's; the file's BOARD_TOKEN, if any, is ignored.
     export BOARD_URL="$board_url" BOARD_TOKEN="$(token_of github)"
     export INTAKE_STATE="$demo_dir/intake-state.json" WEBHOOK_DELIVERIES="$demo_dir/intake-deliveries.json"
+    [ -z "${key_file:-}" ] || export GITHUB_APP_PRIVATE_KEY_FILE="$key_file"
     exec node dist/main.js --poll-seconds "$poll_seconds"
   ) >>"$demo_dir/github-intake.log" 2>&1 &
   pids+=("$!")
-  say "started github-intake (pid $!), settings from $intake_env, log .magent/demo/github-intake.log"
+  say "started github-intake (pid $!) as $intake_sign_in, settings from $intake_env, log .magent/demo/github-intake.log"
 fi
 
 runs() { call "$admin" task list --type release-notes.run | js 'v.map((t) => t.id).join("\n")'; }
@@ -274,4 +332,18 @@ if [ "$yes" = 1 ]; then
 fi
 if [ -n "$intake_env" ] && [ "$yes" = 0 ]; then
   read -r -p "The intake writes the final status comment within 30 s; press Enter once it shows on the issue. "
+elif [ -n "$intake_env" ]; then
+  # Unattended: wait for the write-back's last pass (every 30 s) before
+  # stopping the intake, so the issue gets its done label and close.
+  say "waiting for the intake to write the final status to the issue"
+  waited=0
+  while [ "$(final_writes)" -le "$final_writes_before" ] && [ "$waited" -lt 90 ]; do
+    sleep 3
+    waited=$((waited + 3))
+  done
+  if [ "$waited" -ge 90 ]; then
+    say "the intake wrote no final status within 90 s; see .magent/demo/github-intake.log"
+  else
+    say "the intake wrote the final status"
+  fi
 fi
