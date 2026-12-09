@@ -8,12 +8,18 @@
 # The images are pulled from GHCR (published by a version tag); without
 # them, Compose builds them from the Dockerfile. docs/quickstart.md has the
 # steps for PowerShell and sh.
+#
+# The image tag is pinned to the release this file belongs to, not latest:
+# with pull_policy: missing, a machine that already holds an older image
+# under the same tag would keep running it. A release bumps the default
+# below before its tag is pushed (images.yml refuses a tag that differs).
+# MAGENT_TAG overrides it, as the quickstart CI job does with its own build.
 
 name: magent
 
 services:
   board:
-    image: ghcr.io/asosunag/magent-board:${MAGENT_TAG:-latest}
+    image: ghcr.io/asosunag/magent-board:${MAGENT_TAG:-1.0.0}
     # Pulled if missing; built from the Dockerfile if the pull fails.
     pull_policy: missing
     build:
@@ -32,7 +38,7 @@ services:
     restart: unless-stopped
 
   demo:
-    image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-latest}
+    image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.0.0}
     pull_policy: missing
     build:
       context: .
