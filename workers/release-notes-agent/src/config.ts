@@ -1,31 +1,45 @@
 // The worker's configuration. It needs only the board's URL and its own
 // token; the rest has defaults.
 
+import { DEFAULT_SUMMARY_MODEL } from "./claude.js";
 import { DEFAULT_MODEL } from "./claude-drafter.js";
+import { ROLE_NAMES, type RoleName } from "./roles.js";
 
 export interface Config {
   boardUrl: string;
   boardToken: string;
-  /** The Claude model that drafts the notes. */
-  model: string;
+  /** Which task type this process works; each role is its own worker. */
+  role: RoleName;
+  /** The role's Claude model; the planner, which is code, has none. */
+  model?: string;
   /** The git repository the notes are about. */
   repo: string;
   pollMs: number;
   once: boolean;
 }
 
-export const USAGE = `Usage: release-notes-agent [--once] [--poll-ms N] [--repo DIR]
+export const USAGE = `Usage: release-notes-agent [--role ROLE] [--once] [--poll-ms N] [--repo DIR]
 
-Claims release-notes.draft tasks from the board, drafts them with Claude and
-submits them for review. Stop it with Ctrl-C: a task in hand is released.
+Claims tasks of one type from the board, works them and submits the results.
+Stop it with Ctrl-C: a task in hand is released. Roles:
+
+  drafter     release-notes.draft: the notes, with Claude (the default)
+  planner     release-notes.run: lists the merged PRs and returns the plan (no model)
+  summariser  summarise-pr: one PR's summary, with Claude
+  translator  translate: the draft in one language, with Claude
+
+Run each role as its own registered worker, with its own token.
 
 Environment:
   BOARD_URL            the board's base URL, such as http://127.0.0.1:7700 (required)
   BOARD_TOKEN          this worker's token, from board worker register (required)
-  RELEASE_NOTES_MODEL  the Claude model (default ${DEFAULT_MODEL})
+  RELEASE_NOTES_MODEL  the drafter's model (default ${DEFAULT_MODEL})
+  SUMMARY_MODEL        the summariser's model (default ${DEFAULT_SUMMARY_MODEL})
+  TRANSLATION_MODEL    the translator's model (default: the drafter's)
   RELEASE_NOTES_REPO   the git repository to read (default: the current directory)
 
 Options:
+  --role ROLE   drafter, planner, summariser or translator (default drafter)
   --once        work one task (or find none) and exit
   --poll-ms N   wait N ms between claims when nothing is queued (default 5000)
   --repo DIR    same as RELEASE_NOTES_REPO`;
@@ -52,7 +66,7 @@ export function loadConfig(
   const config: Config = {
     boardUrl,
     boardToken,
-    model: env.RELEASE_NOTES_MODEL?.trim() || DEFAULT_MODEL,
+    role: "drafter",
     repo: env.RELEASE_NOTES_REPO?.trim() || cwd,
     pollMs: 5000,
     once: false,
@@ -77,9 +91,38 @@ export function loadConfig(
       case "--repo":
         config.repo = value();
         break;
+      case "--role": {
+        const role = value();
+        if (!isRoleName(role)) {
+          throw new ConfigError(`--role must be one of ${ROLE_NAMES.join(", ")}`);
+        }
+        config.role = role;
+        break;
+      }
       default:
         throw new ConfigError(`unknown argument: ${String(arg)}`);
     }
   }
+  const model = modelFor(config.role, env);
+  if (model !== undefined) config.model = model;
   return config;
+}
+
+function isRoleName(name: string): name is RoleName {
+  return (ROLE_NAMES as readonly string[]).includes(name);
+}
+
+/** One model variable per role (decision of 8 December). */
+function modelFor(role: RoleName, env: Record<string, string | undefined>): string | undefined {
+  const drafter = env.RELEASE_NOTES_MODEL?.trim() || DEFAULT_MODEL;
+  switch (role) {
+    case "planner":
+      return undefined;
+    case "drafter":
+      return drafter;
+    case "summariser":
+      return env.SUMMARY_MODEL?.trim() || DEFAULT_SUMMARY_MODEL;
+    case "translator":
+      return env.TRANSLATION_MODEL?.trim() || drafter;
+  }
 }

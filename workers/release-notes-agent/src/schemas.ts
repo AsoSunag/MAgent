@@ -79,11 +79,25 @@ export const Lease = z.object({
 });
 export type Lease = z.infer<typeof Lease>;
 
+/**
+ * A claimed task's dep and what it produced: its step in the run's plan (for
+ * a pipeline child), its type, and its applied result (`null` if not done).
+ */
+export const DepResult = z.object({
+  task: z.string(),
+  step: z.string().optional(),
+  task_type: z.string(),
+  result: z.unknown(),
+});
+export type DepResult = z.infer<typeof DepResult>;
+
 /** What an accepted task command answers. */
 export const CommandBody = z.object({
   task: Task.nullable(),
   events: z.array(Event),
   lease: Lease.optional(),
+  /** After a claim of a task with deps. */
+  dep_results: z.array(DepResult).default([]),
 });
 export type CommandBody = z.infer<typeof CommandBody>;
 
@@ -99,9 +113,31 @@ export const ErrorBody = z.object({
 /** The inputs of a `release-notes.draft` task; the policy's input_schema. */
 export const ReleaseNotesInputs = z.object({
   range: z.string().regex(/^v[0-9.]+\.\.v[0-9.]+$/, "range must look like v1.2..v1.3"),
+  language: z.string().regex(/^[a-z]{2}$/).optional(),
 });
 export type ReleaseNotesInputs = z.infer<typeof ReleaseNotesInputs>;
 
 /** The result of a `release-notes.draft` task; the policy's output_schema. */
 export const ReleaseNotesResult = z.object({ markdown: z.string().min(1) });
 export type ReleaseNotesResult = z.infer<typeof ReleaseNotesResult>;
+
+/** The inputs of a `summarise-pr` task. */
+export const SummaryInputs = z.object({
+  pr: z.number().int().min(1),
+  title: z.string().optional(),
+  range: z.string().regex(/^v[0-9.]+\.\.v[0-9.]+$/, "range must look like v1.2..v1.3"),
+});
+
+/**
+ * The result of a `summarise-pr` task. The policy requires only `summary`;
+ * the worker adds the PR's number and title for the drafter.
+ */
+export const SummaryResult = z.object({
+  summary: z.string().min(1),
+  pr: z.number().int().optional(),
+  title: z.string().optional(),
+});
+export type SummaryResult = z.infer<typeof SummaryResult>;
+
+/** The inputs of a `translate` task. */
+export const TranslateInputs = z.object({ language: z.string().regex(/^[a-z]{2}$/) });
