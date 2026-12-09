@@ -75,7 +75,9 @@ function Board([string]$token, [string[]]$arguments, [switch]$Quiet) {
         Fail ("board $($arguments -join ' ') failed: " + ($out | Out-String).Trim())
     }
     $text = ($out | Where-Object { $_ -is [string] }) -join "`n"
-    if ($text) { return $text | ConvertFrom-Json }
+    # PowerShell 5.1's ConvertFrom-Json writes a JSON array as one object;
+    # enumerate it so a list comes back as its items, as in PowerShell 7.
+    if ($text) { foreach ($item in ($text | ConvertFrom-Json)) { $item } }
 }
 
 Say "board $BoardUrl"
@@ -188,6 +190,8 @@ try {
             $events = @(Board $admin @('task', 'events', $t.id))
             $result = ($events | Where-Object { $_.kind.type -eq 'result_submitted' } | Select-Object -Last 1).kind.result
             $text = if ($result.markdown) { $result.markdown } elseif ($result.text) { $result.text } else { $result | ConvertTo-Json -Depth 8 }
+            # A backstop for the recording: no board token is shown, even if a result held one.
+            $text = $text -replace 'mg[tu]_[A-Za-z0-9_-]+', 'mg?_****'
             Write-Host "`n--- $($t.task_type): $($t.title) ---`n$text`n---"
             $answer = Read-Host 'Approve this result? [Y]es, [n]o (reject with feedback), [s]kip for now'
             if ($answer -match '^[nN]') {

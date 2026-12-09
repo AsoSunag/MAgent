@@ -191,7 +191,8 @@ while true; do
     id="${key%/*}"
     title="$(printf '%s' "$tree" | js "v.find((t) => t.id === '$id').task_type + ': ' + v.find((t) => t.id === '$id').title")"
     text="$(call "$admin" task events "$id" | js 'v.filter((e) => e.kind.type === "result_submitted").pop().kind.result' |
-      js 'v.markdown ?? v.text ?? JSON.stringify(v, null, 2)')"
+      js 'v.markdown ?? v.text ?? JSON.stringify(v, null, 2)' |
+      sed -E 's/mg[tu]_[A-Za-z0-9_-]+/mg?_****/g')" # never show a board token, even in a result
     printf '\n--- %s ---\n%s\n---\n' "$title" "$text"
     read -r -p "Approve this result? [Y]es, [n]o (reject with feedback), [s]kip for now " answer
     case "$answer" in
