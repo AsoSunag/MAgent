@@ -11,6 +11,9 @@ create:
 claim:
   kinds: [agent]
 lease_seconds: 120
+intake:
+  github:
+    label: "task:release-notes"   # a labelled issue in the repo starts a run (D10)
 spawn:
   types: [summarise-pr, release-notes.draft, translate, sign-off]
   max_children: 60          # up to 56 PRs with one language

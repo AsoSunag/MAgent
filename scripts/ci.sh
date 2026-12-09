@@ -7,10 +7,14 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# The TypeScript worker; its end-to-end tests use target/debug/board.
+# The TypeScript packages; their end-to-end tests use target/debug/board.
 cargo build -p magent-cli
-cd workers/release-notes-agent
-npm ci
-npx tsc --noEmit
-npx eslint .
-npx vitest run
+for package in workers/release-notes-agent connectors/github-intake; do
+  (
+    cd "$package"
+    npm ci
+    npx tsc --noEmit
+    npx eslint .
+    npx vitest run
+  )
+done

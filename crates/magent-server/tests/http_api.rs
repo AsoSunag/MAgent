@@ -728,3 +728,45 @@ async fn a_run_submits_its_plan_over_http() {
     assert_eq!(cascade[1]["kind"]["task"]["parent"], json!(id));
     api.assert_projection_exact().await;
 }
+
+/// Week 3, T4.2: `GET /policies` tells a connector each type's intake and
+/// input schema, for any valid token; nothing without one.
+#[tokio::test]
+async fn policies_route_lists_intake_and_inputs() {
+    let api = api().await;
+    let (status, _) = api.call(Method::GET, "/policies", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = api
+        .call(Method::GET, "/policies", Some(&api.tokens.connector), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let types: Vec<&str> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["task_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "release-notes.draft",
+            "release-notes.run",
+            "sign-off",
+            "summarise-pr",
+            "translate"
+        ]
+    );
+    let run = &body[1];
+    assert_eq!(run["autonomy"], "L4");
+    assert_eq!(
+        run["intake"],
+        json!({"github": {"label": "task:release-notes"}})
+    );
+    assert_eq!(run["input_schema"]["required"], json!(["range"]));
+    assert!(run["input_schema"]["properties"]["description"].is_object());
+    // A type with no intake says so with an empty block.
+    assert_eq!(body[0]["intake"], json!({}));
+    // Who may create, claim or approve is not part of the answer.
+    assert!(run.get("create").is_none() && run.get("claim").is_none());
+}
