@@ -53,10 +53,12 @@ if ($Yes -and -not $env:BOARD_ADMIN_TOKEN) { Fail '-Yes needs the admin token in
 # One argument string as Windows programs split it (CommandLineToArgvW):
 # quotes and the backslashes before them escaped, so a feedback text with
 # quotes or a path with spaces reaches the program whole.
-function Join-Arguments([string[]]$list) {
+# -Quote quotes every argument, for a line cmd.exe reads, where & | < > ^
+# are literal only inside quotes.
+function Join-Arguments([string[]]$list, [switch]$Quote) {
     ($list | ForEach-Object {
         $a = [string]$_
-        if ($a.Length -gt 0 -and $a -notmatch '[\s"]') { $a }
+        if (-not $Quote -and $a.Length -gt 0 -and $a -notmatch '[\s"]') { $a }
         else { '"' + (($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
     }) -join ' '
 }
@@ -178,7 +180,7 @@ function Start-Node([string]$name, [string]$dir, [string[]]$arguments, [hashtabl
     [IO.File]::AppendAllText($log, "--- $mark $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ---`r`n", $utf8)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $env:ComSpec
-    $psi.Arguments = '/d /s /c "node ' + (Join-Arguments $arguments) + ' >> "' + $log + '" 2>&1"'
+    $psi.Arguments = '/d /s /c "node ' + (Join-Arguments $arguments -Quote) + ' >> "' + $log + '" 2>&1"'
     $psi.WorkingDirectory = $dir
     $psi.UseShellExecute = $false
     foreach ($k in $vars.Keys) { $psi.EnvironmentVariables[$k] = $vars[$k] }

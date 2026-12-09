@@ -86,7 +86,8 @@ jobs:
       - run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\demo-ci.ps1; if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: the demo's logs
         if: always()
-        run: Get-ChildItem .magent\demo\*.log, .magent\demo-ci\*.log -ErrorAction SilentlyContinue | ForEach-Object { "=== $($_.Name)"; Get-Content $_.FullName -Encoding UTF8 }
+        # Through `board redact`: serve.log holds the admin token.
+        run: Get-ChildItem .magent\demo\*.log, .magent\demo-ci\*.log -ErrorAction SilentlyContinue | ForEach-Object { "=== $($_.Name)"; Get-Content $_.FullName -Raw | & .\target\debug\board.exe redact }
 
   # The same run with scripts/demo.sh on Ubuntu.
   demo-sh:
@@ -109,4 +110,5 @@ jobs:
       - run: scripts/demo-ci.sh
       - name: the demo's logs
         if: always()
-        run: for f in .magent/demo/*.log .magent/demo-ci/*.log; do [ -f "$f" ] && { echo "=== $f"; cat "$f"; }; done; true
+        # Through `board redact`: serve.log holds the admin token.
+        run: for f in .magent/demo/*.log .magent/demo-ci/*.log; do [ -f "$f" ] && { echo "=== $f"; target/debug/board redact <"$f"; }; done; true
