@@ -1,28 +1,10 @@
 #!/usr/bin/env node
 // release-notes-agent: MAgent's reference worker.
 
-import { ClaudeDrafter } from "./claude-drafter.js";
 import { BoardClient } from "./client.js";
-import { type Config, ConfigError, USAGE, loadConfig } from "./config.js";
-import { drafterRole, plannerRole, type Role, summariserRole, translatorRole } from "./roles.js";
-import { ClaudeSummariser } from "./summariser.js";
-import { ClaudeTranslator } from "./translator.js";
+import { ConfigError, USAGE, loadConfig } from "./config.js";
+import { roleFor } from "./role-for.js";
 import { describe, run } from "./worker.js";
-
-/** The role this process performs, with its model where it has one. */
-function roleFor(config: Config): Role {
-  const model = config.model === undefined ? {} : { model: config.model };
-  switch (config.role) {
-    case "planner":
-      return plannerRole(config.repo);
-    case "drafter":
-      return drafterRole(new ClaudeDrafter({ repo: config.repo, ...model }));
-    case "summariser":
-      return summariserRole(new ClaudeSummariser({ repo: config.repo, ...model }));
-    case "translator":
-      return translatorRole(new ClaudeTranslator(model));
-  }
-}
 
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
@@ -62,7 +44,7 @@ async function main(): Promise<number> {
 
   log(
     `${config.role} (${role.taskType}) v${role.version}, ` +
-      `model ${config.model ?? "none"}, repo ${config.repo}, board ${config.boardUrl}`,
+      `model ${config.fakeModels ? "fake" : (config.model ?? "none")}, repo ${config.repo}, board ${config.boardUrl}`,
   );
   try {
     await run({ client, role, log, pollMs: config.pollMs, once: config.once }, stop.signal);

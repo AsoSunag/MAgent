@@ -7,7 +7,7 @@
 //! `redact` only prints what would be uploaded. Redaction fails closed: a
 //! transcript that cannot be read or redacted is not sent.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -15,7 +15,7 @@ use anyhow::{Context, anyhow, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::args::{AttachArgs, RedactArgs, TranscriptArgs, TranscriptCommand};
+use crate::args::{AttachArgs, RedactArgs, RedactStdinArgs, TranscriptArgs, TranscriptCommand};
 use crate::claim::{self, ClaimFile};
 use crate::client::ApiFailure;
 use crate::redact::{Redacted, Redactor};
@@ -99,6 +99,26 @@ fn redact(args: &RedactArgs) -> anyhow::Result<ExitCode> {
         eprintln!("board: also hunted the values of {}", names.join(", "));
     }
     eprintln!("board: {} redactions", redacted.summary());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Week 4, T2.1: `board redact`. The demo scripts pipe every result they
+/// print through it, so a token in a result is masked by the same rules as
+/// a transcript, with no regex of their own. Fails closed: input that is
+/// not UTF-8 prints nothing.
+pub fn redact_stdin(args: &RedactStdinArgs) -> anyhow::Result<ExitCode> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut bytes)
+        .context("could not read stdin")?;
+    let text = String::from_utf8(bytes).map_err(|_| anyhow!("stdin is not UTF-8 text"))?;
+    let redacted = Redactor::from_process_env().redact(&text);
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(redacted.text.as_bytes())?;
+    stdout.flush()?;
+    if args.summary {
+        eprintln!("board: {} redactions", redacted.summary());
+    }
     Ok(ExitCode::SUCCESS)
 }
 
