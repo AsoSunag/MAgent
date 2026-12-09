@@ -52,7 +52,9 @@ Every 30 seconds (`--write-back-seconds`, 0 turns it off) the connector reads th
 - sets one `magent:<state>` label (`magent:queued`, `magent:in_progress`, `magent:awaiting_approval`, `magent:done`, `magent:cancelled`...) and removes any other `magent:` label. Once the run is done, the state follows its children: awaiting approval if any waits for a person, in progress while any is open, done when all are;
 - closes the issue when every `sign-off` child was approved with `decision: ship`. A `hold` leaves it open and says so.
 
-It reads the board only (`GET /tasks`, and a done sign-off's `GET /tasks/{id}/events` for its decision). The label and the close come before the comment, so a crash in between redoes them on the next pass; once the comment is as wanted the issue is left alone, so a person who reopens it or changes the label is not overruled until the task moves again.
+It reads the board only (`GET /tasks`, and a done sign-off's `GET /tasks/{id}/events` for its decision). The label and the close come before the comment, so a crash in between redoes them on the next pass; once the comment is as wanted the issue is left alone, so a person who reopens it or changes the label is not overruled until the task moves again. The connector remembers what it last wrote to each issue and makes no GitHub call while nothing moves, so a status comment or label deleted by hand comes back at the next state change or restart.
+
+An intake label may not start with `magent:`: those are the write-back's, and the connector leaves such a policy label out.
 
 Every action is safe to repeat: the create's idempotency key, an update or cancel only when the task differs from the issue, and a comment only if no comment with the same `[github-intake ...]` marker is on the task yet.
 

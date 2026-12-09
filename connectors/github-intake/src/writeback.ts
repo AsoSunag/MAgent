@@ -12,14 +12,14 @@
 
 import type { BoardClient } from "./board.js";
 import type { IssueComment, IssueWriter } from "./github.js";
-import { SOURCE_SYSTEM } from "./mapping.js";
+import { SOURCE_SYSTEM, WRITE_BACK_PREFIX } from "./mapping.js";
 import type { Task, TaskState } from "./schemas.js";
 
 /** The first line of every status comment; how the connector finds its own. */
 export const STATUS_MARKER = "<!-- magent:status";
 
 /** Every label the write-back sets starts with this. */
-export const LABEL_PREFIX = "magent:";
+export const LABEL_PREFIX = WRITE_BACK_PREFIX;
 
 /** The task type whose approval closes the issue. */
 export const SIGN_OFF = "sign-off";

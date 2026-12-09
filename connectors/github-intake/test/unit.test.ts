@@ -57,6 +57,8 @@ describe("mapping", () => {
 
   it("maps each intake label to its type", () => {
     expect([...labels.keys()]).toEqual(["task:release-notes", "task:other"]);
+    const own = { ...RUN, task_type: "own", intake: { github: { label: "magent:queued" } } };
+    expect([...labelMap([own]).keys()]).toEqual([]);
   });
 
   it("wants a task for an open issue with one intake label, none otherwise", () => {
