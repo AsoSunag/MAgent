@@ -3,8 +3,8 @@ name: Reviewer Agent
 on:
   pull_request:
     types: [opened, reopened, ready_for_review]
-  pull_request_review_comment:
-    types: [created]
+  # One run per review: every inline comment belongs to a review whose "submitted" event
+  # fires too, so pull_request_review_comment would only add duplicate, cancelled runs.
   pull_request_review:
     types: [submitted]
   issue_comment:
