@@ -18,7 +18,7 @@ export const TURN_TIMEOUT_MS = 60_000;
 /** A turn passed its deadline; the queue moved on without it. */
 export class SerialTimeout extends Error {
   constructor(readonly timeoutMs: number) {
-    super(`gave up after ${timeoutMs / 1000} s; the next turn went ahead`);
+    super(`gave up after ${timeoutMs / 1000} s`);
     this.name = "SerialTimeout";
   }
 }
