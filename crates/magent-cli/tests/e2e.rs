@@ -2,6 +2,7 @@
 //! a temp database and a free port, then drives it with the `board` CLI (as
 //! separate processes) and with raw HTTP.
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -96,6 +97,11 @@ impl Board {
 
     /// Serve the database in `dir`, with no workers but those it holds.
     fn serve(dir: TempDir, policies: &Path) -> Board {
+        Board::serve_with(dir, policies, &[])
+    }
+
+    /// [`Board::serve`] with more `board serve` arguments.
+    fn serve_with(dir: TempDir, policies: &Path, extra: &[&OsStr]) -> Board {
         let db = dir.path().join("board.sqlite");
         let mut command = Command::new(BOARD);
         command
@@ -103,7 +109,8 @@ impl Board {
             .arg("--db")
             .arg(&db)
             .arg("--policies")
-            .arg(policies);
+            .arg(policies)
+            .args(extra);
         let mut child = command
             .args(["--addr", "127.0.0.1:0", "--sweep-ms", "100"])
             .env("RUST_LOG", "warn")
@@ -732,6 +739,61 @@ fn the_first_start_prints_one_admin_token() {
     assert_eq!(again.admin, None, "a second start prints no token");
     let (status, _) = again.http("GET", "/tasks", Some(&admin), None);
     assert_eq!(status, 200);
+}
+
+/// Week 4 T4.2: with `--admin-token-file`, the first start writes the
+/// admin token to that file, readable by its owner only, and prints no
+/// token; the token works. A second start leaves the file as it was.
+#[test]
+fn the_admin_token_goes_to_the_file_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("admin.token");
+    let policies = repo("policies");
+    let extra = [OsStr::new("--admin-token-file"), file.as_os_str()];
+    let board = Board::serve_with(dir, &policies, &extra);
+    assert_eq!(board.admin, None, "the token is not printed");
+    let admin = std::fs::read_to_string(&file).unwrap();
+    assert!(admin.starts_with("mgt_"), "{admin}");
+    assert_eq!(admin.len(), "mgt_".len() + 64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let (status, _) = board.http("GET", "/tasks", Some(&admin), None);
+    assert_eq!(status, 200);
+
+    let (dir, _) = board.stop();
+    let again = Board::serve_with(dir, &policies, &extra);
+    assert_eq!(again.admin, None);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), admin);
+    assert!(!file.with_file_name("admin.token.tmp").exists());
+    let (status, _) = again.http("GET", "/tasks", Some(&admin), None);
+    assert_eq!(status, 200);
+}
+
+/// Week 4 T4.3: `GET /health` answers with no token, and `board health`
+/// exits 0 against a running board and 1 against a closed port.
+#[test]
+fn health_needs_no_token() {
+    let board = Board::start(None);
+    let (status, body) = board.http("GET", "/health", None, None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"status": "ok"}));
+    assert_cmd::Command::new(BOARD)
+        .args(["health", "--url", &board.url])
+        .timeout(PATIENCE)
+        .assert()
+        .success();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    assert_cmd::Command::new(BOARD)
+        .args(["health", "--url", &url])
+        .timeout(PATIENCE)
+        .assert()
+        .failure();
 }
 
 /// Week 2 T1.3 through the binary: a connector token creates tasks but

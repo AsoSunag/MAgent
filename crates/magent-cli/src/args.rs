@@ -48,6 +48,9 @@ pub enum Top {
     /// Approval and rework rates per task type and worker version, read
     /// from the event log.
     Metrics(MetricsArgs),
+    /// Whether a board answers at its URL: exits 0 if it does. Needs no
+    /// token; the Compose health check runs it.
+    Health(HealthArgs),
 }
 
 /// Where the board is and who is asking. Global, so it may come before or
@@ -88,6 +91,11 @@ pub struct ServeArgs {
     /// How often the lease sweeper looks for expired leases, in milliseconds.
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
     pub sweep_ms: u64,
+    /// Write the admin token a new database issues to this file, readable
+    /// only by this user, instead of printing it. Docker Compose uses it;
+    /// a later start, which issues no token, leaves the file as it is.
+    #[arg(long, value_name = "PATH")]
+    pub admin_token_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -409,6 +417,13 @@ pub struct MetricsArgs {
     /// Print the report as one line of JSON instead of tables.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HealthArgs {
+    /// The board's base URL.
+    #[arg(long, env = "BOARD_URL", default_value = "http://127.0.0.1:7700")]
+    pub url: String,
 }
 
 fn split(raw: &str) -> Result<(&str, &str), String> {

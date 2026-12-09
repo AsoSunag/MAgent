@@ -33,6 +33,7 @@
 //! | `POST /workers/{id}/enable`  | enable a disabled worker                  |
 //! | `POST /workers/{id}/capabilities` | replace its capabilities             |
 //! | `POST /workers/{id}/rotate-token` | issue a new token, revoking the old  |
+//! | `GET /health`                | `{"status": "ok"}`; the one route with no token |
 //!
 //! A person's claim also answers with an `upload` token (D8): scoped to that
 //! one claim, it uploads transcripts and does nothing else. An upload is not
@@ -121,7 +122,14 @@ pub fn router(app: App) -> Router {
         .route("/workers/{id}/enable", post(enable_worker))
         .route("/workers/{id}/capabilities", post(change_capabilities))
         .route("/workers/{id}/rotate-token", post(rotate_token))
+        .route("/health", get(health))
         .with_state(state)
+}
+
+/// Whether the board answers, for health checks. It needs no token and
+/// reads nothing, so it says only that the server is up.
+async fn health() -> Json<Value> {
+    Json(serde_json::json!({ "status": "ok" }))
 }
 
 // ---- auth ----------------------------------------------------------------

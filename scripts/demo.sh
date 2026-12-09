@@ -12,7 +12,9 @@
 #
 # Other options: --person ID (default gautier), --db FILE (default
 # board.sqlite, for the metrics), --poll-seconds N (the intake's, default 30),
-# --yes (approve every review and ship; only with MAGENT_FAKE_MODELS=1).
+# --repo DIR (the git repository the notes are about, default this checkout;
+# the Compose demo mounts the clone there), --yes (approve every review and
+# ship; only with MAGENT_FAKE_MODELS=1).
 #
 # Start `board serve` first, in another terminal, from the repository root.
 # The admin token it printed is read from BOARD_ADMIN_TOKEN, or asked for
@@ -24,7 +26,7 @@
 # `board redact` first. Ctrl-C stops everything.
 set -euo pipefail
 
-range="" intake_env="" person="gautier" db="board.sqlite" poll_seconds=30 yes=0
+range="" intake_env="" person="gautier" db="board.sqlite" poll_seconds=30 yes=0 repo=""
 board_url="${BOARD_URL:-http://127.0.0.1:7700}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -34,14 +36,16 @@ while [ $# -gt 0 ]; do
     --db) db="$2"; shift 2 ;;
     --poll-seconds) poll_seconds="$2"; shift 2 ;;
     --board-url) board_url="$2"; shift 2 ;;
+    --repo) repo="$2"; shift 2 ;;
     --yes) yes=1; shift ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
     *) echo "demo: unknown option $1" >&2; exit 2 ;;
   esac
 done
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
+repo="${repo:-$root}"
 demo_dir="$root/.magent/demo"
 mkdir -p "$demo_dir"
 chmod 700 "$demo_dir"
@@ -71,9 +75,11 @@ intake_dir="$root/connectors/github-intake"
 # A build older than its sources runs yesterday's code: a board with no
 # `redact`, workers that ignore MAGENT_FAKE_MODELS and call real models.
 # Only files under a src folder count: a test edited since needs no rebuild.
+# A tree with no sources (the Compose demo image ships no crates/) is skipped.
 assert_built() { # built, sources dir, hint, name patterns...
   local built="$1" dir="$2" hint="$3" newer
   shift 3
+  [ -d "$dir" ] || return 0
   local match=() pattern
   for pattern in "$@"; do match+=(-o -name "$pattern"); done
   newer="$(find "$dir" -type f -path '*/src/*' \( "${match[@]:1}" \) -newer "$built" -print -quit)"
@@ -127,8 +133,8 @@ fi
 if [ -n "$range" ]; then
   [[ "$range" =~ ^(v[0-9.]+)\.\.(v[0-9.]+)$ ]] || fail "--range must look like v0.2..v0.3, got $range"
   for tag in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; do
-    git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null ||
-      fail "no tag $tag in this clone: git tag $tag <commit>"
+    git -C "$repo" rev-parse --quiet --verify "refs/tags/$tag" >/dev/null ||
+      fail "no tag $tag in $repo: git tag $tag <commit>"
   done
 fi
 
@@ -212,7 +218,7 @@ while read -r id kind can role; do
   [ "$role" = "-" ] && continue
   log_start "$id"
   (cd "$worker_dir" && BOARD_URL="$board_url" BOARD_TOKEN="$(token_of "$id")" \
-    exec node dist/main.js --role "$role" --repo "$root") >>"$demo_dir/$id.log" 2>&1 &
+    exec node dist/main.js --role "$role" --repo "$repo") >>"$demo_dir/$id.log" 2>&1 &
   pids+=("$!")
   say "started $id (pid $!), log .magent/demo/$id.log"
 done <<<"$workers"

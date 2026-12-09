@@ -4,6 +4,19 @@ A human-in-the-loop multi-agent backbone.
 
 The current architecture and README plan live in this design doc: [Human-in-the-loop multi-agent backbone: architecture and README plan](https://claude.ai/artifact/FyTqF4MW9bt9i5gffurdjr).
 
+## Quickstart
+
+With Docker and git, and no API key (the workers use fake models unless `.env` holds an `ANTHROPIC_API_KEY`), one release-notes run from a clean clone, with you approving each result:
+
+```sh
+git clone https://github.com/AsoSunag/MAgent.git
+cd MAgent
+docker compose up -d --wait
+docker compose run --rm demo
+```
+
+The commands are the same in Windows PowerShell 5.1. [docs/quickstart.md](docs/quickstart.md) has the details: real models, other ranges, the admin token and cleaning up.
+
 ## Development
 
 The core is a Rust workspace (`crates/`), MIT licensed. With stable Rust installed:
@@ -29,7 +42,7 @@ The `board` binary (crate `magent-cli`) runs the server and is a client of its H
 cargo run -p magent-cli -- serve        # http://127.0.0.1:7700, database board.sqlite
 ```
 
-`board serve` reads `policies/` by default (see `board serve --help` to change it, the address or the sweep interval) and stops with the file name and the reason if a policy is broken. The first start on a database prints an admin token (`board: admin token (shown once, keep it safe): mgt_...`) on stderr; it is never shown again, and later starts print none. In another shell, the client commands take the URL and token from `--url`/`--token` or from `BOARD_URL`/`BOARD_TOKEN`. Register the workers with the admin token first; each `register` prints the worker's token once:
+`board serve` reads `policies/` by default (see `board serve --help` to change it, the address or the sweep interval) and stops with the file name and the reason if a policy is broken. The first start on a database prints an admin token (`board: admin token (shown once, keep it safe): mgt_...`) on stderr; it is never shown again, and later starts print none. With `--admin-token-file PATH` it writes the token to that file instead, readable by its owner only, and prints none (Docker Compose uses this); a later start leaves the file as it is. `GET /health` is the one route that needs no token, and `board health --url URL` exits 0 if a board answers there. In another shell, the client commands take the URL and token from `--url`/`--token` or from `BOARD_URL`/`BOARD_TOKEN`. Register the workers with the admin token first; each `register` prints the worker's token once:
 
 ```sh
 export BOARD_TOKEN=<admin token>
