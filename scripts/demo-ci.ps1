@@ -21,11 +21,17 @@ $board = @('target\release\board.exe', 'target\debug\board.exe') |
 if (-not $board) { Fail 'no board.exe' }
 
 # The range: from the third-newest PR merge on the first-parent line to the
-# newest, so two PRs. Throwaway local tags, deleted at the end.
+# newest, so two PRs. Throwaway local tags, deleted at the end. (The
+# policies take only v<digits> ranges, so they cannot carry a prefix.)
 $merges = @(git log --first-parent --merges --grep '^Merge pull request #' --format=%H -n 3 HEAD)
 if ($merges.Count -ne 3) { Fail 'fewer than 3 PR merges in this checkout' }
-git tag -f v0.0.1 $merges[2] | Out-Null
-git tag -f v0.0.2 $merges[0] | Out-Null
+# A real v0.0.1 or v0.0.2 is never moved or deleted: refuse instead.
+foreach ($tag in 'v0.0.1', 'v0.0.2') {
+    git rev-parse --quiet --verify "refs/tags/$tag" | Out-Null
+    if (-not $LASTEXITCODE) { Fail "tag $tag already exists; this script tags and deletes it, so delete it first" }
+}
+git tag v0.0.1 $merges[2]
+git tag v0.0.2 $merges[0]
 
 $db = Join-Path $work 'board.sqlite'
 $serveLog = Join-Path $work 'serve.log'
@@ -37,7 +43,11 @@ try {
         Start-Sleep -Milliseconds 200
         $started = [bool](Select-String -Path $serveLog -Pattern '^board: serving' -Quiet)
     }
-    if (-not $started) { Get-Content $serveLog | Write-Host; Fail 'board serve did not start' }
+    if (-not $started) {
+        # The log holds the admin token: drop that line.
+        Get-Content $serveLog | Where-Object { $_ -notmatch 'admin token' } | Write-Host
+        Fail 'board serve did not start'
+    }
     $line = Select-String -Path $serveLog -Pattern '^board: admin token .*: (\S+)$' | Select-Object -First 1
     $env:BOARD_ADMIN_TOKEN = $line.Matches[0].Groups[1].Value
     $env:MAGENT_FAKE_MODELS = '1'

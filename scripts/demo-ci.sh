@@ -20,11 +20,19 @@ done
 [ -n "$board" ] || { echo "demo-ci: no board binary" >&2; exit 1; }
 
 # The range: from the third-newest PR merge on the first-parent line to the
-# newest, so two PRs. Throwaway local tags, deleted at the end.
+# newest, so two PRs. Throwaway local tags, deleted at the end. (The
+# policies take only v<digits> ranges, so they cannot carry a prefix.)
 mapfile -t merges < <(git log --first-parent --merges --grep '^Merge pull request #' --format=%H -n 3 HEAD)
 [ "${#merges[@]}" -eq 3 ] || { echo "demo-ci: fewer than 3 PR merges in this checkout" >&2; exit 1; }
-git tag -f v0.0.1 "${merges[2]}" >/dev/null
-git tag -f v0.0.2 "${merges[0]}" >/dev/null
+# A real v0.0.1 or v0.0.2 is never moved or deleted: refuse instead.
+for tag in v0.0.1 v0.0.2; do
+  if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
+    echo "demo-ci: tag $tag already exists; this script tags and deletes it, so delete it first" >&2
+    exit 1
+  fi
+done
+git tag v0.0.1 "${merges[2]}"
+git tag v0.0.2 "${merges[0]}"
 
 db="$work/board.sqlite"
 "$board" serve --db "$db" --addr 127.0.0.1:7711 2>"$work/serve.log" &
@@ -38,7 +46,8 @@ for _ in $(seq 100); do
   grep -q '^board: serving' "$work/serve.log" && break
   sleep 0.2
 done
-grep -q '^board: serving' "$work/serve.log" || { cat "$work/serve.log" >&2; exit 1; }
+grep -q '^board: serving' "$work/serve.log" ||
+  { "$board" redact <"$work/serve.log" >&2; exit 1; } # the log holds the admin token
 BOARD_ADMIN_TOKEN="$(sed -n 's/^board: admin token .*: //p' "$work/serve.log")"
 export BOARD_ADMIN_TOKEN MAGENT_FAKE_MODELS=1
 
