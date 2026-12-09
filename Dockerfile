@@ -76,6 +76,10 @@ COPY --from=node-build /magent/connectors connectors
 COPY --from=rust-build /usr/local/bin/board target/release/board
 COPY --chmod=755 scripts/demo.sh docker/demo-entrypoint.sh scripts/
 # demo.sh keeps the workers' tokens and logs in .magent/, a volume in Compose.
-RUN mkdir -p .magent/demo && chown -R node:node .magent
+# /repo, the drafter's working directory, holds only a .git file that points
+# git at the clone's .git, which Compose mounts at /clone/.git. The git
+# directory, its config included, is then outside the drafter's reach.
+RUN mkdir -p .magent/demo && chown -R node:node .magent \
+    && mkdir /repo && printf 'gitdir: /clone/.git\n' > /repo/.git
 USER node
 ENTRYPOINT ["/magent/scripts/demo-entrypoint.sh"]
