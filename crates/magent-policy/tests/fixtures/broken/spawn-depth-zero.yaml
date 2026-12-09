@@ -1,0 +1,8 @@
+# A spawn rule must allow at least one level of children.
+type: spawn-depth-zero
+autonomy: L4
+create: { kinds: [human] }
+claim: { kinds: [agent] }
+lease_seconds: 60
+spawn: { types: [spawn-depth-zero], max_children: 3, max_depth: 0 }
+input_schema: { type: object }

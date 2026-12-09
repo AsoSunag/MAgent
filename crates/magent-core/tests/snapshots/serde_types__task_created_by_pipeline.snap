@@ -1,0 +1,37 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: created
+---
+{
+  "seq": 1,
+  "id": "01M9AE35M000000000000009RH",
+  "task_id": "01M9AE35M00000000000000001",
+  "version": 1,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "pipeline",
+    "task": "01M9AE35M00000000000000009"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "task_created",
+    "task": {
+      "task_type": "release-notes.draft",
+      "title": "Draft release notes for v1.3",
+      "inputs": {
+        "range": "v1.2..v1.3"
+      },
+      "deps": [
+        "01M9AE35M00000000000000008"
+      ],
+      "parent": "01M9AE35M00000000000000009",
+      "priority": 0,
+      "source": {
+        "system": "pipeline",
+        "external_id": "01M9AE35M00000000000000009:draft"
+      },
+      "idempotency_key": "01M9AE35M00000000000000009:draft"
+    },
+    "state": "blocked"
+  }
+}

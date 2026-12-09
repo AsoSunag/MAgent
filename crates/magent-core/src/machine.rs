@@ -68,6 +68,10 @@ pub struct Ctx {
     /// For a submit: the transcripts uploaded on its lease and not yet
     /// attached, which the command may attach.
     pub transcripts: Vec<UploadedTranscript>,
+    /// For a cancel of a done task: some task below it (a pipeline run's
+    /// child, or theirs) is still blocked, queued, claimed or in progress.
+    /// Cancelling the run then withdraws them (week 3).
+    pub open_children: bool,
 }
 
 impl Ctx {
@@ -91,6 +95,7 @@ impl Ctx {
             lease: None,
             worker_version: None,
             transcripts: Vec::new(),
+            open_children: false,
         }
     }
 }
@@ -124,6 +129,12 @@ pub enum Rejection {
     /// answers 410 Gone: the work is no longer wanted.
     #[error("lease {lease} ended: its task was cancelled")]
     LeaseCancelled { lease: LeaseId },
+    /// A pipeline run's result is a plan the gate cannot carry out: a type
+    /// its spawn rule does not list, too many children, too deep, a dep on
+    /// no step, a cycle, or a child whose inputs fail its type's schema.
+    /// Nothing is created and the result is refused (week 3, D9).
+    #[error("invalid plan: {reason}")]
+    InvalidPlan { reason: String },
     #[error("worker not found")]
     WorkerNotFound,
     #[error("{command} is not allowed while the worker is {}", status.as_str())]
@@ -147,6 +158,7 @@ impl Rejection {
             Rejection::LeaseExpired { .. } => "lease_expired",
             Rejection::LeaseNotExpired { .. } => "lease_not_expired",
             Rejection::LeaseCancelled { .. } => "lease_cancelled",
+            Rejection::InvalidPlan { .. } => "invalid_plan",
             Rejection::WorkerNotFound => "worker_not_found",
             Rejection::WorkerState { .. } => "invalid_state",
         }
@@ -173,8 +185,8 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
             return Err(Rejection::AlreadyExists);
         }
         validate_new_task(new)?;
-        // TODO(week 3): task_unblocked moves a Blocked task to Queued once its
-        // deps are done. Until then Blocked is a dead end.
+        // A blocked task joins the queue with task_unblocked once its deps
+        // are done; the store writes it in the transaction that does so.
         let state = if new.deps.is_empty() || ctx.deps_met {
             TaskState::Queued
         } else {
@@ -214,6 +226,14 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         }
         // Change C: a claimed or in-progress task may be cancelled too; the
         // event names the lease it ends, and the store drops the lease row.
+        // Week 3: so may a done pipeline run whose children are still open;
+        // the store cancels them in the same transaction.
+        Command::Cancel { reason, .. } if task.state == TaskState::Done && ctx.open_children => {
+            Ok(vec![EventKind::TaskCancelled {
+                reason: reason.clone(),
+                lease: None,
+            }])
+        }
         Command::Cancel { reason, .. } => {
             require_state(
                 cmd,
@@ -588,12 +608,17 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
             if lease.is_some() {
                 from(&[Claimed, InProgress])?;
             } else {
-                from(&[Blocked, Queued])?;
+                // Done: a pipeline run withdrawn with its open children.
+                from(&[Blocked, Queued, Done])?;
             }
             task.state = Cancelled;
             task.holder = None;
         }
         EventKind::CommentAdded { .. } => {}
+        EventKind::TaskUnblocked => {
+            from(&[Blocked])?;
+            task.state = Queued;
+        }
         EventKind::TaskClaimed { worker, .. } => {
             from(&[Queued])?;
             task.state = Claimed;
@@ -746,6 +771,7 @@ pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Work
         | EventKind::TaskUpdated { .. }
         | EventKind::TaskCancelled { .. }
         | EventKind::CommentAdded { .. }
+        | EventKind::TaskUnblocked
         | EventKind::TaskClaimed { .. }
         | EventKind::TaskStarted { .. }
         | EventKind::LeaseReleased { .. }

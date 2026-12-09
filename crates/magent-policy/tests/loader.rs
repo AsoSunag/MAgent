@@ -23,7 +23,13 @@ fn repo_policies_load() {
     let set = PolicySet::load_dir(repo("policies")).expect("policies/ loads");
     assert_eq!(
         set.task_types().collect::<Vec<_>>(),
-        ["release-notes.draft"]
+        [
+            "release-notes.draft",
+            "release-notes.run",
+            "sign-off",
+            "summarise-pr",
+            "translate"
+        ]
     );
 
     let policy = set.get("release-notes.draft").unwrap();
@@ -58,6 +64,123 @@ fn repo_policies_load() {
     let outputs = policy.output_schema().expect("output_schema is set");
     assert!(outputs.check(&json!({"markdown": "# v1.3"})).is_ok());
     assert!(outputs.check(&json!({"text": "no"})).is_err());
+    assert!(policy.spawn().is_none());
+}
+
+/// Week 3, T1.2: the release-notes pipeline. The run spawns the four child
+/// types; its output_schema is the plan.
+#[test]
+fn repo_pipeline_policies_load() {
+    let set = PolicySet::load_dir(repo("policies")).expect("policies/ loads");
+    let run = set.get("release-notes.run").unwrap();
+    assert_eq!(run.autonomy(), Autonomy::L4);
+    let spawn = run.spawn().expect("the run has a spawn rule");
+    assert_eq!(
+        spawn.types,
+        [
+            "summarise-pr",
+            "release-notes.draft",
+            "translate",
+            "sign-off"
+        ]
+    );
+    assert_eq!(spawn.max_depth, 1);
+    assert!(spawn.max_children >= 4);
+    let limits = spawn.limits();
+    assert_eq!(limits.types, spawn.types);
+
+    let plan = json!({"children": [
+        {"step": "pr-12", "type": "summarise-pr", "title": "Summarise #12", "inputs": {"pr": 12, "range": "v0.1..v0.2"}},
+        {"step": "draft", "type": "release-notes.draft", "title": "Draft", "inputs": {"range": "v0.1..v0.2", "language": "fr"}, "deps": ["pr-12"]}
+    ]});
+    let outputs = run.output_schema().unwrap();
+    assert!(outputs.check(&plan).is_ok());
+    assert!(outputs.check(&json!({"markdown": "# no"})).is_err());
+    assert!(
+        outputs
+            .check(&json!({"children": [{"step": "a b", "type": "x", "title": "t"}]}))
+            .is_err()
+    );
+
+    for (task_type, autonomy) in [
+        ("summarise-pr", Autonomy::L4),
+        ("translate", Autonomy::L3),
+        ("sign-off", Autonomy::L0),
+    ] {
+        let policy = set.get(task_type).unwrap();
+        assert_eq!(policy.autonomy(), autonomy, "{task_type}");
+        assert_eq!(policy.create().kinds, [ActorKind::Pipeline], "{task_type}");
+    }
+    assert_eq!(
+        set.get("sign-off").unwrap().claim().kinds,
+        [ActorKind::Human]
+    );
+}
+
+/// A spawn rule may only name types a pipeline may create.
+#[test]
+fn a_spawn_type_must_let_a_pipeline_create_it() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("run.yaml"),
+        "type: run\nautonomy: L4\ncreate: {kinds: [human]}\nclaim: {kinds: [agent]}\n\
+         lease_seconds: 5\nspawn: {types: [step], max_children: 2, max_depth: 1}\n\
+         input_schema: {type: object}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("step.yaml"),
+        "type: step\nautonomy: L4\ncreate: {kinds: [human]}\nclaim: {kinds: [agent]}\n\
+         lease_seconds: 5\ninput_schema: {type: object}\n",
+    )
+    .unwrap();
+    let err = PolicySet::load_dir(dir.path()).unwrap_err();
+    assert_eq!(err.errors.len(), 1);
+    assert_eq!(err.errors[0].file, dir.path().join("run.yaml"));
+    assert!(
+        err.errors[0]
+            .reason
+            .starts_with("spawn.types: step does not let a pipeline create it"),
+        "{}",
+        err.errors[0].reason
+    );
+}
+
+#[test]
+fn a_spawn_rule_needs_types_and_limits() {
+    let text = |spawn: &str| {
+        format!(
+            "type: t\nautonomy: L4\ncreate: {{kinds: [human]}}\nclaim: {{kinds: [agent]}}\n\
+             lease_seconds: 5\nspawn: {spawn}\ninput_schema: {{type: object}}\n"
+        )
+    };
+    Policy::from_yaml(&text("{types: [t], max_children: 1, max_depth: 1}")).unwrap();
+    for (spawn, want) in [
+        (
+            "{types: [], max_children: 1, max_depth: 1}",
+            "spawn.types: must name",
+        ),
+        (
+            "{types: [a, a], max_children: 1, max_depth: 1}",
+            "listed twice",
+        ),
+        (
+            "{types: [a], max_children: 0, max_depth: 1}",
+            "spawn.max_children",
+        ),
+        (
+            "{types: [a], max_children: 1, max_depth: 0}",
+            "spawn.max_depth",
+        ),
+        ("{types: [a], max_children: 1}", "max_depth"),
+        (
+            "{types: [a], max_children: 1, max_depth: 1, depth: 2}",
+            "depth",
+        ),
+    ] {
+        let err = Policy::from_yaml(&text(spawn)).unwrap_err();
+        assert!(err.contains(want), "{spawn}: {err}");
+    }
 }
 
 #[test]
@@ -98,6 +221,14 @@ fn broken_policies_fail_with_file_and_reason() {
         ),
         ("missing-lease.yaml", "lease_seconds"),
         ("remote-ref.yaml", "input_schema:"),
+        (
+            "spawn-depth-zero.yaml",
+            "spawn.max_depth: must be at least 1, got 0",
+        ),
+        (
+            "spawn-unknown-type.yaml",
+            "spawn.types: unknown task type summarise-everything",
+        ),
         ("syntax.yaml", ""),
         ("unknown-key.yaml", "approvers"),
         ("zero-lease.yaml", "lease_seconds: must be between 1 and"),

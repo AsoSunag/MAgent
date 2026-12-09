@@ -1,0 +1,8 @@
+# A spawn rule may only name task types the board knows.
+type: spawn-unknown-type
+autonomy: L4
+create: { kinds: [human] }
+claim: { kinds: [agent] }
+lease_seconds: 60
+spawn: { types: [summarise-everything], max_children: 3, max_depth: 1 }
+input_schema: { type: object }

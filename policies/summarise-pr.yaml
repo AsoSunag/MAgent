@@ -1,0 +1,21 @@
+# One merged PR, summarised for the release notes. A child of a
+# release-notes.run; the board applies its result on submit (L4).
+type: summarise-pr
+autonomy: L4
+create:
+  kinds: [pipeline]          # only a run's plan creates one
+claim:
+  kinds: [agent]
+lease_seconds: 300
+input_schema:
+  type: object
+  required: [pr, range]
+  properties:
+    pr: { type: integer, minimum: 1 }
+    title: { type: string }
+    range: { type: string, pattern: '^v[0-9.]+\.\.v[0-9.]+$' }
+output_schema:
+  type: object
+  required: [summary]
+  properties:
+    summary: { type: string, minLength: 1 }

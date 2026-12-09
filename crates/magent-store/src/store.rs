@@ -1,9 +1,11 @@
 use std::path::Path;
 use std::time::Duration;
 
+use std::collections::BTreeSet;
+
 use magent_core::{
-    Actor, EVENT_SCHEMA_VERSION, Event, EventKind, LeaseId, LiveLease, Task, TaskId, WorkerId,
-    apply,
+    Actor, EVENT_SCHEMA_VERSION, Event, EventKind, LeaseId, LiveLease, Task, TaskId, TaskState,
+    WorkerId, apply,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Sqlite, SqlitePool, Transaction};
@@ -31,6 +33,24 @@ pub struct Appended {
     pub events: Vec<Event>,
     /// The task after the events; `None` if it still does not exist.
     pub task: Option<Task>,
+    /// What the same transaction wrote to other tasks' streams, in append
+    /// order: the children a pipeline run created, `task_cancelled` for the
+    /// open children of a cancelled task, and `task_unblocked` for every
+    /// blocked task whose deps are now all done (week 3, D9 and T1.1).
+    pub cascade: Vec<Event>,
+}
+
+/// A task a pipeline run creates, written in the run's own append (D9).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewChild {
+    pub id: TaskId,
+    /// Its `task_created` event.
+    pub event: NewEvent,
+}
+
+/// Why the board cancels the open tasks below a cancelled pipeline run.
+pub fn run_cancelled(run: TaskId) -> String {
+    format!("run {run} was cancelled")
 }
 
 /// The SQLite event store and its projection.
@@ -86,11 +106,46 @@ impl Store {
     /// `command_rejected` takes no version and leaves the projection alone.
     /// Lease rows follow the events: `task_claimed` inserts the lease, and
     /// `lease_released`, `lease_expired` and `result_submitted` delete it.
+    ///
+    /// The same transaction also writes what the events set off in other
+    /// tasks (see [`Appended::cascade`]), with ids from [`Ulid::generate`];
+    /// [`Store::append_with`] takes the ids from the caller and adds a
+    /// pipeline run's children.
     pub async fn append(
         &self,
         task_id: Option<TaskId>,
         current: Option<&Task>,
         events: Vec<NewEvent>,
+    ) -> Result<Appended, StoreError> {
+        self.append_with(task_id, current, events, Vec::new(), Ulid::generate)
+            .await
+    }
+
+    /// [`Store::append`], plus the children a pipeline run creates (D9),
+    /// all in one transaction: if any write fails, none is kept.
+    ///
+    /// Each child is one `task_created` event on a new task's stream; a
+    /// child whose idempotency key is taken fails the whole append with
+    /// [`StoreError::IdempotencyKeyTaken`].
+    ///
+    /// After the events and the children, the transaction writes, as the
+    /// System actor and with ids from `mint`:
+    ///
+    /// - `task_cancelled` for every open (blocked, queued, claimed or in
+    ///   progress) child of a task the events cancelled, and so on down the
+    ///   tree. A claimed child's cancel names its lease, which ends.
+    /// - `task_unblocked` for every blocked task whose deps are all done,
+    ///   when the events finished one of those deps or created the task
+    ///   itself. Both are read inside the transaction, so a create racing
+    ///   the last dep's approval is never left blocked. A cancelled dep
+    ///   unblocks nothing.
+    pub async fn append_with(
+        &self,
+        task_id: Option<TaskId>,
+        current: Option<&Task>,
+        events: Vec<NewEvent>,
+        children: Vec<NewChild>,
+        mut mint: impl FnMut() -> Ulid,
     ) -> Result<Appended, StoreError> {
         if events.is_empty() {
             return Err(StoreError::InvalidAppend("no events"));
@@ -134,6 +189,34 @@ impl Store {
             .map(EventInsert::new)
             .collect::<Result<Vec<_>, _>>()?;
 
+        // Each child folds on its own: one task_created, version 1.
+        let mut spawned = Vec::with_capacity(children.len());
+        for child in children {
+            if !matches!(child.event.kind, EventKind::TaskCreated { .. }) {
+                return Err(StoreError::InvalidAppend(
+                    "a child is one task_created event",
+                ));
+            }
+            if Some(child.id) == task_id {
+                return Err(StoreError::InvalidAppend(
+                    "a child cannot be its own parent",
+                ));
+            }
+            let event = Event {
+                seq: 0,
+                id: child.event.id,
+                task_id: Some(child.id),
+                worker_id: None,
+                version: Some(1),
+                at: child.event.at,
+                actor: child.event.actor,
+                schema: EVENT_SCHEMA_VERSION,
+                kind: child.event.kind,
+            };
+            let created = apply(None, &event)?.expect("task_created makes a task");
+            spawned.push((event, created));
+        }
+
         let mut tx = self.write.begin_with("BEGIN IMMEDIATE").await?;
         for (event, insert) in folded.iter_mut().zip(&inserts) {
             event.seq = insert_event(&mut tx, insert, || match task_id {
@@ -152,10 +235,24 @@ impl Store {
         for event in &folded {
             sync_lease(&mut tx, event).await?;
         }
+        let mut cascade = Vec::new();
+        for (mut event, created) in spawned {
+            let insert = EventInsert::new(&event)?;
+            let id = created.id;
+            event.seq =
+                insert_event(&mut tx, &insert, || StoreError::TaskExists { task: id }).await?;
+            insert_task(&mut tx, &created).await?;
+            cascade.push(event);
+        }
+        if changed && let Some(after) = &task {
+            let at = folded.last().expect("a changed task has events").at;
+            cascade.extend(follow_on(&mut tx, current, after, at, &mut mint).await?);
+        }
         tx.commit().await?;
         Ok(Appended {
             events: folded,
             task,
+            cascade,
         })
     }
 
@@ -331,6 +428,32 @@ impl Store {
         .map(|(_, lease)| lease))
     }
 
+    /// A task's children: the tasks a pipeline run created, in id order.
+    pub async fn children(&self, parent: TaskId) -> Result<Vec<Task>, StoreError> {
+        sqlx::query_as::<_, TaskRow>(select_tasks!("WHERE parent = ? ORDER BY id"))
+            .bind(parent.to_string())
+            .fetch_all(&self.read)
+            .await?
+            .into_iter()
+            .map(Task::try_from)
+            .collect()
+    }
+
+    /// Whether any task below this one, at any depth, is still open
+    /// (blocked, queued, claimed or in progress).
+    pub async fn has_open_descendants(&self, task: TaskId) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "WITH RECURSIVE tree(id) AS ( \
+                 SELECT id FROM tasks WHERE parent = ? \
+                 UNION ALL SELECT t.id FROM tasks t JOIN tree ON t.parent = tree.id) \
+             SELECT EXISTS (SELECT 1 FROM tasks WHERE id IN (SELECT id FROM tree) \
+                 AND state IN ('blocked', 'queued', 'claimed', 'in_progress'))",
+        )
+        .bind(task.to_string())
+        .fetch_one(&self.read)
+        .await?)
+    }
+
     pub(crate) fn write_pool(&self) -> &SqlitePool {
         &self.write
     }
@@ -338,6 +461,135 @@ impl Store {
     pub(crate) fn read_pool(&self) -> &SqlitePool {
         &self.read
     }
+}
+
+/// The board's own writes that an append sets off in other tasks: cancel
+/// the open children of a task it cancelled, then unblock the tasks whose
+/// deps it finished (or the task it created, if its deps are done by now).
+async fn follow_on(
+    tx: &mut Transaction<'static, Sqlite>,
+    before: Option<&Task>,
+    after: &Task,
+    at: OffsetDateTime,
+    mint: &mut impl FnMut() -> Ulid,
+) -> Result<Vec<Event>, StoreError> {
+    let was = before.map(|t| t.state);
+    let mut written = Vec::new();
+
+    // Walk the whole tree below a cancelled task: open tasks are cancelled;
+    // finished ones stay as they are, but their own children are visited.
+    if after.state == TaskState::Cancelled && was != Some(TaskState::Cancelled) {
+        let mut parents = vec![after.id];
+        while let Some(parent) = parents.pop() {
+            let children =
+                sqlx::query_as::<_, TaskRow>(select_tasks!("WHERE parent = ? ORDER BY id"))
+                    .bind(parent.to_string())
+                    .fetch_all(&mut **tx)
+                    .await?;
+            for row in children {
+                let child = Task::try_from(row)?;
+                parents.push(child.id);
+                if !child.state.is_open() {
+                    continue;
+                }
+                let lease = if child.state.is_held() {
+                    task_lease_in(tx, child.id).await?
+                } else {
+                    None
+                };
+                let kind = EventKind::TaskCancelled {
+                    reason: Some(run_cancelled(after.id)),
+                    lease,
+                };
+                written.push(write_system(tx, &child, kind, at, mint).await?);
+            }
+        }
+    }
+
+    let mut candidates = BTreeSet::new();
+    if after.state == TaskState::Done && was != Some(TaskState::Done) {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM tasks WHERE state = 'blocked' \
+             AND EXISTS (SELECT 1 FROM json_each(tasks.deps) WHERE json_each.value = ?) \
+             ORDER BY id",
+        )
+        .bind(after.id.to_string())
+        .fetch_all(&mut **tx)
+        .await?;
+        for id in ids {
+            candidates.insert(parse_id::<TaskId>("tasks", &id)?);
+        }
+    }
+    if before.is_none() && after.state == TaskState::Blocked {
+        candidates.insert(after.id);
+    }
+    for id in candidates {
+        let task = sqlx::query_as::<_, TaskRow>(select_tasks!("WHERE id = ?"))
+            .bind(id.to_string())
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(StoreError::from)
+            .and_then(Task::try_from)?;
+        if task.state != TaskState::Blocked || task.deps.is_empty() {
+            continue;
+        }
+        let open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM json_each(?) AS d \
+             WHERE NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = d.value AND t.state = 'done')",
+        )
+        .bind(json_text(&task.deps)?)
+        .fetch_one(&mut **tx)
+        .await?;
+        if open == 0 {
+            written.push(write_system(tx, &task, EventKind::TaskUnblocked, at, mint).await?);
+        }
+    }
+    Ok(written)
+}
+
+/// The live lease on a task, read inside a transaction.
+async fn task_lease_in(
+    tx: &mut Transaction<'static, Sqlite>,
+    task: TaskId,
+) -> Result<Option<LeaseId>, StoreError> {
+    let id: Option<String> = sqlx::query_scalar("SELECT lease_id FROM leases WHERE task_id = ?")
+        .bind(task.to_string())
+        .fetch_optional(&mut **tx)
+        .await?;
+    id.map(|id| parse_id("leases", &id)).transpose()
+}
+
+/// Write one System event on a task the transaction read, with its
+/// projection row and lease row.
+async fn write_system(
+    tx: &mut Transaction<'static, Sqlite>,
+    task: &Task,
+    kind: EventKind,
+    at: OffsetDateTime,
+    mint: &mut impl FnMut() -> Ulid,
+) -> Result<Event, StoreError> {
+    let mut event = Event {
+        seq: 0,
+        id: mint(),
+        task_id: Some(task.id),
+        worker_id: None,
+        version: Some(task.version + 1),
+        at,
+        actor: Actor::System,
+        schema: EVENT_SCHEMA_VERSION,
+        kind,
+    };
+    let after = apply(Some(task.clone()), &event)?.expect("an event keeps its task");
+    let insert = EventInsert::new(&event)?;
+    let id = task.id;
+    event.seq = insert_event(tx, &insert, || StoreError::VersionConflict { task: id }).await?;
+    update_task(tx, task, &after).await?;
+    sync_lease(tx, &event).await?;
+    Ok(event)
+}
+
+fn json_text<T: serde::Serialize>(value: &T) -> Result<String, StoreError> {
+    serde_json::to_string(value).map_err(|e| StoreError::corrupt("tasks", e))
 }
 
 /// Insert one event. `conflict` is the error for a version another writer
@@ -508,6 +760,7 @@ pub(crate) async fn sync_lease(
         | EventKind::TaskUpdated { .. }
         | EventKind::TaskCancelled { lease: None, .. }
         | EventKind::CommentAdded { .. }
+        | EventKind::TaskUnblocked
         | EventKind::TaskStarted { .. }
         | EventKind::ResultApproved { .. }
         | EventKind::ResultRejected { .. }

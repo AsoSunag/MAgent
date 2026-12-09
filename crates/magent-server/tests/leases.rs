@@ -71,7 +71,7 @@ fn claim(id: TaskId) -> Command {
 #[track_caller]
 fn accepted(outcome: Outcome) -> (Vec<Event>, Option<Task>) {
     match outcome {
-        Outcome::Accepted { events, task } => (events, task),
+        Outcome::Accepted { events, task, .. } => (events, task),
         other => panic!("expected the command to be accepted, got {other:?}"),
     }
 }

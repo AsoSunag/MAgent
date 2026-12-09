@@ -16,5 +16,5 @@ mod policy;
 pub use authorize::{Decision, Denial, DenyRule, Scope, authorize, authorize_as, check_scope};
 pub use policy::{
     ApproveRule, ClaimRule, CreateRule, LoadError, MAX_LEASE_SECONDS, Policy, PolicyError,
-    PolicySet, Schema,
+    PolicySet, Schema, SpawnRule,
 };

@@ -19,6 +19,10 @@ pub struct CommandReply {
     /// After a person's claim: the claim's transcript upload token.
     #[serde(default)]
     pub upload: Option<UploadToken>,
+    /// What the command set off in other tasks: a pipeline run's children,
+    /// cancels below a cancelled run, `task_unblocked` (week 3).
+    #[serde(default)]
+    pub cascade: Vec<Event>,
 }
 
 /// The transcript upload token of a person's claim (D8).
@@ -230,7 +234,10 @@ pub fn event_line(event: &Event) -> String {
         .version
         .map_or_else(|| "-".to_owned(), |v| format!("v{v}"));
     let detail = match &event.kind {
-        EventKind::TaskCreated { state, .. } => format!("as {state}"),
+        EventKind::TaskCreated { state, task } => match task.parent {
+            Some(parent) => format!("as {state}, child of {parent}"),
+            None => format!("as {state}"),
+        },
         EventKind::TaskUpdated { patch } => serde_json::to_string(patch).unwrap_or_default(),
         EventKind::TaskCancelled {
             reason,
@@ -238,6 +245,7 @@ pub fn event_line(event: &Event) -> String {
         } => format!("{}, ended lease {lease}", opt(reason.clone())),
         EventKind::TaskCancelled { reason, .. } => opt(reason.clone()),
         EventKind::CommentAdded { body } => body.clone(),
+        EventKind::TaskUnblocked => "deps done".to_owned(),
         EventKind::TaskClaimed {
             worker,
             lease,

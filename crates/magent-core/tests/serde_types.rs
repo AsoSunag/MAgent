@@ -152,6 +152,8 @@ fn event_kinds() -> Vec<EventKind> {
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
             redactions: 3,
         },
+        // Week 3, T1.1.
+        EventKind::TaskUnblocked,
     ]
 }
 
@@ -305,6 +307,9 @@ fn rejections_round_trip() {
         Rejection::LeaseExpired { lease },
         Rejection::LeaseNotExpired { lease },
         Rejection::LeaseCancelled { lease },
+        Rejection::InvalidPlan {
+            reason: "step \"a\" depends on itself".into(),
+        },
     ];
     for rejection in all {
         round_trip(&rejection);
@@ -328,11 +333,30 @@ fn events_round_trip() {
 #[test]
 fn event_json_is_frozen() {
     let kinds = event_kinds();
-    assert_eq!(kinds.len(), 13, "one snapshot per event kind");
+    assert_eq!(kinds.len(), 14, "one snapshot per event kind");
     for (n, kind) in kinds.into_iter().enumerate() {
         let name = kind.name();
         insta::assert_json_snapshot!(name, event(n as u64 + 1, kind));
     }
+    // Week 3, D9: a pipeline run's child, created by the run.
+    let mut child = new_task();
+    child.parent = Some(task_id(9));
+    child.deps = vec![task_id(8)];
+    child.source = Source {
+        system: "pipeline".into(),
+        external_id: Some(format!("{}:draft", task_id(9))),
+        url: None,
+    };
+    child.idempotency_key = child.source.external_id.clone();
+    let mut created = event(
+        1,
+        EventKind::TaskCreated {
+            task: child,
+            state: TaskState::Blocked,
+        },
+    );
+    created.actor = Actor::Pipeline { task: task_id(9) };
+    insta::assert_json_snapshot!("task_created_by_pipeline", created);
     // Change C: cancelling a claimed task names the lease it ends.
     let lease = lease_id(1);
     insta::assert_json_snapshot!(
