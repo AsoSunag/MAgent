@@ -65,4 +65,4 @@ The board writes its admin token to `/var/lib/magent/admin.token` in its volume 
 
 ## How it is timed
 
-The `quickstart` CI job runs these steps on every push from a clean checkout, unattended (`--yes`, fake models), with `scripts/quickstart-ci.sh`, and fails past 5 minutes. Until a version tag publishes the images to GHCR, the job builds them before it starts the clock.
+The `quickstart` CI job runs these steps on every push from a clean checkout, unattended (`--yes`, fake models), with `scripts/quickstart-ci.sh`, and fails past 5 minutes. The job builds the commit's own images before it starts the clock, tagged `ci` through `MAGENT_TAG`, so it tests that commit rather than the release `compose.yaml` pins (`1.0.0`).

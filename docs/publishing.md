@@ -50,6 +50,8 @@ Before the switch, also set **Settings > Actions > General > Fork pull request w
    git push origin v1.0.0
    ```
 
+   For a later release, first bump the image tag default in `compose.yaml` (`${MAGENT_TAG:-1.0.0}`) to the new version and merge that: `images.yml` refuses a tag that `compose.yaml` does not pin, so a clone of the tag never runs older images.
+
    `v0.2` and `v0.3` do not match `v*.*.*`, so only `v1.0.0` runs `images.yml`. It publishes `ghcr.io/asosunag/magent-board` and `ghcr.io/asosunag/magent-demo`, tagged `1.0.0`, `1.0` and `latest`.
 
 ## 4. Make the images public
