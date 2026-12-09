@@ -260,6 +260,12 @@ export async function listen(webhook: Webhook, port: number, host: string): Prom
       response.writeHead(status, { "content-type": "application/json" });
       response.end(JSON.stringify(body));
     };
+    // Answer 413, then drop the rest of the upload once the answer is out.
+    const tooLarge = () => {
+      response.setHeader("connection", "close");
+      response.once("finish", () => request.destroy());
+      send(413, { ok: false, error: `body over ${MAX_BODY_BYTES} bytes` });
+    };
     const path = (request.url ?? "").split("?")[0];
     if (path !== WEBHOOK_PATH) {
       send(404, { ok: false, error: "not found" });
@@ -272,17 +278,13 @@ export async function listen(webhook: Webhook, port: number, host: string): Prom
     }
     // Over the limit by its own account: refuse before reading any of it.
     if (Number(request.headers["content-length"] ?? 0) > MAX_BODY_BYTES) {
-      response.setHeader("connection", "close");
-      send(413, { ok: false, error: `body over ${MAX_BODY_BYTES} bytes` });
-      request.destroy();
+      tooLarge();
       return;
     }
     readBody(request)
       .then(async (raw) => {
         if (raw === null) {
-          response.setHeader("connection", "close");
-          send(413, { ok: false, error: `body over ${MAX_BODY_BYTES} bytes` });
-          request.destroy();
+          tooLarge();
           return;
         }
         const headers: Record<string, string | undefined> = {};
