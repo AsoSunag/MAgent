@@ -31,17 +31,20 @@ for tag in v0.0.1 v0.0.2; do
     exit 1
   fi
 done
+# From here on, the tags are this run's own (any that existed were refused
+# above), so the cleanup may delete them whatever fails next.
+serve_pid=""
+cleanup() {
+  [ -n "$serve_pid" ] && kill "$serve_pid" 2>/dev/null
+  git tag -d v0.0.1 v0.0.2 >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
 git tag v0.0.1 "${merges[2]}"
 git tag v0.0.2 "${merges[0]}"
 
 db="$work/board.sqlite"
 "$board" serve --db "$db" --addr 127.0.0.1:7711 2>"$work/serve.log" &
 serve_pid=$!
-cleanup() {
-  kill "$serve_pid" 2>/dev/null || true
-  git tag -d v0.0.1 v0.0.2 >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
 for _ in $(seq 100); do
   grep -q '^board: serving' "$work/serve.log" && break
   sleep 0.2

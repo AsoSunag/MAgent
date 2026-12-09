@@ -263,7 +263,7 @@ done
 
 echo
 say "the run's tree is finished. Metrics from $db:"
-"$board" metrics --db "$db"
+"$board" metrics --db "$db" | redact
 # Unattended, the exit code says whether the run reached done.
 if [ "$yes" = 1 ]; then
   unfinished="$(call "$admin" task tree "$run" | js 'v.filter((t) => t.state !== "done").length')"

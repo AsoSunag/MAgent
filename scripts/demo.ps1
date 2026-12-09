@@ -284,7 +284,7 @@ try {
     # An absolute -Database is used as given; Join-Path would prefix the root to it.
     $dbPath = if ([IO.Path]::IsPathRooted($Database)) { $Database } else { Join-Path $root $Database }
     $metrics = Invoke-Native $board @('metrics', '--db', $dbPath)
-    Write-Host $metrics.Out
+    Write-Host (Redact $metrics.Out)
     if ($metrics.Code) { Fail ('board metrics failed: ' + $metrics.Err.Trim()) }
     # Unattended, the exit code says whether the run reached done.
     $unfinished = @($tree | Where-Object { $_.state -ne 'done' })

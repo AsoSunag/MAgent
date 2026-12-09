@@ -30,14 +30,15 @@ foreach ($tag in 'v0.0.1', 'v0.0.2') {
     git rev-parse --quiet --verify "refs/tags/$tag" | Out-Null
     if (-not $LASTEXITCODE) { Fail "tag $tag already exists; this script tags and deletes it, so delete it first" }
 }
-git tag v0.0.1 $merges[2]
-git tag v0.0.2 $merges[0]
 
 $db = Join-Path $work 'board.sqlite'
 $serveLog = Join-Path $work 'serve.log'
-$serve = Start-Process -FilePath $board -ArgumentList @('serve', '--db', "`"$db`"", '--addr', '127.0.0.1:7711') `
-    -NoNewWindow -PassThru -RedirectStandardError $serveLog -RedirectStandardOutput (Join-Path $work 'serve.out')
+$serve = $null
 try {
+    git tag v0.0.1 $merges[2]
+    git tag v0.0.2 $merges[0]
+    $serve = Start-Process -FilePath $board -ArgumentList @('serve', '--db', "`"$db`"", '--addr', '127.0.0.1:7711') `
+        -NoNewWindow -PassThru -RedirectStandardError $serveLog -RedirectStandardOutput (Join-Path $work 'serve.out')
     $started = $false
     for ($i = 0; $i -lt 100 -and -not $started; $i++) {
         Start-Sleep -Milliseconds 200
@@ -72,6 +73,7 @@ try {
     $log = Get-Content (Join-Path $root '.magent\demo\release-notes-agent.log') -Encoding UTF8
     if (-not ($log | Where-Object { $_ -match '^--- (re)?start \d{4}-\d{2}-\d{2} ' })) { Fail 'no start line in the drafter log' }
 } finally {
-    if (-not $serve.HasExited) { Stop-Process -Id $serve.Id -Force }
+    if ($serve -and -not $serve.HasExited) { Stop-Process -Id $serve.Id -Force }
+    # Only tags this run made: the check above refused any that existed.
     git tag -d v0.0.1 v0.0.2 | Out-Null
 }
