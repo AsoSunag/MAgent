@@ -36,6 +36,8 @@ export type Task = z.infer<typeof Task>;
 export const Event = z.object({
   id: z.string(),
   task_id: z.string().nullable(),
+  /** Who wrote it; `kind` is human, agent, connector, pipeline or system. */
+  actor: z.looseObject({ kind: z.string() }).optional(),
   kind: z.looseObject({ type: z.string() }),
 });
 export type Event = z.infer<typeof Event>;

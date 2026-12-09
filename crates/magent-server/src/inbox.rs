@@ -63,7 +63,8 @@ impl App {
                 list.push(task);
             }
         }
-        // Task ids are ULIDs: newest first is the ids in reverse.
+        // Task ids are monotonic ULIDs (`App::mint_task_id`): newest first is
+        // the ids in reverse, even for tasks created in the same millisecond.
         claim.sort_by_key(|task| std::cmp::Reverse(task.id));
         review.sort_by_key(|task| std::cmp::Reverse(task.id));
         Ok(Inbox {

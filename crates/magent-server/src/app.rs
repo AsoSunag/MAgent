@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use magent_core::{
     ADMIN_ID, Actor, Autonomy, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, NewTask,
@@ -157,6 +157,10 @@ pub struct App {
     policies: Arc<PolicySet>,
     clock: Arc<dyn Clock>,
     data_dir: Arc<PathBuf>,
+    /// One monotonic generator for every task id the board mints, so ids
+    /// keep creation order even within one millisecond: "newest first"
+    /// (the inbox) and "oldest first" (the GitHub intake) sort by id.
+    task_ids: Arc<Mutex<ulid::Generator>>,
 }
 
 impl std::fmt::Debug for App {
@@ -218,7 +222,19 @@ impl App {
             policies: Arc::new(policies),
             clock,
             data_dir: Arc::new(data_dir),
+            task_ids: Arc::new(Mutex::new(ulid::Generator::new())),
         }
+    }
+
+    /// A new task id, greater than every one this board minted before it.
+    fn mint_task_id(&self) -> TaskId {
+        let mut ids = self
+            .task_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The generator fails only when one millisecond runs out of random
+        // increments (2^80); a plain id is then still unique.
+        TaskId(ids.generate().unwrap_or_else(|_| Ulid::generate()))
     }
 
     /// Where uploaded transcripts are kept.
@@ -309,7 +325,7 @@ impl App {
 
         // 1. The task the command acts on.
         let (task_id, task_type, task) = match self.load_task(&command).await? {
-            Loaded::Create { task_type } => (TaskId(Ulid::generate()), task_type, None),
+            Loaded::Create { task_type } => (self.mint_task_id(), task_type, None),
             Loaded::Task(task) => (task.id, task.task_type.clone(), Some(*task)),
             Loaded::Missing { task_id, rejection } => {
                 let refusal = Refusal::State(rejection);
@@ -672,8 +688,7 @@ impl App {
         };
         let depth = self.depth(run).await?;
         // Monotonic ids, so the children sort in plan order.
-        let mut ids = ulid::Generator::new();
-        let mint = || TaskId(ids.generate().unwrap_or_else(|_| Ulid::generate()));
+        let mint = || self.mint_task_id();
         let children = match plan_children(run, &result, &rule.limits(), depth, mint) {
             Ok(children) => children,
             Err(rejection) => return Ok(Err(rejection)),

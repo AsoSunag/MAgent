@@ -41,6 +41,23 @@ export interface IntakeOptions {
 /** Tasks a create or update may sit in; the board refuses an update elsewhere. */
 const EDITABLE: readonly TaskState[] = ["blocked", "queued"];
 
+/** Every cancel reason the intake writes starts with this. */
+const CANCEL_PREFIX = "github: ";
+
+/** A 409: the task is not in the state or version the command expected. */
+function isConflict(error: unknown): boolean {
+  return error instanceof BoardError && error.status === 409;
+}
+
+/** Whether `retire` would cancel `task`, as far as the snapshot shows. */
+function wouldCancel(task: Task, tasks: Map<string, Task>): boolean {
+  if (EDITABLE.includes(task.state)) return true;
+  if (task.state !== "done") return false;
+  return [...tasks.values()].some(
+    (t) => t.parent === task.id && !["done", "cancelled"].includes(t.state),
+  );
+}
+
 export class Intake {
   private readonly board: BoardClient;
   private readonly repo: string;
@@ -98,13 +115,24 @@ export class Intake {
       return this.retire(issue, live, want.reason);
     }
 
+    // A task someone cancelled on the board stays cancelled: only a cancel
+    // the intake made itself (the label went, the issue closed) lets the
+    // issue start a new task. Otherwise the next poll, which sees the
+    // newest issue again, would undo a person's cancel.
+    if (last !== undefined && live === undefined && !(await this.cancelledByIntake(last))) {
+      return { kind: "unchanged", task: last.id };
+    }
+
     if (live !== undefined && live.task_type !== want.policy.task_type) {
       const retired = await this.retire(
         issue,
         live,
         `intake label changed to ${want.policy.intake.github?.label ?? want.policy.task_type}`,
       );
-      if (retired.kind !== "cancelled") return retired;
+      // A finished task of the old type is left as it is, and the new type
+      // still gets its task; one that is being worked only gets a comment.
+      const settled = retired.kind === "unchanged" && this.tasks.get(live.id)?.state === "done";
+      if (retired.kind !== "cancelled" && !settled) return retired;
     } else if (live !== undefined) {
       return this.edit(issue, live, want.title, want.inputs);
     }
@@ -130,6 +158,7 @@ export class Intake {
     task: Task,
     title: string,
     inputs: Record<string, unknown>,
+    retried = false,
   ): Promise<Action> {
     const sameTitle = task.title === title;
     const sameInputs = stableJson(task.inputs) === stableJson(inputs);
@@ -144,12 +173,12 @@ export class Intake {
       try {
         this.remember((await this.board.update(task.id, task.version, patch)).task);
       } catch (error) {
-        // A comment or another change moved the version since the refresh:
-        // read the task again and try once more.
-        if (!(error instanceof BoardError && error.rule === "version_conflict")) throw error;
+        // The task moved since the refresh: a comment changed its version,
+        // or a worker claimed it. Read it again and decide once more, so a
+        // claimed task gets its comment instead of the edit being dropped.
+        if (retried || !isConflict(error)) throw error;
         const fresh = this.remember(await this.board.task(task.id));
-        if (!EDITABLE.includes(fresh.state)) return this.edit(issue, fresh, title, inputs);
-        this.remember((await this.board.update(fresh.id, fresh.version, patch)).task);
+        return this.edit(issue, fresh, title, inputs, true);
       }
       return { kind: "updated", task: task.id };
     }
@@ -168,15 +197,24 @@ export class Intake {
    * (a done run with open children too, which cancels them), or note once
    * that it was left as it is.
    */
-  private async retire(issue: Issue, task: Task, reason: string): Promise<Action> {
-    const openChildren = [...this.tasks.values()].some(
-      (t) => t.parent === task.id && !["done", "cancelled"].includes(t.state),
-    );
-    const cancellable =
-      EDITABLE.includes(task.state) || (task.state === "done" && openChildren);
-    if (cancellable) {
-      const why = `github: ${reason}`;
-      this.remember((await this.board.cancel(task.id, why)).task);
+  private async retire(issue: Issue, task: Task, reason: string, retried = false): Promise<Action> {
+    if (!retried && wouldCancel(task, this.tasks)) {
+      // The refresh may be minutes old and a cancel also ends a claim, so
+      // read the task again first: a worker that claimed it since gets a
+      // comment, not a cancelled lease.
+      task = this.remember(await this.board.task(task.id));
+    }
+    if (wouldCancel(task, this.tasks)) {
+      const why = `${CANCEL_PREFIX}${reason}`;
+      try {
+        this.remember((await this.board.cancel(task.id, why)).task);
+      } catch (error) {
+        // It moved between the read and the cancel (submitted, approved):
+        // read it again and decide once more.
+        if (retried || !isConflict(error)) throw error;
+        const fresh = this.remember(await this.board.task(task.id));
+        return this.retire(issue, fresh, reason, true);
+      }
       return { kind: "cancelled", task: task.id, reason: why };
     }
     if (task.state === "done") return { kind: "unchanged", task: task.id };
@@ -188,6 +226,20 @@ export class Intake {
       `GitHub issue ${externalId(this.repo, issue.number)}: ${reason}, but this task is ` +
         `${task.state.replace("_", " ")}, so the intake left it. Cancel it on the board if ` +
         `it should stop. ${tag}`,
+    );
+  }
+
+  /** Whether the task's cancel was the intake's own, not a person's on the board. */
+  private async cancelledByIntake(task: Task): Promise<boolean> {
+    const cancel = (await this.board.events(task.id))
+      .filter((e) => e.kind.type === "task_cancelled")
+      .at(-1);
+    if (cancel === undefined) return false;
+    const reason = cancel.kind.reason;
+    return (
+      cancel.actor?.kind === "connector" &&
+      typeof reason === "string" &&
+      reason.startsWith(CANCEL_PREFIX)
     );
   }
 

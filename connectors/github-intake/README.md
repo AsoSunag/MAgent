@@ -18,7 +18,9 @@ intake:
 | An open issue gets the label | `task.create` of that type, `idempotency_key` `github:<owner>/<repo>#<number>`, `source` `{system: github, external_id: <owner>/<repo>#<number>, url}` |
 | The issue is edited | `task.update` (title, inputs) while the task is blocked or queued; once it is claimed, one comment saying the edit was not applied |
 | The label is removed, or the issue is closed | `task.cancel` while the task is blocked or queued, or done with open children (they are cancelled with it); otherwise one comment |
-| The label is added again after a cancel | a new task, keyed `...#<number>~2` (then `~3`) |
+| The label is added again after the intake cancelled the task | a new task, keyed `...#<number>~2` (then `~3`) |
+| Someone cancelled the task on the board | nothing: the issue starts no new task, whatever happens to it next |
+| The label changes to another type's | the old task is retired as above, and a task of the new type is created unless the old one is still being worked |
 | The issue was opened by the App's bot account | nothing |
 | The issue has two intake labels | treated as no intake label |
 
@@ -28,6 +30,8 @@ The title is the issue's title. The inputs come from the issue's text, which is 
 - The whole body as `inputs.description`, if the schema declares it.
 
 So a body can never set the task type, its autonomy or any key the schema does not list, and the board checks what remains against the schema. An issue whose inputs the board refuses (no `range`, say) is logged and left; editing the issue retries it.
+
+Before a cancel the intake reads the task again, and a 409 on an update or cancel makes it read the task and decide once more, so a task a worker claimed since the poll's snapshot gets a comment rather than a cancel or a dropped edit. A cancel takes no expected version, so a claim landing in the few milliseconds between that read and the cancel can still be cancelled.
 
 Every action is safe to repeat: the create's idempotency key, an update or cancel only when the task differs from the issue, and a comment only if no comment with the same `[github-intake ...]` marker is on the task yet.
 

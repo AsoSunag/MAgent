@@ -581,3 +581,20 @@ mod ladder {
         assert!(app.store().check_projection().await.unwrap().is_empty());
     }
 }
+
+/// Task ids keep creation order even within one millisecond, so "newest
+/// first" in the inbox is never a coin flip between two fast creates.
+#[tokio::test]
+async fn task_ids_follow_creation_order() {
+    let api = api().await;
+    let mut ids = Vec::new();
+    for _ in 0..50 {
+        ids.push(api.create().await);
+    }
+    let mut sorted = ids.clone();
+    sorted.sort();
+    assert_eq!(ids, sorted, "ids must increase in creation order");
+    let mut newest_first = ids.clone();
+    newest_first.reverse();
+    assert_eq!(api.inbox(&api.tokens.agent).await, (newest_first, vec![]));
+}
