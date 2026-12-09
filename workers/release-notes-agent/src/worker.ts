@@ -1,14 +1,17 @@
-// The worker loop: claim the next release-notes.draft, keep its lease alive,
-// draft the notes, submit them. A lease the board takes back (the task was
-// cancelled, or the lease expired) aborts the drafting run at once.
+// The worker loop, the same for every role: claim the next task of the
+// role's type, keep its lease alive, perform the role, submit the result. A
+// lease the board takes back (the task was cancelled, or the lease expired)
+// aborts the work at once.
 
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { BoardError, type BoardClient, type Claim } from "./client.js";
 import type { Drafter } from "./drafter.js";
-import { ReleaseNotesInputs, type TaskState } from "./schemas.js";
+import { drafterRole, DRAFT_TYPE, type Role } from "./roles.js";
+import type { TaskState } from "./schemas.js";
 
-export const TASK_TYPE = "release-notes.draft";
+/** The type the default role, the drafter, claims. */
+export const TASK_TYPE = DRAFT_TYPE;
 
 /** Never heartbeat more often than this, whatever the lease. */
 const MIN_HEARTBEAT_MS = 100;
@@ -16,19 +19,23 @@ const MIN_HEARTBEAT_MS = 100;
 export type Outcome =
   /** Nothing was queued. */
   | { kind: "idle" }
-  /** The notes were submitted; `state` is the task's state after it. */
+  /** The result was submitted; `state` is the task's state after it. */
   | { kind: "submitted"; taskId: string; state: TaskState }
   /** The board took the lease back; nothing was submitted. */
   | { kind: "lost"; taskId: string; reason: string }
-  /** Drafting or submitting failed; the lease was released. */
+  /** The work or the submit failed; the lease was released. */
   | { kind: "failed"; taskId: string; error: unknown }
   /** The worker was asked to stop; the lease was released. */
   | { kind: "stopped"; taskId: string };
 
-export interface WorkerOptions {
+/** The client, and the role to perform: a `role`, or a `drafter` for the drafter role. */
+export type WorkerOptions = {
   client: BoardClient;
-  drafter: Drafter;
   log?: (line: string) => void;
+} & ({ role: Role } | { drafter: Drafter });
+
+function roleOf(options: WorkerOptions): Role {
+  return "role" in options ? options.role : drafterRole(options.drafter);
 }
 
 /** Claim and work at most one task. `stop` ends the work early. */
@@ -36,10 +43,11 @@ export async function workOne(
   options: WorkerOptions,
   stop: AbortSignal = new AbortController().signal,
 ): Promise<Outcome> {
-  const { client, drafter } = options;
+  const { client } = options;
+  const role = roleOf(options);
   const log = options.log ?? (() => undefined);
 
-  const claim = await client.claimNext(TASK_TYPE);
+  const claim = await client.claimNext(role.taskType);
   if (claim === null) return { kind: "idle" };
   const { task, lease } = claim;
   log(`claimed ${task.id} (lease ${lease.id}, ${claim.leaseMs} ms)`);
@@ -52,14 +60,7 @@ export async function workOne(
 
   const signal = AbortSignal.any([keeper.lost, stop]);
   try {
-    const inputs = ReleaseNotesInputs.parse(task.inputs);
-    const markdown = await drafter.draft({
-      taskId: task.id,
-      title: task.title,
-      range: inputs.range,
-      ...(task.feedback === undefined ? {} : { feedback: task.feedback }),
-      signal,
-    });
+    const result = await role.perform({ task, depResults: claim.depResults, signal });
     signal.throwIfAborted();
     // No heartbeat may race the submit: the board would refuse it once the
     // lease is closed, and that refusal is not a lost lease.
@@ -68,7 +69,7 @@ export async function workOne(
     if (lostBeforeSubmit !== undefined) {
       return { kind: "lost", taskId: task.id, reason: lostBeforeSubmit };
     }
-    const submitted = await client.submit(lease.id, { markdown });
+    const submitted = await client.submit(lease.id, result);
     const state = submitted.task?.state ?? "awaiting_approval";
     log(`submitted ${task.id}: ${state}`);
     return { kind: "submitted", taskId: task.id, state };
@@ -94,12 +95,12 @@ export async function workOne(
   }
 }
 
-export interface RunOptions extends WorkerOptions {
+export type RunOptions = WorkerOptions & {
   /** How long to wait when nothing is queued. */
   pollMs: number;
   /** Work at most one task, then return. */
   once?: boolean;
-}
+};
 
 /** Work tasks until `stop` is aborted (or after one task with `once`). */
 export async function run(options: RunOptions, stop: AbortSignal): Promise<void> {

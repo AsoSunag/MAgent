@@ -14,8 +14,10 @@ import { join, resolve } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 import { ClaudeDrafter } from "../src/claude-drafter.js";
+import { mergedPrs } from "../src/git.js";
+import { ClaudeSummariser } from "../src/summariser.js";
+import { ClaudeTranslator } from "../src/translator.js";
 import { BoardClient } from "../src/client.js";
-import { VERSION } from "../src/version.js";
 import { workOne } from "../src/worker.js";
 import { Board } from "./board.js";
 
@@ -48,12 +50,12 @@ it.runIf(live)(
   "drafts real release notes with the model",
   async () => {
     const id = await board.createTask("v0.1..v0.2");
-    const client = new BoardClient({ url: board.url, token: board.agentToken, version: VERSION });
     const drafter = new ClaudeDrafter({
       repo: clone,
       ...(process.env.RELEASE_NOTES_MODEL ? { model: process.env.RELEASE_NOTES_MODEL } : {}),
       maxBudgetUsd: 2,
     });
+    const client = new BoardClient({ url: board.url, token: board.agentToken, version: drafter.version });
 
     const outcome = await workOne({ client, drafter, log: (line) => { console.error(line); } });
 
@@ -64,4 +66,42 @@ it.runIf(live)(
     expect(markdown).toMatch(/^# /);
   },
   15 * 60_000,
+);
+
+it.runIf(live)(
+  "summarises a real PR and translates French notes with the models",
+  async () => {
+    const [pr] = (await mergedPrs(clone, "v0.1..v0.2")).slice(-1);
+    if (pr === undefined) throw new Error("no PR merged between v0.1 and v0.2");
+    const signal = new AbortController().signal;
+    const summariser = new ClaudeSummariser({
+      repo: clone,
+      ...(process.env.SUMMARY_MODEL ? { model: process.env.SUMMARY_MODEL } : {}),
+      maxBudgetUsd: 0.5,
+    });
+    const summary = await summariser.summarise({
+      taskId: "live",
+      pr: pr.number,
+      title: pr.title,
+      range: "v0.1..v0.2",
+      signal,
+    });
+    console.error(`\n----- #${pr.number} by ${summariser.version} -----\n${summary}\n-----`);
+    expect(summary.length).toBeGreaterThan(0);
+
+    const translator = new ClaudeTranslator({
+      ...(process.env.TRANSLATION_MODEL ? { model: process.env.TRANSLATION_MODEL } : {}),
+      maxBudgetUsd: 0.5,
+    });
+    const english = await translator.translate({
+      taskId: "live",
+      markdown: "# Notes de version v0.2\n\n## Nouveautés\n\n- Les réclamations sont plus rapides (#12).",
+      language: "en",
+      signal,
+    });
+    console.error(`\n----- translated by ${translator.version} -----\n${english}\n-----`);
+    expect(english).toMatch(/^# /);
+    expect(english).toContain("#12");
+  },
+  5 * 60_000,
 );

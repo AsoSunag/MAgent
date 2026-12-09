@@ -3,7 +3,7 @@
 
 import type { z } from "zod";
 
-import { CommandBody, ErrorBody, Lease, Task } from "./schemas.js";
+import { CommandBody, type DepResult, ErrorBody, Lease, Task } from "./schemas.js";
 
 /** A refusal or failure the board answered with its error body. */
 export class BoardError extends Error {
@@ -39,6 +39,8 @@ export interface Claim {
   lease: Lease;
   /** The lease length the board granted, in milliseconds. */
   leaseMs: number;
+  /** What the task's deps produced, in the task's dep order. */
+  depResults: DepResult[];
 }
 
 export interface BoardClientOptions {
@@ -156,5 +158,5 @@ function claimOf(body: CommandBody): Claim {
   const claimed = body.events.find((e) => e.kind.type === "task_claimed");
   const from = claimed === undefined ? Date.now() : Date.parse(claimed.at);
   const leaseMs = Math.max(0, Date.parse(lease.expires_at) - from);
-  return { task, lease, leaseMs };
+  return { task, lease, leaseMs, depResults: body.dep_results };
 }

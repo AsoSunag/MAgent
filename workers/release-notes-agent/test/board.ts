@@ -1,13 +1,14 @@
 // A real `board serve` for the end-to-end tests: a temp database, the repo's
-// release-notes.draft policy with a short lease, and three registered
-// workers (this agent, a person, and nobody else).
+// release-notes.draft policy with a short lease (or every policy, for the
+// pipeline), and two registered workers: this agent and a person.
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { promisify } from "node:util";
 
 import { Task } from "../src/schemas.js";
 import { TASK_TYPE } from "../src/worker.js";
@@ -42,17 +43,46 @@ export class Board {
    * (or the policy's own length).
    */
   static async start(leaseSeconds?: number): Promise<Board> {
-    const dir = await mkdtemp(join(tmpdir(), "magent-ts-"));
-    const policies = join(dir, "policies");
-    await mkdir(policies);
-    const file = `${TASK_TYPE}.yaml`;
-    const policy = await readFile(join(REPO, "policies", file), "utf8");
+    const policy = await readFile(join(REPO, "policies", `${TASK_TYPE}.yaml`), "utf8");
     let served = policy;
     if (leaseSeconds !== undefined) {
       served = policy.replace("lease_seconds: 300", `lease_seconds: ${leaseSeconds}`);
       if (served === policy) throw new Error("the policy's lease_seconds line moved");
     }
-    await writeFile(join(policies, file), served);
+    const board = await Board.serve({ [`${TASK_TYPE}.yaml`]: served });
+    board.agentToken = await board.register({
+      id: "release-notes-agent",
+      kind: "agent",
+      capabilities: [TASK_TYPE],
+    });
+    board.humanToken = await board.register({ id: "gautier", kind: "human", capabilities: [] });
+    return board;
+  }
+
+  /**
+   * Serve a fresh board with every policy in the repo, as written, and
+   * gautier registered as a person who may sign off. Register the role
+   * workers with `register`.
+   */
+  static async startPipeline(): Promise<Board> {
+    const files: Record<string, string> = {};
+    for (const name of await readdir(join(REPO, "policies"))) {
+      if (name.endsWith(".yaml")) files[name] = await readFile(join(REPO, "policies", name), "utf8");
+    }
+    const board = await Board.serve(files);
+    board.humanToken = await board.register({
+      id: "gautier",
+      kind: "human",
+      capabilities: ["sign-off"],
+    });
+    return board;
+  }
+
+  private static async serve(files: Record<string, string>): Promise<Board> {
+    const dir = await mkdtemp(join(tmpdir(), "magent-ts-"));
+    const policies = join(dir, "policies");
+    await mkdir(policies);
+    for (const [name, text] of Object.entries(files)) await writeFile(join(policies, name), text);
 
     const child = spawn(
       boardBinary(),
@@ -88,14 +118,7 @@ export class Board {
         }
       });
     });
-    const board = new Board(url, admin, child, dir);
-    board.agentToken = await board.register({
-      id: "release-notes-agent",
-      kind: "agent",
-      capabilities: [TASK_TYPE],
-    });
-    board.humanToken = await board.register({ id: "gautier", kind: "human", capabilities: [] });
-    return board;
+    return new Board(url, admin, child, dir);
   }
 
   async stop(): Promise<void> {
@@ -106,7 +129,7 @@ export class Board {
   }
 
   /** Register a worker owned by gautier, as the admin; its token. */
-  private async register(worker: { id: string; kind: string; capabilities: string[] }) {
+  async register(worker: { id: string; kind: string; capabilities: string[] }): Promise<string> {
     const body = (await this.call(this.adminToken, "POST", "/workers", {
       ...worker,
       owner: "gautier",
@@ -144,7 +167,20 @@ export class Board {
     }[];
   }
 
-  private async call(token: string, method: string, path: string, body?: unknown): Promise<unknown> {
+  /**
+   * Run the `board` CLI against this board with `token`; its stdout. A
+   * refused command rejects with the CLI's output.
+   */
+  async cli(token: string, args: string[]): Promise<string> {
+    const { stdout } = await promisify(execFile)(boardBinary(), args, {
+      env: { ...process.env, BOARD_URL: this.url, BOARD_TOKEN: token },
+      encoding: "utf8",
+    });
+    return stdout;
+  }
+
+  /** One raw API call with `token`; the parsed answer, or an error on a refusal. */
+  async call(token: string, method: string, path: string, body?: unknown): Promise<unknown> {
     const init: RequestInit = { method, headers: { authorization: `Bearer ${token}` } };
     if (body !== undefined) init.body = JSON.stringify(body);
     const response = await fetch(`${this.url}${path}`, init);

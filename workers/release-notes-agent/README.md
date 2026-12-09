@@ -1,6 +1,41 @@
 # release-notes-agent
 
-MAgent's reference worker, in TypeScript. It claims `release-notes.draft` tasks from the board, drafts the notes for the task's git range with the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk), and submits them for a person to approve or reject. It talks to the board over HTTP only: no database, no shared files.
+MAgent's reference worker, in TypeScript. By default it claims `release-notes.draft` tasks from the board, drafts the notes for the task's git range with the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk), and submits them for a person to approve or reject. With `--role` it works the other steps of the release-notes pipeline (week 3, D11): the planner, the PR summariser and the translator. It talks to the board over HTTP only: no database, no shared files.
+
+## The demo roles
+
+A `release-notes.run` is a pipeline: the board turns its result, a plan, into children, and each child waits for its deps. Each role is its own registered worker, with its own token and version, so the board's metrics count each one apart.
+
+| Role (`--role`) | Claims | Rung | Does | Model | Version |
+|---|---|---|---|---|---|
+| `planner` | `release-notes.run` | L4 | Lists the PRs merged in the range (`git log --merges --first-parent`, GitHub's `Merge pull request #N` commits) and returns the plan: one `summarise-pr` per PR, a `release-notes.draft` in French that deps on every summary, one `translate` per language that deps on the draft, and a `sign-off` that deps on every translation. Ignores the run's untrusted `description` | none: code | the package version |
+| `summariser` | `summarise-pr` | L4 | Reads the PR's merge message, commit subjects and diffstat from git itself, and asks the model, which has no tools, for one or two sentences. Returns `{summary, pr, title}` | `SUMMARY_MODEL`, default `claude-haiku-5-5` | package version `+` model `.` prompt hash |
+| `drafter` (default) | `release-notes.draft` | L2 | In a run, builds the notes from the summaries the claim's `dep_results` carry, in the task's `language` (French in the demo). On its own, with no deps, reads the range's history itself as in week 2. Same read-only tools either way | `RELEASE_NOTES_MODEL`, default `claude-opus-5-5` | same form |
+| `translator` | `translate` | L3 | Translates the draft from its dep's result into the task's `language`; the model has no tools. Most results apply on submit; the type's first result, then one in every `review.sample_every`, waits for a person | `TRANSLATION_MODEL`, default the drafter's | same form |
+
+The `sign-off` (L0) is a person's: they claim it with their `human` worker record and submit `{"decision": "ship"}`; since nobody approves their own result, the admin token approves it (an admin may approve their own work).
+
+Register one worker per role with the admin token (the draft's policy lets only `release-notes-agent` claim it):
+
+```sh
+board worker register --id release-notes-planner    --kind agent --owner gautier --can release-notes.run
+board worker register --id pr-summariser            --kind agent --owner gautier --can summarise-pr
+board worker register --id release-notes-agent      --kind agent --owner gautier --can release-notes.draft
+board worker register --id release-notes-translator --kind agent --owner gautier --can translate
+board worker register --id gautier --kind human --owner gautier --can sign-off
+```
+
+Then run each with its own token, from the repository the notes are about (or with `--repo`):
+
+```sh
+BOARD_TOKEN=<planner token>    node dist/main.js --role planner
+BOARD_TOKEN=<summariser token> node dist/main.js --role summariser
+BOARD_TOKEN=<drafter token>    node dist/main.js --role drafter
+BOARD_TOKEN=<translator token> node dist/main.js --role translator
+
+BOARD_TOKEN=<gautier's token> board task create --type release-notes.run \
+  --title "Release notes for v0.2" --input range=v0.1..v0.2 --input-json 'languages=["en"]'
+```
 
 ## Running it
 
@@ -24,7 +59,10 @@ node dist/main.js --repo /path/to/repo      # or run it from the repo, or set RE
 |---|---|---|
 | `BOARD_URL` | required | the board's base URL |
 | `BOARD_TOKEN` | required | this worker's token |
+| `--role` | `drafter` | `planner`, `summariser`, `drafter` or `translator` |
 | `RELEASE_NOTES_MODEL` | `claude-opus-5-5` | the Claude model that drafts |
+| `SUMMARY_MODEL` | `claude-haiku-5-5` | the summariser's model |
+| `TRANSLATION_MODEL` | the drafter's | the translator's model |
 | `RELEASE_NOTES_REPO`, `--repo` | the current directory | the git repository to read |
 | `--poll-ms` | 5000 | wait between claims when nothing is queued |
 | `--once` | off | work one task (or find none) and exit |
@@ -47,4 +85,4 @@ cargo build -p magent-cli   # from the repo root: the e2e tests start target/deb
 npx tsc --noEmit && npx eslint . && npx vitest run
 ```
 
-`test/e2e.test.ts` starts a real `board serve` on a temp database with a 2-second lease and a fake drafter (`ts_worker_drafts_and_submits`, `ts_worker_stops_when_cancelled`, and the reject, failure and stop paths). `test/live.test.ts` drafts real notes for this repository's own history with a real model; it is skipped unless `MAGENT_LIVE=1`, costs money, and never runs in CI.
+`test/e2e.test.ts` starts a real `board serve` on a temp database with a 2-second lease and a fake drafter (`ts_worker_drafts_and_submits`, `ts_worker_stops_when_cancelled`, and the reject, failure and stop paths). `test/demo.test.ts` (`demo_run_reaches_done_with_fakes`) serves every policy in `policies/`, builds a throwaway repo with two PR merges, creates a run from the CLI and drives the four roles with fakes: the L4 plan and summaries apply on submit, the L2 draft gets every summary in `dep_results` and is approved, the first L3 translation is sampled and approved, and a person signs off with the admin token approving; every task in the tree ends `done`, each result carrying its own worker and version. `test/live.test.ts` drafts real notes for this repository's own history, and summarises a real PR and translates a short French text, with real models; it is skipped unless `MAGENT_LIVE=1`, costs money, and never runs in CI.

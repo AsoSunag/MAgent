@@ -1,8 +1,8 @@
 {
   "name": "@magent/release-notes-agent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "MAgent's reference worker: claims release-notes.draft tasks over HTTP and drafts them with the Claude Agent SDK.",
+  "description": "MAgent's reference worker and the release-notes demo roles: plans runs, summarises PRs, drafts and translates release notes over HTTP with the Claude Agent SDK.",
   "license": "MIT",
   "type": "module",
   "engines": {
