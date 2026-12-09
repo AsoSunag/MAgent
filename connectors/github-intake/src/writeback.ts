@@ -244,18 +244,17 @@ export class WriteBack {
   }
 
   /**
-   * The finished result's `decision`, read from the sign-off's events: the
-   * result submitted before it was approved (or applied, for a type that
-   * needs no approval). A done task's events never change, so the answer
-   * is kept whatever it is.
+   * The approved result's `decision`, read from the sign-off's events: the
+   * result submitted before `result_approved`, or "unknown" without one. A
+   * done task's events never change, so the answer is kept whatever it is.
    */
   private async decision(id: string): Promise<Decision> {
     const known = this.decisions.get(id);
     if (known !== undefined) return known;
     const events = await this.options.board.events(id);
-    const finished = events.findLastIndex(
-      (e) => e.kind.type === "result_approved" || e.kind.type === "result_applied",
-    );
+    // Only a person's approval counts: a sign-off applied without review
+    // (not possible with the shipped L0 policy) never closes the issue.
+    const finished = events.findLastIndex((e) => e.kind.type === "result_approved");
     const submitted = events
       .slice(0, finished === -1 ? 0 : finished)
       .findLast((e) => e.kind.type === "result_submitted");
