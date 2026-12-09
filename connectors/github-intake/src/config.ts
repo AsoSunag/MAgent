@@ -14,6 +14,8 @@ export interface Config {
   repo: string;
   auth: GitHubAuth;
   githubApiUrl?: string;
+  /** The `X-GitHub-Api-Version` to send, for a GitHub Enterprise Server. */
+  githubApiVersion?: string;
   /** Overrides the bot account read from `GET /app`. */
   botLogin?: string;
   /** The poll cursor's file. */
@@ -62,6 +64,8 @@ Environment:
   GITHUB_BOT_LOGIN             the App's bot account (default: <app slug>[bot])
 
   GITHUB_API_URL               default https://api.github.com
+  GITHUB_API_VERSION           the REST API version to ask for (default 2026-03-10 on
+                               github.com; on another GITHUB_API_URL, the server's default)
   INTAKE_STATE                 the poll cursor's file (default ${DEFAULT_STATE})
   WEBHOOK_PORT                 serve POST /github/webhook on this port (default: no webhook)
   WEBHOOK_HOST                 the address to listen on (default ${DEFAULT_WEBHOOK_HOST})
@@ -167,7 +171,7 @@ export function loadConfig(
 export function loadGitHubConfig(
   env: Record<string, string | undefined>,
   cwd: string,
-): Pick<Config, "repo" | "auth" | "githubApiUrl" | "botLogin"> {
+): Pick<Config, "repo" | "auth" | "githubApiUrl" | "githubApiVersion" | "botLogin"> {
   const repo = env.GITHUB_REPO?.trim();
   if (!repo) throw new ConfigError("GITHUB_REPO is not set");
   try {
@@ -175,12 +179,19 @@ export function loadGitHubConfig(
   } catch {
     throw new ConfigError(`GITHUB_REPO must be owner/repo, got ${repo}`);
   }
-  const config: Pick<Config, "repo" | "auth" | "githubApiUrl" | "botLogin"> = {
+  const config: Pick<Config, "repo" | "auth" | "githubApiUrl" | "githubApiVersion" | "botLogin"> = {
     repo,
     auth: githubAuth(env, cwd),
   };
   const api = env.GITHUB_API_URL?.trim();
   if (api) config.githubApiUrl = api;
+  const version = env.GITHUB_API_VERSION?.trim();
+  if (version) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(version)) {
+      throw new ConfigError(`GITHUB_API_VERSION must be a date such as 2022-11-28, got ${version}`);
+    }
+    config.githubApiVersion = version;
+  }
   const bot = env.GITHUB_BOT_LOGIN?.trim();
   if (bot) {
     if (config.auth.kind === "token") {

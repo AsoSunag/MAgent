@@ -140,6 +140,8 @@ export function isLoopback(url: string): boolean {
     host.endsWith(".localhost") ||
     /^127(\.\d{1,3}){3}$/.test(host) ||
     host === "[::1]" ||
+    // An IPv4-mapped loopback, which the URL parser writes in hex.
+    /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host) ||
     host === "0.0.0.0" ||
     host === "[::]"
   );

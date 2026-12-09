@@ -35,6 +35,7 @@ async function main(): Promise<number> {
   const github = new GitHubRepo(config.repo, {
     auth: config.auth,
     ...(config.githubApiUrl === undefined ? {} : { baseUrl: config.githubApiUrl }),
+    ...(config.githubApiVersion === undefined ? {} : { apiVersion: config.githubApiVersion }),
   });
   const botLogin = config.botLogin ?? (await github.botLogin());
   const board = new BoardClient({ url: config.boardUrl, token: config.boardToken });
@@ -135,6 +136,7 @@ async function check(argv: readonly string[]): Promise<number> {
   const github = new GitHubRepo(config.repo, {
     auth: config.auth,
     ...(config.githubApiUrl === undefined ? {} : { baseUrl: config.githubApiUrl }),
+    ...(config.githubApiVersion === undefined ? {} : { apiVersion: config.githubApiVersion }),
   });
   const say = (line: string) => {
     console.log(line);

@@ -9,7 +9,12 @@ import type { AddressInfo } from "node:net";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { GITHUB_API_VERSION, GitHubRepo, missingPermissions } from "../src/github.js";
+import {
+  GITHUB_API_VERSION,
+  GitHubRepo,
+  apiVersionFor,
+  missingPermissions,
+} from "../src/github.js";
 import { Serial, SerialTimeout } from "../src/serial.js";
 
 const servers: { close: () => void }[] = [];
@@ -125,7 +130,7 @@ async function recordingApi(permissions: Record<string, string>) {
   return { url: `http://127.0.0.1:${port}`, seen };
 }
 
-function appRepo(url: string): GitHubRepo {
+function appRepo(url: string, apiVersion = GITHUB_API_VERSION): GitHubRepo {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   return new GitHubRepo("o/r", {
     auth: {
@@ -134,10 +139,18 @@ function appRepo(url: string): GitHubRepo {
       privateKey: privateKey.export({ type: "pkcs1", format: "pem" }).toString(),
     },
     baseUrl: url,
+    apiVersion,
   });
 }
 
 describe("the App path", () => {
+  it("asks github.com for the current version, and a server elsewhere only when told", () => {
+    expect(apiVersionFor(undefined)).toBe(GITHUB_API_VERSION);
+    expect(apiVersionFor("https://api.github.com")).toBe(GITHUB_API_VERSION);
+    expect(apiVersionFor("https://ghe.example/api/v3")).toBeUndefined();
+    expect(apiVersionFor("https://ghe.example/api/v3", "2022-11-28")).toBe("2022-11-28");
+  });
+
   it("asks for the current API version on every request, the close included", async () => {
     const api = await recordingApi({ issues: "write", metadata: "read" });
     const github = appRepo(api.url);

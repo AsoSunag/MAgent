@@ -216,6 +216,7 @@ describe("config", () => {
       [{ GITHUB_APP_ID: undefined }, [], "GITHUB_TOKEN or GITHUB_APP_ID"],
       [{ BOARD_PUBLIC_URL: "board.example" }, [], "BOARD_PUBLIC_URL is not a URL"],
       [{ BOARD_PUBLIC_URL: "ftp://board.example" }, [], "http or https"],
+      [{ GITHUB_API_VERSION: "latest" }, [], "GITHUB_API_VERSION must be a date"],
     ] as const) {
       expect(() => loadConfig({ ...env, ...patch }, argv, "/work")).toThrow(ConfigError);
       expect(() => loadConfig({ ...env, ...patch }, argv, "/work")).toThrow(message);
@@ -261,11 +262,15 @@ describe("write-back", () => {
       "http://board.localhost",
       "http://[::1]:7700",
       "http://0.0.0.0:7700",
+      "http://[::ffff:127.0.0.1]:7700",
     ]) {
       expect(isLoopback(base), base).toBe(true);
       expect(taskLink(base, "01J"), base).toBeUndefined();
     }
     expect(isLoopback("https://127.0.0.1.example.com")).toBe(false);
+    expect(isLoopback("http://[::ffff:10.0.0.1]")).toBe(false);
+    // Not a valid address: the URL parser refuses it, so no link is made from it either way.
+    expect(isLoopback("http://127.999.0.1")).toBe(false);
     expect(taskLink("https://board.example/magent/", "01J")).toBe(
       "https://board.example/magent/tasks/01J",
     );

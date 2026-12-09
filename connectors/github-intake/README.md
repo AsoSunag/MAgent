@@ -69,7 +69,7 @@ Every action is safe to repeat: the create's idempotency key, an update or cance
 | Expires | no; the key is revoked on the App's page | at the date set on the token |
 | Settings | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_FILE` | `GITHUB_TOKEN` |
 
-Set one of the two, never both. Every request asks for REST API version `2026-03-10` (`X-GitHub-Api-Version`), so GitHub's sunset of the 2022-11-28 default on 10 March 2028 does not touch the connector.
+Set one of the two, never both. On github.com every request asks for REST API version `2026-03-10` (`X-GitHub-Api-Version`), so GitHub's sunset of the 2022-11-28 default on 10 March 2028 does not touch the connector. A GitHub Enterprise Server keeps its own default unless `GITHUB_API_VERSION` says otherwise.
 
 ## Setting it up
 
@@ -115,6 +115,7 @@ Set one of the two, never both. Every request asks for REST API version `2026-03
 | `GITHUB_INSTALLATION_ID` | default: looked up from the repository |
 | `GITHUB_BOT_LOGIN` | the App's account, default `<app slug>[bot]`, from `GET /app`; not with a token |
 | `GITHUB_API_URL` | default `https://api.github.com` |
+| `GITHUB_API_VERSION` | the REST API version every request asks for: default `2026-03-10` on github.com; with another `GITHUB_API_URL` (GitHub Enterprise Server, which refuses a version it does not know) none is sent unless this is set |
 | `INTAKE_STATE` | the poll cursor's file, default `.github-intake-state.json` |
 | `WEBHOOK_PORT`, `WEBHOOK_HOST` | serve the webhook on this port and address (default `127.0.0.1`); no port, no webhook |
 | `WEBHOOK_SECRET` or `WEBHOOK_SECRET_FILE` | the webhook's secret, at least 16 characters (required with a port) |

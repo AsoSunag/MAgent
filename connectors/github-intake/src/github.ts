@@ -97,6 +97,8 @@ export interface GitHubOptions {
   auth: GitHubAuth;
   /** Such as `https://api.github.com`. */
   baseUrl?: string;
+  /** The `X-GitHub-Api-Version` to send; default `apiVersionFor(baseUrl)`. */
+  apiVersion?: string;
 }
 
 /**
@@ -107,6 +109,22 @@ export interface GitHubOptions {
  * `assignee`, and the issues list still marks pull requests.
  */
 export const GITHUB_API_VERSION = "2026-03-10";
+
+/**
+ * The API version to ask for: the one given (GITHUB_API_VERSION), else
+ * `GITHUB_API_VERSION` on github.com, else none. A GitHub Enterprise Server
+ * answers a version it does not know with 400, so there the server's own
+ * default stands unless one is set.
+ */
+export function apiVersionFor(baseUrl: string | undefined, given?: string): string | undefined {
+  if (given !== undefined) return given;
+  if (baseUrl === undefined) return GITHUB_API_VERSION;
+  try {
+    return new URL(baseUrl).hostname === "api.github.com" ? GITHUB_API_VERSION : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** One repository's issues, read and written through the REST API. */
 export class GitHubRepo implements IssueSource, IssueWriter {
@@ -348,11 +366,13 @@ export class GitHubRepo implements IssueSource, IssueWriter {
 
   /**
    * What every client shares: the API URL, and requests that carry the
-   * turn's signal and ask for `GITHUB_API_VERSION`. The App's own requests
+   * turn's signal and ask for the API version (`apiVersionFor`). The App's own requests
    * (its JWT reads and installation tokens) go through the same fetch.
    */
   private base(): { baseUrl?: string; request: { fetch: typeof fetch } } {
-    const request = { fetch: versionedFetch(turnFetch()) };
+    const version = apiVersionFor(this.options.baseUrl, this.options.apiVersion);
+    const fetch = turnFetch();
+    const request = { fetch: version === undefined ? fetch : versionedFetch(fetch, version) };
     return this.options.baseUrl === undefined
       ? { request }
       : { baseUrl: this.options.baseUrl, request };
@@ -360,10 +380,10 @@ export class GitHubRepo implements IssueSource, IssueWriter {
 }
 
 /** `fetch` with the `X-GitHub-Api-Version` header set on every request. */
-export function versionedFetch(base: typeof fetch): typeof fetch {
+export function versionedFetch(base: typeof fetch, version: string): typeof fetch {
   return (input, init) => {
     const headers = new Headers(init?.headers);
-    headers.set("x-github-api-version", GITHUB_API_VERSION);
+    headers.set("x-github-api-version", version);
     return base(input, { ...init, headers });
   };
 }
