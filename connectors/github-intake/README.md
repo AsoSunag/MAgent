@@ -107,7 +107,7 @@ Set one of the two, never both. On github.com every request asks for REST API ve
 | Variable | |
 |---|---|
 | `BOARD_URL`, `BOARD_TOKEN` | the board, and the connector's token (required) |
-| `BOARD_PUBLIC_URL` | the base of task links in status comments; unset, or a loopback address, the comments carry the task id and no link |
+| `BOARD_PUBLIC_URL` | the base of task links in status comments, http(s) with no user name, password, query or fragment; unset, or a loopback address, the comments carry the task id and no link |
 | `GITHUB_REPO` | `owner/repo` (required) |
 | `GITHUB_TOKEN` | a fine-grained token for the repository; or the App's settings below, not both |
 | `GITHUB_APP_ID` | the App's id |

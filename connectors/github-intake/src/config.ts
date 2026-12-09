@@ -124,6 +124,14 @@ export function loadConfig(
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       throw new ConfigError(`BOARD_PUBLIC_URL must be http or https, got ${publicUrl}`);
     }
+    // It is printed on public issues: no credentials, and only a base that
+    // `/tasks/<id>` can follow.
+    if (parsed.username !== "" || parsed.password !== "") {
+      throw new ConfigError("BOARD_PUBLIC_URL must not carry a user name or password");
+    }
+    if (parsed.search !== "" || parsed.hash !== "") {
+      throw new ConfigError("BOARD_PUBLIC_URL must not have a query or a fragment");
+    }
     config.boardPublicUrl = publicUrl;
   }
   let port = env.WEBHOOK_PORT?.trim()

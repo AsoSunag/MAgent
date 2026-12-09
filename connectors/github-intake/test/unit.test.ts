@@ -216,6 +216,9 @@ describe("config", () => {
       [{ GITHUB_APP_ID: undefined }, [], "GITHUB_TOKEN or GITHUB_APP_ID"],
       [{ BOARD_PUBLIC_URL: "board.example" }, [], "BOARD_PUBLIC_URL is not a URL"],
       [{ BOARD_PUBLIC_URL: "ftp://board.example" }, [], "http or https"],
+      [{ BOARD_PUBLIC_URL: "https://me:pw@board.example" }, [], "user name or password"],
+      [{ BOARD_PUBLIC_URL: "https://board.example/?x" }, [], "query or a fragment"],
+      [{ BOARD_PUBLIC_URL: "https://board.example/#top" }, [], "query or a fragment"],
       [{ GITHUB_API_VERSION: "latest" }, [], "GITHUB_API_VERSION must be a date"],
     ] as const) {
       expect(() => loadConfig({ ...env, ...patch }, argv, "/work")).toThrow(ConfigError);
