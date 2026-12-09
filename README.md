@@ -1,171 +1,228 @@
 ﻿# MAgent
 
-A human-in-the-loop multi-agent backbone.
+A task board where AI agents, people working with an agent and people on their own are interchangeable workers.
+Rules enforced in code decide who may take which task and whose result needs a person's approval.
+Each task type earns its autonomy step by step, on measured approval and rework rates, and a person signs off each step.
 
-The current architecture and README plan live in this design doc: [Human-in-the-loop multi-agent backbone: architecture and README plan](https://claude.ai/artifact/FyTqF4MW9bt9i5gffurdjr).
+![A release-notes run: agents summarise and draft, a person approves the draft and signs off, and the GitHub issue's status comment turns to done](docs/demo.gif)
+
+## Why
+
+Agents that do real work in an organisation need people: to hand them work, to check what they produce, and to stay accountable for it. Trust has to be earned per kind of task, with evidence, not granted to "the agent" all at once. And when something goes wrong, someone has to be able to see who did what, with which version of which model, and who approved it.
+
+MAgent is the coordination layer for that: tasks, claims, policies, approvals and an audit trail. It is not an agent framework (no prompt chaining, no agents talking to each other) and not a workflow engine; it can sit under either. Bring your own worker: an agent on the Claude Agent SDK, any other runtime, a script or a person at the command line.
+
+## Concepts
+
+- **Task**: a unit of work with a type, inputs, deps on other tasks and a result, created and changed only through the board's API.
+- **Worker**: anything that claims tasks, registered by an admin: an agent, a person, a person with an assistant, or a connector.
+- **Lease**: a claim that expires unless the worker keeps sending heartbeats, so a crashed agent never blocks work.
+- **Autonomy ladder**: each task type sits on a rung from L0 (a person does it) to L4 (applied without review).
+- **Approval gate**: the code that applies results. Only people approve, and never their own work.
+
+[docs/concepts.md](docs/concepts.md) has the full definitions, the task lifecycle and the ladder.
 
 ## Quickstart
 
-With Docker and git, and no API key (the workers use fake models unless `.env` holds an `ANTHROPIC_API_KEY`), one release-notes run from a clean clone, with you approving each result:
+With Docker and git, and no API key (the workers use fake models unless `.env` holds an `ANTHROPIC_API_KEY`), one release-notes run from a clean clone, with you approving each result. The commands are the same in Windows PowerShell 5.1 and in sh:
 
 ```sh
 git clone https://github.com/AsoSunag/MAgent.git
 cd MAgent
-docker compose up -d --wait
-docker compose run --rm demo
+docker compose up -d --wait        # the board, with its database in a volume
+docker compose run --rm demo       # one release-notes run; you approve each review
 ```
 
-The commands are the same in Windows PowerShell 5.1. [docs/quickstart.md](docs/quickstart.md) has the details: real models, other ranges, the admin token and cleaning up.
+CI runs these steps from a clean checkout on every push and fails past 5 minutes. [docs/quickstart.md](docs/quickstart.md) covers real models, other ranges, the admin token and cleaning up.
+
+## Demo walkthrough
+
+The demo is a release-notes pipeline over a range of this repository's history. One run climbs every rung of the ladder:
+
+| Step | Task type | Rung | Who | What happens to the result |
+|---|---|---|---|---|
+| Plan the run | `release-notes.run` | L4 | the planner (code) | Applied on submit: the board creates the whole tree of children |
+| Summarise each merged PR | `summarise-pr` | L4 | an agent (`claude-haiku-5-5`) | Applied on submit |
+| Draft the notes in French | `release-notes.draft` | L2 | an agent (`claude-opus-5-5`, read-only tools) | Waits for a person to approve or reject |
+| Translate them | `translate` | L3 | an agent (`claude-opus-5-5`) | Applied on submit, except a sample: the first result, then one in five, waits for a person |
+| Sign off | `sign-off` | L0 | a person | Ship or hold; the GitHub issue closes on ship |
+
+A run starts from a labelled GitHub issue (`task:release-notes`) or from the command line. The planner lists the PRs merged in the range and returns a plan; the approval gate checks it against the run's policy and creates every child in one transaction, each blocked until its deps are done:
+
+```text
+done               release-notes.run    Release notes for v0.0.1..v0.0.2
+done               summarise-pr         Summarise #30: Leave Claude review findings to the reviewer agent
+done               summarise-pr         Summarise #31: Reviewer agent: one run per review round, no cancelled runs
+awaiting_approval  release-notes.draft  Draft the release notes for v0.0.1..v0.0.2 in French
+blocked            translate            Translate the v0.0.1..v0.0.2 notes into English
+blocked            sign-off             Sign off the v0.0.1..v0.0.2 release notes
+```
+
+The summaries are applied as they arrive (L4). The drafter's claim carries them as `dep_results`, and its draft stops in `awaiting_approval` (L2). The demo shows it and asks: approve, or reject with feedback, which sends the task back to the queue with the feedback on it for the next attempt. Once the draft is approved, the translation unblocks; it is the type's first result, so it is sampled for review (L3). Then the sign-off is queued for a person (L0), who claims it, submits `ship` or `hold`, and the admin token approves it. When the intake started the run, the issue's status comment follows each step and the issue closes on ship.
+
+At the end the demo prints `board metrics`, counted from the event log per task type and per worker version. From the first live run, with real models, on this repository's history:
+
+<!-- metrics:begin -->
+```text
+TYPE / VERSION                     SUBMITTED  APPLIED  APPROVED  REJECTED  REWORKED  APPROVAL  REWORK
+release-notes.draft                        1        0         1         0         0      100%      0%
+  0.2.0+claude-opus-5-5.c85f79d0           1        0         1         0         0      100%      0%
+release-notes.run                          1        1         0         0         0         -      0%
+  0.2.0                                    1        1         0         0         0         -      0%
+sign-off                                   1        0         1         0         0      100%      0%
+  0.1.0                                    1        0         1         0         0      100%      0%
+summarise-pr                               7        7         0         0         0         -      0%
+  0.2.0+claude-haiku-5-5.e0f78a61          7        7         0         0         0         -      0%
+translate                                  1        0         1         0         0      100%      0%
+  0.2.0+claude-opus-5-5.831ccf58           1        0         1         0         0      100%      0%
+```
+<!-- metrics:end -->
+
+The approval rate counts only results a person reviewed; the rework rate is the share of results submitted again after a rejection. A version is the worker's package version, its model and a hash of its prompt, so a new prompt starts with no record of its own. These numbers come from very few runs: they show what is measured, not that any type has earned a promotion.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Sources
+        CLI["board CLI<br/>(people)"]
+        GH["GitHub intake<br/>(connector)"]
+    end
+    subgraph Workers
+        A["Agents<br/>(Claude Agent SDK)"]
+        H["People<br/>(CLI inbox)"]
+    end
+    subgraph Board["board serve (Rust)"]
+        API["HTTP API"] --> POL["Policy layer<br/>(YAML per task type)"]
+        POL --> SM["State machine<br/>and approval gate"]
+        SM --> LOG[("Event log<br/>(append-only, SQLite)")]
+        LOG --> PROJ[("Tasks and workers<br/>(projections)")]
+        SW["Lease sweeper"] --> SM
+    end
+    CLI -->|create, approve, reject| API
+    GH -->|create, update, cancel, comment| API
+    A -->|claim, heartbeat, submit| API
+    H -->|claim, submit, approve| API
+    GH -.->|status comment, label| Issues["GitHub issues"]
+```
+
+Workers never write to the board directly: every command goes through the HTTP API and the policy layer, and the approval gate is the only thing that applies a result. Every change, refusals included, is an event in an append-only log; the tasks and workers tables are projections that `board replay` rebuilds exactly. The core is a Rust workspace (`crates/`): pure types and the state machine in `magent-core`, policies in `magent-policy`, the SQLite event store in `magent-store`, the HTTP server in `magent-server` and the `board` binary in `magent-cli`. The reference worker (`workers/release-notes-agent`) and the GitHub intake (`connectors/github-intake`) are TypeScript, and reach the board only over HTTP.
+
+## Design decisions
+
+1. A shared task board, not agents talking to each other.
+2. Policy in code, not in prompts: a model cannot give itself autonomy or approve its own work.
+3. Leases, not locks: a crashed or stuck worker loses its claim on its own.
+4. One API for humans and agents, so work moves between them without a rewrite.
+5. Autonomy is earned per task type, on measured rates, and a person signs off each promotion.
+6. The event log is the source of truth: audit, replay and metrics come from it.
+7. Least privilege per claim: scoped tokens, and only the tools a task needs.
+8. Workers are runtime-agnostic: plain HTTP and JSON.
+9. A Rust core for the invariants, a TypeScript worker where the Agent SDK is.
+10. Personal agent sessions are part of the task record, with consent, redaction and retention.
+11. One write path for tasks: a GitHub label can do nothing a person at the CLI could not.
+
+[docs/design-decisions.md](docs/design-decisions.md) gives each one with what it rules out, where the code enforces it and the tests that prove it, including the GDPR and works-council points for transcripts.
+
+## Writing a worker
+
+A worker is anything that speaks the board's HTTP API with its own token. An admin registers it and gets the token once:
+
+```sh
+board worker register --id my-agent --kind agent --owner alice --can summarise-pr
+```
+
+An agent loops: claim the next task of its type, heartbeat while it works, submit the result. In TypeScript, with nothing but `fetch`:
+
+```ts
+const board = process.env.BOARD_URL!; // such as http://127.0.0.1:7700
+const headers = { Authorization: `Bearer ${process.env.BOARD_TOKEN}`, "Content-Type": "application/json" };
+const post = (path: string, body: unknown = {}) =>
+  fetch(`${board}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+
+for (;;) {
+  const claim = await post("/tasks/claim", { task_type: "summarise-pr", version: "0.1.0" });
+  if (claim.status === 204) { await new Promise((r) => setTimeout(r, 5000)); continue; } // nothing queued
+  const { task, lease } = await claim.json(); // plus dep_results when the task has deps
+  await post(`/leases/${lease.id}/heartbeat`); // starts the task; repeat well within the lease
+  const summary = `PR #${task.inputs.pr}: ${task.inputs.title ?? "no title"}`; // the real work goes here
+  await post(`/leases/${lease.id}/submit`, { result: { summary } }); // checked against the type's output_schema
+}
+```
+
+A 410 on a heartbeat means the task was cancelled: stop the work. If the worker dies, its lease expires and the task returns to the queue. [workers/release-notes-agent](workers/release-notes-agent) is the full reference worker on the Claude Agent SDK.
+
+A person is a worker too, with a `human` record, and works from the CLI:
+
+```sh
+board worker register --id alice --kind human --owner alice --can sign-off   # with the admin token
+export BOARD_TOKEN=<alice's token>
+board inbox                                  # tasks alice may claim, results she may review
+board claim <task> --hold                    # heartbeats until Ctrl-C
+board submit <lease> --result '{"decision": "ship"}'
+board approve <task>                         # or: board reject <task> --feedback "..."
+```
+
+## Defining a task type
+
+One YAML file per type in `policies/`, named after it. The board checks every file at startup and refuses to start on an unknown key, a bad value or a schema that does not compile. `policies/release-notes.draft.yaml`, trimmed:
+
+```yaml
+type: release-notes.draft
+autonomy: L2                  # L0 to L2 wait for a person; L3 applies all but a sample; L4 applies on submit
+create:
+  kinds: [human, pipeline, connector]
+claim:
+  kinds: [agent]
+  workers: [release-notes-agent]   # and the worker must list the type in its capabilities
+approve:
+  kinds: [human]              # only people approve: an agent, pipeline or connector here stops startup
+lease_seconds: 300
+transcripts:
+  retain_days: 90
+input_schema:                 # JSON Schema, checked on every create and update
+  type: object
+  required: [range]
+  properties:
+    range: { type: string, pattern: '^v[0-9.]+\.\.v[0-9.]+$' }
+    language: { type: string, pattern: '^[a-z]{2}$' }
+output_schema:                # checked on submit
+  type: object
+  required: [markdown]
+```
+
+Moving the type up the ladder is a one-line change to `autonomy`, made by a person when `board metrics` justifies it. An `intake` block (`intake: { github: { label: "task:release-notes" } }`) lets labelled issues create the type, and a `spawn` block makes it a pipeline whose result is a plan of child tasks.
+
+## Security model
+
+- **Least privilege.** The board stores only SHA-256 hashes of tokens, each bound to one worker or to the admin role. A worker token acts only as its worker; a connector token may create, update, cancel and comment, never claim or approve; only the admin registers workers. Agents cannot register themselves or widen their capabilities. The reference drafter has read-only tools only, and in Docker Compose it sees the clone's git history read-only, with neither `.env` nor `.git/config` in reach.
+- **Approval gate.** Results are applied by deterministic code, never by a model. Only people approve, never their own result (except with the admin token, so one person can run a board), and a refused command changes nothing.
+- **Audit log.** Every claim, result, approval, rejection, token rotation and refused command is an event in a log the database refuses to update or delete, with the worker version that produced each result.
+- **Untrusted input.** An issue's text reaches a worker as data in its inputs; it can never set a task's type, autonomy or policy. Webhooks are verified before they are parsed.
+- **Transcripts.** Redacted on the person's machine before upload, attached only when the person confirms, kept for a set number of days and readable only by the people the policy names.
+
+## Status and roadmap
+
+MAgent v1 is a working, tested single-node system, not a hosted product. Be aware of what it does not do yet:
+
+- **One board, on SQLite.** No Postgres, no replication, no distributed scheduling.
+- **No web UI.** The CLI is the inbox, and GitHub issues are the web page people use to create tasks. A read-only web board is the first item after v1.
+- **Simple tokens.** No SSO, OAuth or fine-grained roles beyond admin, worker and connector.
+- **One tracker.** GitHub Issues only; GitLab and then Jira follow the same adapter interface.
+- **Little live data.** The metrics above come from a handful of live runs with real models. They show the mechanism; no task type has the record to earn a promotion yet.
+- **Policy changes are not events.** They are tracked in git, and the board must be restarted to read them.
+- **Tools per claim.** Tool limits live in the reference worker; policies do not declare them yet.
+
+After v1: the read-only web board, the GitLab adapter, policy changes in the event log, and `classify-task`, a model that proposes a task's type, itself on the ladder at L2, once there is labelled history to evaluate it against.
+
+## Related
+
+[ReviewerAgent](https://github.com/AsoSunag/ReviewerAgent) applies the same principles to pull request reviews, and reviews this repository's pull requests: the model proposes a fix, and a person applies it with `/agent apply`.
 
 ## Development
 
-The core is a Rust workspace (`crates/`), MIT licensed. With stable Rust installed:
+[docs/development.md](docs/development.md) covers building and testing the Rust workspace and the TypeScript packages, running the board by hand, the full HTTP API and CLI, pipelines, metrics, the demo scripts on PowerShell 5.1 and sh, session transcripts, the reference worker and the GitHub intake.
 
-```sh
-cargo build --workspace
-cargo test --workspace
-```
+## License
 
-`scripts/ci.sh` (or `scripts/ci.ps1` on Windows) runs the same checks as `.github/workflows/ci.yml`: `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test`, then `tsc --noEmit`, `eslint` and `vitest` (Node 22 or later) for each TypeScript package: the worker in `workers/release-notes-agent` and the GitHub intake in `connectors/github-intake`. Event JSON is frozen in insta snapshots under `crates/magent-core/tests/snapshots`; after an intended format change, rerun the tests with `INSTA_UPDATE=always` and review the snapshot diff.
-
-Task types are defined by policy files in `policies/`, one YAML file per type, named after it (`policies/release-notes.draft.yaml` holds `type: release-notes.draft`). Each says who may create and claim the type, its lease length, its autonomy level and the JSON Schemas for its inputs and results. They are checked at startup: an unknown key, a bad value or a schema that does not compile stops the server with the file name and the reason. Workers are registered in the event log: each worker has its own stream (`worker_registered`, `worker_capabilities_changed`, `worker_disabled`, `worker_enabled`, `worker_version_changed`, `worker_token_rotated`) and the `workers` table is its projection, rebuilt by `board replay` with the tasks. A worker is an `agent`, a `human`, a `copilot` (a person working with an assistant) or a `connector`. A type's `claim.kinds` may name agents and humans: a person claims through a worker record of kind `human` (or `copilot`), held to the same check as an agent, so a claim needs the worker listed in the type's `claim.workers` and the type listed in the worker's `capabilities`. A task is updated or cancelled only by the actor that created it (the same person through any of their worker records, or the same agent at any version) or by the admin; the type's `create` rule decides only who may create. Cancelling a claimed or in-progress task ends its claim: `task_cancelled` names the lease and the lease is deleted in the same transaction. A type's `approve` block (`kinds: [human]`, optionally `workers: [...]`; left out, any person) says who reviews a result that awaits approval. Only humans approve: `agent`, `pipeline` or `connector` in `approve.kinds` stops startup, and a person acting through a `copilot` worker is refused. Whoever submitted a result can never approve or reject it, a person included, whichever of their worker records they use. Workers are registered with the admin token, through the registry routes or `board worker`; no file is read at startup.
-
-The HTTP API (`magent_server::router`) serves the task commands and reads: `POST /tasks` (create; 201, or 200 with the existing task when the `idempotency_key` was used before), `GET /tasks` (filter with `?state=` and `?type=`), `GET /tasks/{id}`, `PATCH /tasks/{id}` (update, with `expected_version`), `POST /tasks/{id}/cancel` (also on a claimed task: the claim ends with it; an optional `expected_version` refuses the cancel with 409 if the task changed since it was read, as an update does, and without one the cancel applies to the task as it is), `POST /tasks/{id}/comments`, `GET /tasks/{id}/events`, `GET /policies` (each task type's `autonomy`, `intake` block and `input_schema`, for any valid token; who may create, claim or approve is not shown), `GET /inbox` (what the token's holder may do next: the queued tasks its worker may claim, as `claim`, and the results it may review, as `review`, newest first, by the same checks the commands would meet), and the approval gate: `POST /tasks/{id}/approve` (no body; `result_approved`, the task is `done`) and `POST /tasks/{id}/reject` (with `{"feedback": "..."}`, which must not be blank; `result_rejected`, the task goes back to `queued` with the feedback on it). Both record the version of the worker whose result it was. A task awaiting approval shows its `submission` (who submitted, through which worker, at which version), and a rejected one its latest `feedback`. Every request needs `Authorization: Bearer <token>`. The board stores only a SHA-256 hash of each token, bound either to a worker or to the admin role, and the worker record decides who the token acts as: an agent as itself, a human or copilot as its owner (with the worker attached), a connector under its id. A token's scope is checked first: admin may do anything, a worker token any task command as its actor, a connector token only create, update, cancel and comment (never approve or reject), and only the admin may use the registry. The registry routes are `POST /workers` (register; 201 with the worker's `token`, shown once), `GET /workers`, `GET /workers/{id}` (the worker and its events), and `POST /workers/{id}/disable` (revokes its tokens and, in the same transaction, releases every lease it holds: each task gets `lease_released` by the system with reason `worker_disabled` and goes back to the queue), `/enable` (no token comes back: rotate one), `/capabilities` (task types the board knows) and `/rotate-token` (a new token, revoking the old). Errors are `{"error": {"rule", "reason", "event"}}` with 400 (malformed request or invalid inputs), 401 (no token, or one the board never issued or has revoked), 403 (the token's scope, rule `policy.scope`; someone other than the creator or the admin changing a task, `policy.not_creator`; a submitter reviewing its own result, `policy.self_approval`; or the policy refuses the actor), 404 (unknown task or worker), 409 (stale `expected_version` on an update or a cancel, or a state such as claimed that forbids the command) or 410 (a heartbeat, release or submit on a lease whose task was cancelled, rule `lease_cancelled`); `event` names the `command_rejected` event a refused command wrote.
-
-The lease routes let an agent (or a person, through a `human` worker record) take a task: `POST /tasks/claim` (the next queued task of a `task_type`, highest priority first; 201, or 204 when none is queued) and `POST /tasks/{id}/claim` answer with the `lease`; then `POST /leases/{id}/heartbeat` (the first one starts the task), `/release` (back to the queue) and `/submit` (with the `result`, checked against the type's `output_schema`; L0 to L2 then wait in `awaiting_approval`; L4 is applied at once (`result_applied`, then `done`), and so is L3 except a deterministic sample, the type's first result and then one in every `review.sample_every` (default 5), which waits for a person like L2). A claim and a heartbeat may carry the worker's `version`: one that differs from the registry's writes `worker_version_changed` first, and `task_claimed` and `result_submitted` record the version the worker runs. A lease that gets no heartbeat for `lease_seconds` expires: the server's sweeper writes `lease_expired` and puts the task back in the queue.
-
-## Running the board
-
-The `board` binary (crate `magent-cli`) runs the server and is a client of its HTTP API. Build it with `cargo build -p magent-cli` (it lands in `target/debug/board`) or install it with `cargo install --path crates/magent-cli`. From the repo root:
-
-```sh
-cargo run -p magent-cli -- serve        # http://127.0.0.1:7700, database board.sqlite
-```
-
-`board serve` reads `policies/` by default (see `board serve --help` to change it, the address or the sweep interval) and stops with the file name and the reason if a policy is broken. The first start on a database prints an admin token (`board: admin token (shown once, keep it safe): mgt_...`) on stderr; it is never shown again, and later starts print none. With `--admin-token-file PATH` it writes the token to that file instead, readable by its owner only, and prints none (Docker Compose uses this); a later start leaves the file as it is. `GET /health` is the one route that needs no token, and `board health --url URL` exits 0 if a board answers there. In another shell, the client commands take the URL and token from `--url`/`--token` or from `BOARD_URL`/`BOARD_TOKEN`. Register the workers with the admin token first; each `register` prints the worker's token once:
-
-```sh
-export BOARD_TOKEN=<admin token>
-board worker register --id release-notes-agent --kind agent --owner gautier --can release-notes.draft
-board worker register --id gautier --kind human --owner gautier    # a person at the CLI
-board worker list
-board worker show release-notes-agent
-board worker can release-notes-agent release-notes.draft            # replace its capabilities
-board worker rotate-token release-notes-agent                        # new token, old one revoked
-board worker disable release-notes-agent --reason "retired"         # also releases its claims
-
-export BOARD_TOKEN=<gautier's token>
-board task create --type release-notes.draft --input range=v1.2..v1.3
-board task list --state queued
-board task update <task> --priority 5            # --expected-version defaults to the version just read
-board task comment <task> "ship it"
-board task events <task>
-board task tree <run>                            # a pipeline run and every task below it, with states
-
-export BOARD_TOKEN=<release-notes-agent's token>
-board claim --type release-notes.draft           # prints the lease; add --hold to heartbeat until Ctrl-C
-board heartbeat <lease> --worker-version 0.2.0   # reports the version the worker runs
-board submit <lease> --result '{"markdown": "# v1.3"}'   # or --file result.json
-
-export BOARD_TOKEN=<gautier's token>
-board inbox                                       # tasks to claim, results to review
-board task show <task>                            # who submitted, and the latest feedback
-board reject <task> --feedback "Group the fixes by component"   # back to the queue
-board approve <task>                              # done
-```
-
-A person whose worker record may claim the type works a task the same way an agent does: `board claim <task> --hold`, then `board submit <lease> --file result.json`. Nobody can approve or reject a result they submitted, except with the admin token: an admin may approve their own work, so one person can run the board and sign off.
-
-`--input key=value` sets a string input and `--input-json key=<json>` any other; on update they are merged into the task's current inputs. Every client command takes `--json` to print the API's answer as one JSON line instead of a summary. A refused command exits with code 1 and prints the status, the rule and the `command_rejected` event that recorded it. `board replay --check --db board.sqlite` compares the tasks and workers tables with the fold of the event log and exits 1 if they differ; `board replay --rebuild` folds them again. Both are safe while the server runs.
-
-The end-to-end tests (`crates/magent-cli/tests/e2e.rs`) start a real `board serve` on a temp database and drive it with the CLI and raw HTTP, including a worker killed mid-task whose lease expires and whose task returns to the queue.
-
-## Pipelines
-
-A task type with a `spawn` block is a pipeline (week 3, D9): its result is a plan, a list of children with a `step` name, a `type`, a `title`, `inputs` and the steps it waits on (`deps`). Where the run's result takes effect (approved at L0 to L2, applied on submit at L3 and L4), the board checks the plan against `spawn` (the types it may name, `max_children`, `max_depth`, deps that name known steps, no cycles) and writes every child in one transaction, each keyed `<run id>:<step>`, or none and refuses the result with the reason. A retried run finds its children by those keys and creates nothing twice. A child whose deps are not all done waits `blocked`; when its last dep is done, the same transaction writes `task_unblocked` and the child joins the queue. A cancelled dep leaves its dependants blocked, and cancelling a run cancels its open children; a cancel is final. A claim of a child carries `dep_results`, each dep's step name and result, so a worker reads what came before it without new routes. `board task tree <run>` shows a run and everything below it.
-
-`release-notes.run` is the demo pipeline: the planner (L4) asks for one `summarise-pr` per merged PR (L4), a `release-notes.draft` in French that waits on every summary (L2), one `translate` per language that waits on the draft (L3: the type's first result and then one in every five wait for a person, the rest apply on submit), and a `sign-off` by a person (L0).
-
-## Ladder metrics
-
-`board metrics --db board.sqlite` reads the event log and prints, per task type and per worker version within it, the results submitted, applied without review (`result_applied`, L3 and L4), approved and rejected by a person, and reworked (submitted again after a rejection), with two rates:
-
-- **approval rate**: approved over approved plus rejected, so only the results a person reviewed count; `-` until one is.
-- **rework rate**: reworked over submitted.
-
-For example, after a draft was rejected once and a new drafter version shipped:
-
-```text
-TYPE / VERSION                        SUBMITTED  APPLIED  APPROVED  REJECTED  REWORKED  APPROVAL  REWORK
-release-notes.draft                           3        0         2         1         1       67%     33%
-  0.2.0+claude-opus-5-5.c85f79d0              2        0         1         1         1       50%     50%
-  0.3.0+claude-opus-5-5.0f3a91b2              1        0         1         0         0      100%      0%
-summarise-pr                                  7        7         0         0         0         -      0%
-  0.2.0+claude-haiku-5-5.5e1c07aa             7        7         0         0         0         -      0%
-```
-
-A result counts under the version of the worker that produced it, which `result_submitted`, `result_applied`, `result_approved` and `result_rejected` each record; week 1 events have none and count as `unknown`. `--type` keeps one task type and `--json` prints `{"by_type": [...], "by_version": [...]}`. Like `board replay`, it opens the database directly (which applies pending migrations, as any open does) and writes nothing, so it runs beside the server, and since it reads only the log a rebuilt projection gives the same numbers (`metrics_per_type_and_version` in `crates/magent-cli/tests/metrics.rs` checks both).
-
-## The demo
-
-`scripts/demo.sh` (or `scripts\demo.ps1` in Windows PowerShell) runs one release-notes run end to end on a board you started. It registers a worker for each role (or rotates its token if it exists), starts the four worker roles and, with `--intake-env FILE` (`-IntakeEnv`), the GitHub intake with the settings in that file, then waits for a run: from a labelled issue, or created at once with `--range v0.2..v0.3` (`-Range`). It prints the run's tree as it moves, shows each result that waits for a person and asks to approve or reject it, asks for the sign-off (ship or hold) and does it with the person's token, and ends with `board metrics`. The env file holds one `KEY=value` per line, no `export`, with any value that has spaces, `$` or `\` in single quotes, so both scripts read it alike (`demo.sh` sources it, `demo.ps1` parses it); the intake itself reads only its environment. The admin token comes from `BOARD_ADMIN_TOKEN` or a hidden prompt; the workers' tokens and logs go to `.magent/demo/`, which git ignores. Each start appends to the logs after a dated `--- start ---` or `--- restart ---` line, so a restarted script keeps the first attempt's log. Every result and tree the scripts print goes through `board redact` first, which reads stdin and writes it back with the transcript redaction's rules applied (`--summary` adds the counts on stderr). Ctrl-C stops the workers.
-
-```sh
-cargo build --release -p magent-cli
-(cd workers/release-notes-agent && npm ci && npm run build)
-(cd connectors/github-intake && npm ci && npm run build)
-target/release/board serve                 # in its own terminal; note the admin token
-git tag v0.2 <commit> && git tag v0.3 <commit>   # the range the notes cover
-scripts/demo.sh --range v0.2..v0.3         # or --intake-env ~/.magent/github-intake.env and label an issue
-```
-
-In Windows PowerShell 5.1, where the execution policy blocks `npm.ps1`, call `npm.cmd`, and run the script with the policy bypassed for that one process:
-
-```powershell
-cargo build --release -p magent-cli
-cd workers\release-notes-agent; npm.cmd ci; npm.cmd run build; cd ..\..
-cd connectors\github-intake; npm.cmd ci; npm.cmd run build; cd ..\..
-target\release\board.exe serve            # in its own window; note the admin token
-git tag v0.2 <commit>; git tag v0.3 <commit>
-powershell.exe -ExecutionPolicy Bypass -File scripts\demo.ps1 -Range v0.2..v0.3
-```
-
-The workers use real models (the summaries with `claude-haiku-5-5`, the draft and the translation with `claude-opus-5-5`), so they need `ANTHROPIC_API_KEY` or a signed-in Claude Code, and a run costs money. With `MAGENT_FAKE_MODELS=1` every role answers with the fakes of `demo_run_reaches_done_with_fakes` instead: no key, no cost, and each result is versioned `<version>+fake`, so `board metrics` keeps fake runs apart from real ones. Only then do the scripts take `--yes` (`-Yes`), which approves every review and ships without asking; with real models a person always decides.
-
-CI runs the whole demo that way on every push: `demo-ps51` runs `scripts\demo-ci.ps1` under `powershell.exe` 5.1 on `windows-latest`, and `demo-sh` runs `scripts/demo-ci.sh` on Ubuntu. Each serves a fresh board, tags the checkout's last two merged PRs as `v0.0.1..v0.0.2`, runs the demo with `--yes`, and fails unless the run reaches done and `board metrics` shows every rung (L4, L3, L2, L0) with only `+fake` versions. Both run locally too, after the builds above.
-
-## Session transcripts
-
-A person who works a task with Claude Code can attach the session's transcript to the result, so the reviewer sees how the result was made. Nothing leaves the machine unredacted and nothing is attached without the person saying so.
-
-1. **Claim.** A person's claim (`board claim <task>` with a `human` or `copilot` worker's token) also returns an upload token scoped to that one claim. The CLI writes it, with the board's URL and the task and lease ids, to `.magent/claim.json` in the directory you claimed from, next to a `.gitignore` that keeps it out of git. Agents' claims get no upload token.
-2. **Upload.** Add the SessionEnd hook to Claude Code's settings (`~/.claude/settings.json`, or the project's `.claude/settings.json`):
-
-   ```json
-   {
-     "hooks": {
-       "SessionEnd": [
-         { "hooks": [ { "type": "command", "command": "board transcript hook" } ] }
-       ]
-     }
-   }
-   ```
-
-   When a session ends, `board transcript hook` reads the hook's JSON on stdin, looks for `.magent/claim.json` from the session's directory upward, redacts the transcript and uploads it with the claim's token. A session with no claim above it is left alone. `board transcript attach <file> [--session NAME]` uploads a file by hand, and `board transcript redact <file>` prints what would be uploaded without sending anything.
-3. **Confirm.** `board submit <lease> ...` lists the sessions uploaded on the claim and asks, one by one, whether to attach each (`--yes` attaches all, `--no-transcripts` none; no answer is a no). Each confirmed session writes `transcript_attached` (session, size, SHA-256, number of redactions) just before `result_submitted`; the board deletes the rest. A claim that ends any other way (release, expiry, cancel, a disabled worker) deletes all of its waiting uploads. The claim context is removed when the claim ends from the CLI.
-
-Redaction runs in the CLI, before upload, and fails closed (a transcript that is not UTF-8 text is not sent). It replaces with `[REDACTED:<kind>]`, keeping the JSON lines valid: the values of this shell's environment variables whose names look secret (`*_TOKEN`, `*_API_KEY`, `*PASSWORD*`, `*SECRET*`...); Anthropic, GitHub, AWS access key, Slack and the board's own `mgt_`/`mgu_` tokens; bearer headers, private key blocks and passwords in URLs; assignments to secret-looking names (`DB_PASSWORD=...`, `"client_secret": "..."`); and strings of 32 characters or more with high entropy. Plain hex (commit ids, hashes) is kept.
-
-The board keeps the redacted files under its data dir (`board serve --data-dir`, by default the database's name with `.data`, such as `board.data/transcripts/<task>/<lease>/<id>.jsonl`). Routes: `POST /leases/{id}/transcripts?session=...&redactions=N` (the body is the transcript; only that claim's upload token, while the claim is live: 401 for no or an unknown token, 403 `upload_scope` for a board token or another claim's, 409 once the claim ended, 410 if its task was cancelled), `GET /leases/{id}/transcripts` (the claim's uploads, for its holder), `GET /tasks/{id}/transcripts` (those attached) and `GET /transcripts/{id}` (one attached file). An upload is not a command: it writes no event, and only the submit's confirmation is logged. Upload tokens expire after 12 hours.
-
-Attached transcripts are kept for the type's `transcripts.retain_days` (90 by default), counted from the submit that attached them. After that the sweeper deletes the file and writes `transcript_expired` (actor `system`) on the task, so the task's history shows the removal. The two read routes, `GET /tasks/{id}/transcripts` and `GET /transcripts/{id}`, answer only admins, the task's creator, whoever submitted a result with a transcript, and the people the type's `transcripts.read` block allows (`kinds` and `workers`, like `approve`; left out, whoever may approve). Agents, connectors and copilot workers get 403 `policy.transcript_read`. A read writes no event.
-
-## The release notes worker
-
-`workers/release-notes-agent` is the reference worker, in TypeScript: it claims `release-notes.draft` tasks over HTTP, drafts the notes for the task's git range with the Claude Agent SDK (read-only tools; model `claude-opus-5-5` unless `RELEASE_NOTES_MODEL` says otherwise) and submits them for a person to review. Its only required configuration is `BOARD_URL` and `BOARD_TOKEN`. If the task is cancelled while it drafts, the next heartbeat's 410 stops the model run. With `--role planner`, `summariser` or `translator` the same package works the other steps of a `release-notes.run`, each as its own registered worker with its own token and version: the planner (code, L4) lists the merged PRs and returns the plan, the summariser (`claude-haiku-5-5`, L4) summarises one PR, the drafter builds the French notes from the summaries in its claim's `dep_results` (L2), and the translator (L3) translates them; a person signs off (L0). See [its README](workers/release-notes-agent/README.md) to run and test it.
-
-## The GitHub intake
-
-`connectors/github-intake` turns labelled GitHub issues into tasks (D10). It is a client of the task API with a connector token, so it can create, update, cancel and comment, and never claim, submit or approve. A task type takes issues through an `intake` block in its policy: `release-notes.run` has `intake: { github: { label: "task:release-notes" } }`, and startup stops if two types list the same label. The connector reads the mapping from `GET /policies`.
-
-Issues arrive two ways, which share one mapping: a poller that lists the repository's issues updated since its cursor every few minutes, and a webhook, `POST /github/webhook`, which checks `X-Hub-Signature-256` over the raw body before parsing it (401 without a valid one), keeps each delivery id for 7 days so a redelivery does nothing, and reads the issue again from GitHub rather than trusting a possibly stale payload. The connector signs in as a GitHub App, the way for any board other people use, so its writes appear as the App's bot; a fine-grained token stays supported for a board one person runs, where the writes appear as that person. `github-intake --check` tests the sign-in and the App's permissions without writing anything. An open issue with the label becomes one task, keyed `github:<owner>/<repo>#<number>`, so a repeated poll, a redelivery or a restart creates nothing new. The title is the issue's title; the inputs are the issue form fields or the keys of a fenced YAML block that the type's `input_schema` declares, plus the whole body as `inputs.description`, which is untrusted: a body cannot set the type, the autonomy or any key the schema does not list. An edit updates the task while it is blocked or queued, and adds one comment once it is claimed. Removing the label or closing the issue cancels the task while nobody works it (a finished run with open children too, which cancels them) and otherwise adds one comment. The write-back keeps one status comment on the issue, edited in place, with the task's id (linked only when `BOARD_PUBLIC_URL` is an address others can open, never a loopback one) and its children's states, plus a `magent:<state>` label, and closes the issue when the sign-off is approved with `decision: ship`. Events from the App's bot account, the status comment and the `magent:` labels are the connector's own and are skipped. See [its README](connectors/github-intake/README.md) to set it up.
+MIT. See [LICENSE](LICENSE).
