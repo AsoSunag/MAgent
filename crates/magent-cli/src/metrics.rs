@@ -2,8 +2,9 @@
 //! (week 3, D11), read from the event log.
 //!
 //! Like `board replay`, this opens the database directly: it is an
-//! operator's tool for the machine the board runs on, and it only reads, so
-//! it is safe while the server runs. The numbers come from the log alone
+//! operator's tool for the machine the board runs on. It reads the event log
+//! and writes nothing, so it is safe while the server runs; opening the
+//! file, as for any command that opens it, applies pending migrations. The numbers come from the log alone
 //! ([`magent_core::metrics`]), so a rebuilt projection changes nothing.
 
 use std::process::ExitCode;

@@ -91,7 +91,7 @@ summarise-pr                                  7        7         0         0    
   0.2.0+claude-haiku-5-5.5e1c07aa             7        7         0         0         0         -      0%
 ```
 
-A result counts under the version of the worker that produced it, which `result_submitted`, `result_applied`, `result_approved` and `result_rejected` each record; week 1 events have none and count as `unknown`. `--type` keeps one task type and `--json` prints `{"by_type": [...], "by_version": [...]}`. Like `board replay`, it opens the database directly, read only, so it runs beside the server, and since it reads only the log a rebuilt projection gives the same numbers (`metrics_per_type_and_version` in `crates/magent-cli/tests/metrics.rs` checks both).
+A result counts under the version of the worker that produced it, which `result_submitted`, `result_applied`, `result_approved` and `result_rejected` each record; week 1 events have none and count as `unknown`. `--type` keeps one task type and `--json` prints `{"by_type": [...], "by_version": [...]}`. Like `board replay`, it opens the database directly (which applies pending migrations, as any open does) and writes nothing, so it runs beside the server, and since it reads only the log a rebuilt projection gives the same numbers (`metrics_per_type_and_version` in `crates/magent-cli/tests/metrics.rs` checks both).
 
 ## The demo
 

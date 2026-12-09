@@ -182,8 +182,9 @@ try {
         if ($tree.Count -gt 1 -and -not $open) { break }
         if ($tree[0].state -eq 'cancelled') { Say 'the run was cancelled'; break }
 
-        foreach ($t in $tree | Where-Object { $_.state -eq 'awaiting_approval' -and -not $asked["$($_.id)/$($_.version)"] }) {
-            $asked["$($t.id)/$($t.version)"] = $true
+        # When to ask about a result (again): never once answered, a minute on after a skip.
+        foreach ($t in $tree | Where-Object { $_.state -eq 'awaiting_approval' -and -not ($asked["$($_.id)/$($_.version)"] -gt (Get-Date)) }) {
+            $asked["$($t.id)/$($t.version)"] = [DateTime]::MaxValue
             $events = @(Board $admin @('task', 'events', $t.id))
             $result = ($events | Where-Object { $_.kind.type -eq 'result_submitted' } | Select-Object -Last 1).kind.result
             $text = if ($result.markdown) { $result.markdown } elseif ($result.text) { $result.text } else { $result | ConvertTo-Json -Depth 8 }
@@ -193,13 +194,16 @@ try {
                 $feedback = Read-Host 'Feedback for the next attempt'
                 Board $admin @('reject', $t.id, '--feedback', $feedback) | Out-Null
                 Say "rejected $($t.id)"
-            } elseif ($answer -notmatch '^[sS]') {
+            } elseif ($answer -match '^[sS]') {
+                $asked["$($t.id)/$($t.version)"] = (Get-Date).AddMinutes(1)
+                Say "skipped $($t.id); asking again in a minute"
+            } else {
                 Board $admin @('approve', $t.id) | Out-Null
                 Say "approved $($t.id)"
             }
         }
-        foreach ($t in $tree | Where-Object { $_.task_type -eq 'sign-off' -and $_.state -eq 'queued' -and -not $asked["$($_.id)/$($_.version)"] }) {
-            $asked["$($t.id)/$($t.version)"] = $true
+        foreach ($t in $tree | Where-Object { $_.task_type -eq 'sign-off' -and $_.state -eq 'queued' -and -not ($asked["$($_.id)/$($_.version)"] -gt (Get-Date)) }) {
+            $asked["$($t.id)/$($t.version)"] = [DateTime]::MaxValue
             $answer = Read-Host "`n$($t.title): [S]hip or [h]old?"
             $decision = if ($answer -match '^[hH]') { 'hold' } else { 'ship' }
             $lease = Board $tokens[$Person] @('claim', $t.id)

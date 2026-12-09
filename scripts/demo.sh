@@ -185,8 +185,9 @@ while true; do
   [ "$status" = "finished" ] && break
 
   for key in $(printf '%s' "$tree" | js 'v.filter((t) => t.state === "awaiting_approval").map((t) => `${t.id}/${t.version}`).join(" ")'); do
-    [ -n "${asked[$key]:-}" ] && continue
-    asked[$key]=1
+    # The time to ask about it (again): never once answered, a minute on after a skip.
+    [ "${asked[$key]:-0}" -gt "$(date +%s)" ] && continue
+    asked[$key]=9999999999
     id="${key%/*}"
     title="$(printf '%s' "$tree" | js "v.find((t) => t.id === '$id').task_type + ': ' + v.find((t) => t.id === '$id').title")"
     text="$(call "$admin" task events "$id" | js 'v.filter((e) => e.kind.type === "result_submitted").pop().kind.result' |
@@ -198,15 +199,17 @@ while true; do
         read -r -p "Feedback for the next attempt: " feedback
         call "$admin" reject "$id" --feedback "$feedback" >/dev/null
         say "rejected $id" ;;
-      [sS]*) ;;
+      [sS]*)
+        asked[$key]=$(( $(date +%s) + 60 ))
+        say "skipped $id; asking again in a minute" ;;
       *)
         call "$admin" approve "$id" >/dev/null
         say "approved $id" ;;
     esac
   done
   for key in $(printf '%s' "$tree" | js 'v.filter((t) => t.task_type === "sign-off" && t.state === "queued").map((t) => `${t.id}/${t.version}`).join(" ")'); do
-    [ -n "${asked[$key]:-}" ] && continue
-    asked[$key]=1
+    [ "${asked[$key]:-0}" -gt "$(date +%s)" ] && continue
+    asked[$key]=9999999999
     id="${key%/*}"
     read -r -p "Sign off the release notes: [S]hip or [h]old? " answer
     decision=ship
