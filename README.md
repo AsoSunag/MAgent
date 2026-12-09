@@ -60,25 +60,25 @@ blocked            sign-off             Sign off the v0.0.1..v0.0.2 release note
 
 The summaries are applied as they arrive (L4). The drafter's claim carries them as `dep_results`, and its draft stops in `awaiting_approval` (L2). The demo shows it and asks: approve, or reject with feedback, which sends the task back to the queue with the feedback on it for the next attempt. Once the draft is approved, the translation unblocks; it is the type's first result, so it is sampled for review (L3). Then the sign-off is queued for a person (L0), who claims it, submits `ship` or `hold`, and the admin token approves it. When the intake started the run, the issue's status comment follows each step and the issue closes on ship.
 
-At the end the demo prints `board metrics`, counted from the event log per task type and per worker version. From two live runs with real models, each started by a labelled issue through the GitHub App, on this repository's `v0.3..v0.4` range (seven merged PRs):
+At the end the demo prints `board metrics`, counted from the event log per task type and per worker version. From live runs with real models, each started by a labelled issue through the GitHub App, on this repository's `v0.3..v0.4` range (seven merged PRs): four ran to the sign-off, and a fifth was cancelled by closing its issue after its plan was applied.
 
 <!-- metrics:begin -->
 ```text
 TYPE / VERSION                     SUBMITTED  APPLIED  APPROVED  REJECTED  REWORKED  APPROVAL  REWORK
-release-notes.draft                        2        0         2         0         0      100%      0%
-  0.2.0+claude-opus-5-5.c85f79d0           2        0         2         0         0      100%      0%
-release-notes.run                          2        2         0         0         0         -      0%
-  0.2.0                                    2        2         0         0         0         -      0%
-sign-off                                   2        0         2         0         0      100%      0%
-  0.1.0                                    2        0         2         0         0      100%      0%
-summarise-pr                              14       14         0         0         0         -      0%
-  0.2.0+claude-haiku-5-5.e0f78a61         14       14         0         0         0         -      0%
-translate                                  2        1         1         0         0      100%      0%
-  0.2.0+claude-opus-5-5.831ccf58           2        1         1         0         0      100%      0%
+release-notes.draft                        4        0         4         0         0      100%      0%
+  0.2.0+claude-opus-5-5.c85f79d0           4        0         4         0         0      100%      0%
+release-notes.run                          5        5         0         0         0         -      0%
+  0.2.0                                    5        5         0         0         0         -      0%
+sign-off                                   4        0         4         0         0      100%      0%
+  0.1.0                                    4        0         4         0         0      100%      0%
+summarise-pr                              29       29         0         0         0         -      0%
+  0.2.0+claude-haiku-5-5.e0f78a61         29       29         0         0         0         -      0%
+translate                                  4        3         1         0         0      100%      0%
+  0.2.0+claude-opus-5-5.831ccf58           4        3         1         0         0      100%      0%
 ```
 <!-- metrics:end -->
 
-The translation shows L3 at work: the type's first result waited for a person, and the second was applied on submit. The approval rate counts only results a person reviewed; the rework rate is the share of results submitted again after a rejection. A version is the worker's package version, its model and a hash of its prompt, so a new prompt starts with no record of its own. These numbers come from very few runs: they show what is measured, not that any type has earned a promotion.
+The translation shows L3 at work: the type's first result waited for a person, and the next three were applied on submit. The approval rate counts only results a person reviewed; the rework rate is the share of results submitted again after a rejection. A version is the worker's package version, its model and a hash of its prompt, so a new prompt starts with no record of its own. These numbers come from very few runs: they show what is measured, not that any type has earned a promotion.
 
 ## Architecture
 
@@ -209,7 +209,7 @@ MAgent v1 is a working, tested single-node system, not a hosted product. Be awar
 - **No web UI.** The CLI is the inbox, and GitHub issues are the web page people use to create tasks. A read-only web board is the first item after v1.
 - **Simple tokens.** No SSO, OAuth or fine-grained roles beyond admin, worker and connector.
 - **One tracker.** GitHub Issues only; GitLab and then Jira follow the same adapter interface.
-- **Little live data.** The metrics above come from two live runs with real models. They show the mechanism; no task type has the record to earn a promotion yet.
+- **Little live data.** The metrics above come from five live runs with real models. They show the mechanism; no task type has the record to earn a promotion yet.
 - **Policy changes are not events.** They are tracked in git, and the board must be restarted to read them.
 - **Tools per claim.** Tool limits live in the reference worker; policies do not declare them yet.
 
