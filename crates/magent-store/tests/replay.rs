@@ -344,6 +344,7 @@ impl Session {
                 Command::Cancel {
                     id: self.task(slot),
                     reason: None,
+                    expected_version: None,
                 },
                 human(),
             ),

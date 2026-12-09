@@ -255,6 +255,7 @@ async fn a_cancelled_dep_leaves_its_dependants_blocked() {
     let cancel = Command::Cancel {
         id: dep.id,
         reason: None,
+        expected_version: None,
     };
     let (_, _, cascade) = accepted(h.app.handle(human(), cancel).await.unwrap());
     assert!(cascade.is_empty());
@@ -563,6 +564,7 @@ async fn cancelling_a_run_cancels_its_open_children() {
     let cancel = Command::Cancel {
         id: run.id,
         reason: Some("wrong range".into()),
+        expected_version: None,
     };
     let refusal = refused(h.app.handle(agent(), cancel.clone()).await.unwrap());
     assert_eq!(refusal.rule(), "policy.not_creator");
@@ -610,6 +612,7 @@ async fn a_finished_run_cannot_be_cancelled() {
     let cancel = Command::Cancel {
         id: run.id,
         reason: None,
+        expected_version: None,
     };
     let refusal = refused(h.app.handle(human(), cancel).await.unwrap());
     assert_eq!(refusal.rule(), "invalid_state");

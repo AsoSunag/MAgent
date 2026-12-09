@@ -24,6 +24,7 @@ thiserror = "2.0"
 time = { version = "0.3.44", features = ["serde", "formatting", "parsing", "macros"] }
 ulid = { version = "3.0", features = ["serde"] }
 # SQLite only, bundled, with embedded migrations; no TLS, no other databases.
+futures-util = { version = "0.3.34", default-features = false }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "macros"] }
 # No default features: no HTTP or file $ref resolution, so a schema never fetches anything.
 jsonschema = { version = "0.65", default-features = false }

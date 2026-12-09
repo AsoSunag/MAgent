@@ -25,7 +25,7 @@ pub use machine::{
     ApplyError, Ctx, LiveLease, Rejection, TypePolicy, UploadedTranscript, apply, apply_worker,
     decide, decide_worker,
 };
-pub use metrics::{Counts, Metrics, MetricsRow, UNKNOWN_VERSION, metrics};
+pub use metrics::{Counts, Metrics, MetricsFold, MetricsRow, UNKNOWN_VERSION, metrics};
 pub use spawn::{
     Child, MAX_STEP_LEN, PIPELINE_SOURCE, Plan, PlanStep, SpawnLimits, child_key, plan_children,
 };

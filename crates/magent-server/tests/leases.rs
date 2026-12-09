@@ -521,6 +521,7 @@ async fn cancelling_claimed_task_ends_lease() {
     let cancel = Command::Cancel {
         id: task.id,
         reason: Some("superseded by v1.4".to_owned()),
+        expected_version: None,
     };
     let (events, cancelled) = accepted(h.app.handle(human(), cancel).await.unwrap());
     assert_eq!(events.len(), 1);
@@ -580,6 +581,7 @@ async fn only_the_creator_or_an_admin_cancels_a_claimed_task() {
     let cancel = Command::Cancel {
         id: task.id,
         reason: None,
+        expected_version: None,
     };
     let (refusal, _) = refused(h.app.handle(agent(AGENT), cancel.clone()).await.unwrap());
     assert_eq!(refusal.rule(), "policy.not_creator");

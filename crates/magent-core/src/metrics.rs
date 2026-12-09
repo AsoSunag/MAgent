@@ -98,24 +98,51 @@ pub struct Metrics {
 /// Fold the log, in append order, into the report. Events of other kinds,
 /// worker events and refusals are skipped; a result event for a task whose
 /// `task_created` is not in `events` is skipped too, since its type is not
-/// known.
+/// known. The same fold as [`MetricsFold`], over a log held in memory.
 pub fn metrics(events: &[Event]) -> Metrics {
-    let mut types: HashMap<TaskId, &str> = HashMap::new();
-    let mut rejected_once: HashSet<TaskId> = HashSet::new();
-    let mut rows: BTreeMap<(&str, &str), Counts> = BTreeMap::new();
-
+    let mut fold = MetricsFold::default();
     for event in events {
-        let Some(task) = event.task_id else { continue };
+        fold.push(event);
+    }
+    fold.finish()
+}
+
+/// [`metrics`] one event at a time (week 4, T1.4), so `board metrics` reads
+/// the log through a cursor instead of loading it. It holds one entry per
+/// task (its type, and whether a result of it was rejected) and one per
+/// type and version, never the events themselves.
+#[derive(Debug, Default)]
+pub struct MetricsFold {
+    /// Each task type seen, once; tasks point into it.
+    type_names: Vec<String>,
+    /// Each task's type, as an index into `type_names`.
+    types: HashMap<TaskId, usize>,
+    rejected_once: HashSet<TaskId>,
+    /// Counts by type index and worker version.
+    rows: HashMap<(usize, String), Counts>,
+}
+
+impl MetricsFold {
+    /// Fold in the next event of the log, in append order.
+    pub fn push(&mut self, event: &Event) {
+        let Some(task) = event.task_id else { return };
         if let EventKind::TaskCreated { task: new, .. } = &event.kind {
-            types.insert(task, new.task_type.as_str());
-            continue;
+            let index = match self.type_names.iter().position(|t| *t == new.task_type) {
+                Some(index) => index,
+                None => {
+                    self.type_names.push(new.task_type.clone());
+                    self.type_names.len() - 1
+                }
+            };
+            self.types.insert(task, index);
+            return;
         }
-        let Some(&task_type) = types.get(&task) else {
-            continue;
+        let Some(&task_type) = self.types.get(&task) else {
+            return;
         };
         let (version, bump): (&Option<String>, fn(&mut Counts)) = match &event.kind {
             EventKind::ResultSubmitted { worker_version, .. } => {
-                if rejected_once.contains(&task) {
+                if self.rejected_once.contains(&task) {
                     (worker_version, |c| {
                         c.submitted += 1;
                         c.resubmitted += 1;
@@ -127,27 +154,43 @@ pub fn metrics(events: &[Event]) -> Metrics {
             EventKind::ResultApplied { worker_version } => (worker_version, |c| c.applied += 1),
             EventKind::ResultApproved { worker_version } => (worker_version, |c| c.approved += 1),
             EventKind::ResultRejected { worker_version, .. } => {
-                rejected_once.insert(task);
+                self.rejected_once.insert(task);
                 (worker_version, |c| c.rejected += 1)
             }
-            _ => continue,
+            _ => return,
         };
         let version = version.as_deref().unwrap_or(UNKNOWN_VERSION);
-        bump(rows.entry((task_type, version)).or_default());
+        bump(
+            self.rows
+                .entry((task_type, version.to_owned()))
+                .or_default(),
+        );
     }
 
-    let mut totals: BTreeMap<&str, Counts> = BTreeMap::new();
-    for ((task_type, _), counts) in &rows {
-        totals.entry(task_type).or_default().add(counts);
-    }
-    Metrics {
-        by_type: totals
-            .into_iter()
-            .map(|(task_type, counts)| MetricsRow::new(task_type, None, counts))
-            .collect(),
-        by_version: rows
-            .into_iter()
-            .map(|((task_type, version), counts)| MetricsRow::new(task_type, Some(version), counts))
-            .collect(),
+    /// The report, sorted by type, then version.
+    pub fn finish(self) -> Metrics {
+        let rows: BTreeMap<(&str, &str), &Counts> = self
+            .rows
+            .iter()
+            .map(|((index, version), counts)| {
+                ((self.type_names[*index].as_str(), version.as_str()), counts)
+            })
+            .collect();
+        let mut totals: BTreeMap<&str, Counts> = BTreeMap::new();
+        for ((task_type, _), counts) in &rows {
+            totals.entry(task_type).or_default().add(counts);
+        }
+        Metrics {
+            by_type: totals
+                .into_iter()
+                .map(|(task_type, counts)| MetricsRow::new(task_type, None, counts))
+                .collect(),
+            by_version: rows
+                .into_iter()
+                .map(|((task_type, version), counts)| {
+                    MetricsRow::new(task_type, Some(version), counts.clone())
+                })
+                .collect(),
+        }
     }
 }

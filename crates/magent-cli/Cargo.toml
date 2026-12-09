@@ -11,6 +11,7 @@ name = "board"
 path = "src/main.rs"
 
 [dependencies]
+futures-util.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true

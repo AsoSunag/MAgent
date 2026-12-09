@@ -209,10 +209,14 @@ export class Intake {
     if (wouldCancel(task, this.tasks)) {
       const why = `${CANCEL_PREFIX}${reason}`;
       try {
-        this.remember((await this.board.cancel(task.id, why)).task);
+        // The cancel names the version just read, so the board refuses it
+        // (409) if a worker claimed the task, or anything else moved it,
+        // in between, rather than ending a claim the intake never saw.
+        this.remember((await this.board.cancel(task.id, task.version, why)).task);
       } catch (error) {
-        // It moved between the read and the cancel (submitted, approved):
-        // read it again and decide once more.
+        // It moved between the read and the cancel (claimed, submitted,
+        // approved, commented on): read it again and decide once more, so a
+        // claimed task gets a comment instead of a cancel.
         if (retried || !isConflict(error)) throw error;
         const fresh = this.remember(await this.board.task(task.id));
         return this.retire(issue, fresh, reason, true);

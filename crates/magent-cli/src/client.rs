@@ -229,11 +229,17 @@ pub async fn task(args: TaskArgs) -> anyhow::Result<ExitCode> {
             client.print(&value, |_: Vec<Task>| output::task_tree(&root, &tree))?;
         }
         TaskCommand::Update(update) => task_update(&client, update).await?,
-        TaskCommand::Cancel { id, reason } => {
+        TaskCommand::Cancel {
+            id,
+            reason,
+            expected_version,
+        } => {
             let path = format!("{}/cancel", task_path(id));
-            let reply = client
-                .fetch(Method::POST, &path, &[], Some(json!({ "reason": reason })))
-                .await?;
+            let mut body = json!({ "reason": reason });
+            if let Some(version) = expected_version {
+                body["expected_version"] = version.into();
+            }
+            let reply = client.fetch(Method::POST, &path, &[], Some(body)).await?;
             client.print(&reply, command_summary("cancelled"))?;
         }
         TaskCommand::Comment { id, body } => {

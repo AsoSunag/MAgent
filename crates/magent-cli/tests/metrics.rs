@@ -315,3 +315,177 @@ fn metrics_refuses_a_missing_database() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("no such database"));
     assert!(!db.exists());
 }
+
+/// One task's whole life, decided command by command against the task as
+/// the previous events left it, then appended in one go.
+struct Life {
+    id: TaskId,
+    task: Option<magent_core::Task>,
+    version: u64,
+    events: Vec<NewEvent>,
+    lease: Option<magent_core::LiveLease>,
+}
+
+impl Life {
+    fn step(
+        &mut self,
+        log: &mut Log,
+        cmd: Command,
+        actor: &Actor,
+        autonomy: Autonomy,
+        version: Option<&str>,
+    ) {
+        log.now += Duration::seconds(1);
+        let policy = TypePolicy {
+            lease_seconds: 300,
+            autonomy,
+        };
+        let mut ctx = Ctx::new(actor.clone(), log.now, LeaseId(log.mint()), policy);
+        ctx.lease = self.lease.clone();
+        ctx.worker_version = version.map(str::to_owned);
+        let kinds = decide(&cmd, self.task.as_ref(), &ctx).expect("the command is allowed");
+        for kind in kinds {
+            let bumped = kind.bumps_version().then(|| {
+                self.version += 1;
+                self.version
+            });
+            match &kind {
+                magent_core::EventKind::TaskClaimed {
+                    worker,
+                    lease,
+                    expires_at,
+                    ..
+                } => {
+                    self.lease = Some(magent_core::LiveLease {
+                        lease: *lease,
+                        worker: worker.clone(),
+                        expires_at: *expires_at,
+                        last_heartbeat: None,
+                    });
+                }
+                magent_core::EventKind::ResultSubmitted { .. } => self.lease = None,
+                _ => {}
+            }
+            let event = magent_core::Event {
+                seq: 0,
+                id: log.mint(),
+                task_id: Some(self.id),
+                worker_id: None,
+                version: bumped,
+                at: log.now,
+                actor: actor.clone(),
+                schema: magent_core::EVENT_SCHEMA_VERSION,
+                kind,
+            };
+            self.task = magent_core::apply(self.task.take(), &event).unwrap();
+            self.events.push(NewEvent {
+                id: event.id,
+                at: event.at,
+                actor: event.actor,
+                kind: event.kind,
+            });
+        }
+    }
+}
+
+/// Week 4, T1.4: a log of 100,000 events, generated here, read through the
+/// cursor by the real binary. `board metrics` must give the numbers the
+/// in-memory fold gives over the same log, and `board replay --check` must
+/// fold it clean.
+#[tokio::test]
+async fn a_100k_event_log_streams() {
+    const EVENTS: usize = 100_000;
+    const COMMENTS: usize = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("board.sqlite");
+    let store = Store::open(&db).await.unwrap();
+    let mut log = Log {
+        store,
+        now: T0,
+        next: 0,
+    };
+    let creator = Actor::human("gautier");
+    let reviewer = Actor::human("admin");
+    let mut written = 0;
+    let mut n = 0u32;
+    while written < EVENTS {
+        n += 1;
+        let id = TaskId(log.mint());
+        let mut life = Life {
+            id,
+            task: None,
+            version: 0,
+            events: Vec::new(),
+            lease: None,
+        };
+        // Three shapes, so every counter moves: an L4 summary applied on
+        // submit, an L2 draft approved first time, and one rejected once
+        // and approved on the rework. Versions vary with the task.
+        let (task_type, autonomy, rework) = match n % 3 {
+            0 => ("summarise-pr", Autonomy::L4, false),
+            1 => ("release-notes.draft", Autonomy::L2, false),
+            _ => ("release-notes.draft", Autonomy::L2, true),
+        };
+        let version = format!("v{}", n % 7);
+        let worker = agent("worker", &version);
+        let new = NewTask {
+            task_type: task_type.into(),
+            title: format!("task {n}"),
+            inputs: json!({}),
+            deps: vec![],
+            parent: None,
+            priority: 0,
+            source: Source::system("cli"),
+            idempotency_key: None,
+        };
+        life.step(&mut log, Command::Create(new), &creator, autonomy, None);
+        let rounds = if rework { 2 } else { 1 };
+        for round in 0..rounds {
+            let claim = Command::Claim {
+                target: ClaimTarget::Task { id },
+            };
+            life.step(&mut log, claim, &worker, autonomy, Some(&version));
+            let lease = life.lease.as_ref().unwrap().lease;
+            let submit = Command::Submit {
+                lease,
+                result: json!({ "ok": true }),
+                transcripts: vec![],
+            };
+            life.step(&mut log, submit, &worker, autonomy, Some(&version));
+            if autonomy == Autonomy::L4 {
+                break;
+            }
+            let review = if round + 1 < rounds {
+                Command::Reject {
+                    id,
+                    feedback: "again".into(),
+                }
+            } else {
+                Command::Approve { id }
+            };
+            life.step(&mut log, review, &reviewer, autonomy, None);
+        }
+        // Comments fill the log out to its size: each is one more event for
+        // both folds to read, without a finished task's unblock scan per
+        // event, which would make the fixture's own writes the slow part.
+        for c in 0..COMMENTS {
+            let comment = Command::Comment {
+                id,
+                body: format!("note {c}"),
+            };
+            life.step(&mut log, comment, &creator, autonomy, None);
+        }
+        written += life.events.len();
+        log.store.append(Some(id), None, life.events).await.unwrap();
+    }
+    let in_memory = magent_core::metrics(&log.store.events().await.unwrap());
+    log.store.close().await;
+    assert!(written >= EVENTS);
+
+    let db = db.to_str().unwrap();
+    let streamed: Value = serde_json::from_str(&board(&["metrics", "--db", db, "--json"])).unwrap();
+    assert_eq!(streamed, serde_json::to_value(&in_memory).unwrap());
+    assert_eq!(streamed["by_type"].as_array().unwrap().len(), 2);
+    let check = board(&["replay", "--db", db, "--check"]);
+    assert!(check.starts_with("ok:"), "{check}");
+}

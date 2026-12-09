@@ -78,6 +78,7 @@ fn issue(b: &mut common::Board, cmd: Cmd) -> Result<Vec<EventKind>, Rejection> {
             Command::Cancel {
                 id,
                 reason: Some("not needed".into()),
+                expected_version: None,
             },
             human(),
         ),
@@ -250,6 +251,7 @@ fn commands_on_a_missing_task_are_refused() {
         Command::Cancel {
             id: task_id(1),
             reason: None,
+            expected_version: None,
         },
         Command::Comment {
             id: task_id(1),
@@ -401,7 +403,14 @@ fn claimed_task_cannot_be_updated_but_can_be_cancelled() {
         // Change C: a claim no longer blocks a cancel; the event names the
         // lease it ends. Once a result is in, or the task is over, it does.
         let lease = b.lease.as_ref().map(|l| l.lease);
-        let cancel = b.run(Command::Cancel { id, reason: None }, human());
+        let cancel = b.run(
+            Command::Cancel {
+                id,
+                reason: None,
+                expected_version: None,
+            },
+            human(),
+        );
         match state {
             Claimed | InProgress => {
                 assert!(lease.is_some());

@@ -121,6 +121,10 @@ pub enum TaskCommand {
         id: TaskId,
         #[arg(long)]
         reason: Option<String>,
+        /// The version the cancel is based on; a stale one is refused (409).
+        /// Without it the task is cancelled whatever its version.
+        #[arg(long)]
+        expected_version: Option<u64>,
     },
     /// Add a comment to a task.
     Comment { id: TaskId, body: String },

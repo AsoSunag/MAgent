@@ -36,10 +36,34 @@ pub enum StoreError {
     /// A row that does not decode into the core types.
     #[error("corrupt {table} row: {reason}")]
     Corrupt { table: &'static str, reason: String },
+    /// A read-only or non-migrating open found a database whose schema is
+    /// behind this build: migrations it knows that the file has not had.
+    /// Only `board serve` migrates (week 4, T1.3).
+    #[error(
+        "the database schema is behind this board (migrations {} not applied); \
+         start `board serve` on it once to migrate it",
+        list(.missing)
+    )]
+    SchemaBehind { missing: Vec<i64> },
+    /// The file has migrations this build does not know: a newer board
+    /// wrote it.
+    #[error(
+        "the database was migrated by a newer board (migrations {} unknown to this one)",
+        list(.unknown)
+    )]
+    SchemaAhead { unknown: Vec<i64> },
     #[error(transparent)]
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+}
+
+fn list(versions: &[i64]) -> String {
+    versions
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl StoreError {

@@ -53,6 +53,7 @@ fn commands() -> Vec<Command> {
         Command::Cancel {
             id,
             reason: Some("duplicate".into()),
+            expected_version: None,
         },
         Command::Comment {
             id,

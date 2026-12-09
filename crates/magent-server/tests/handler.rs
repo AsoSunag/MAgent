@@ -281,6 +281,7 @@ async fn a_command_on_a_missing_task_is_refused() {
                 Command::Cancel {
                     id: missing,
                     reason: None,
+                    expected_version: None,
                 },
             )
             .await

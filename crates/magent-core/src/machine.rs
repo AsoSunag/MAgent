@@ -238,13 +238,28 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         // event names the lease it ends, and the store drops the lease row.
         // Week 3: so may a done pipeline run whose children are still open;
         // the store cancels them in the same transaction.
-        Command::Cancel { reason, .. } if task.state == TaskState::Done && ctx.open_children => {
-            Ok(vec![EventKind::TaskCancelled {
-                reason: reason.clone(),
-                lease: None,
-            }])
-        }
-        Command::Cancel { reason, .. } => {
+        // Week 4 (T1.1): a cancel that names a version is refused when the
+        // task has moved on, before any state check, so the caller reads
+        // again and decides with the task as it is now.
+        Command::Cancel {
+            reason,
+            expected_version,
+            ..
+        } => {
+            if let Some(expected) = *expected_version
+                && expected != task.version
+            {
+                return Err(Rejection::VersionConflict {
+                    expected,
+                    actual: task.version,
+                });
+            }
+            if task.state == TaskState::Done && ctx.open_children {
+                return Ok(vec![EventKind::TaskCancelled {
+                    reason: reason.clone(),
+                    lease: None,
+                }]);
+            }
             require_state(
                 cmd,
                 task,

@@ -94,8 +94,17 @@ export class BoardClient {
     );
   }
 
-  async cancel(id: string, reason: string): Promise<CommandBody> {
-    return this.request("POST", `/tasks/${encodeURIComponent(id)}/cancel`, { reason }, CommandBody);
+  /**
+   * Cancel the task at `expectedVersion`: the board refuses with 409 if the
+   * task moved since that read, so a claim landing in between is kept.
+   */
+  async cancel(id: string, expectedVersion: number, reason: string): Promise<CommandBody> {
+    return this.request(
+      "POST",
+      `/tasks/${encodeURIComponent(id)}/cancel`,
+      { reason, expected_version: expectedVersion },
+      CommandBody,
+    );
   }
 
   async comment(id: string, body: string): Promise<CommandBody> {
