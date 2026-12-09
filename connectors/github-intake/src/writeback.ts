@@ -145,8 +145,11 @@ export interface WriteBackOptions {
   repo: string;
   /** The base of task links in the comment. */
   linkBase: string;
-  /** The connector's bot account: only its comments are taken as the status comment. Null with a token. */
-  botLogin: string | null;
+  /**
+   * The account the connector writes as (the token's user, or the App's
+   * bot): only a comment by it is taken as the status comment.
+   */
+  selfLogin: string;
   log?: (line: string) => void;
 }
 
@@ -168,8 +171,15 @@ export class WriteBack {
     const tasks = await this.options.board.tasks();
     const results: WriteResult[] = [];
     for (const [number, run] of this.issueTasks(tasks)) {
-      const result = await this.syncIssue(number, run, tasks);
-      if (result !== undefined) results.push(result);
+      try {
+        const result = await this.syncIssue(number, run, tasks);
+        if (result !== undefined) results.push(result);
+      } catch (error) {
+        // One issue GitHub refuses (locked, a 5xx, a rate limit) must not
+        // hold up the others; it is tried again on the next pass.
+        const message = error instanceof Error ? error.message : String(error);
+        this.log(`#${number}: write-back failed: ${message}`);
+      }
     }
     return results;
   }
@@ -229,20 +239,26 @@ export class WriteBack {
 
   /** The connector's status comment on the issue, if it wrote one. */
   private statusComment(comments: readonly IssueComment[]): IssueComment | undefined {
-    const bot = this.options.botLogin;
-    return comments.find(
-      (c) => c.body.startsWith(STATUS_MARKER) && (bot === null || c.author === bot),
-    );
+    const self = this.options.selfLogin;
+    return comments.find((c) => c.author === self && c.body.startsWith(STATUS_MARKER));
   }
 
-  /** The approved result's `decision`, read from the sign-off's events. */
+  /**
+   * The finished result's `decision`, read from the sign-off's events: the
+   * result submitted before it was approved (or applied, for a type that
+   * needs no approval). A done task's events never change, so the answer
+   * is kept whatever it is.
+   */
   private async decision(id: string): Promise<Decision> {
     const known = this.decisions.get(id);
     if (known !== undefined) return known;
     const events = await this.options.board.events(id);
-    const approved = events.findLastIndex((e) => e.kind.type === "result_approved");
-    if (approved === -1) return "unknown";
-    const submitted = events.slice(0, approved).findLast((e) => e.kind.type === "result_submitted");
+    const finished = events.findLastIndex(
+      (e) => e.kind.type === "result_approved" || e.kind.type === "result_applied",
+    );
+    const submitted = events
+      .slice(0, finished === -1 ? 0 : finished)
+      .findLast((e) => e.kind.type === "result_submitted");
     const result = submitted?.kind.result;
     const value =
       typeof result === "object" && result !== null && "decision" in result

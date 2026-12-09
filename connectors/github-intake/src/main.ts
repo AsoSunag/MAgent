@@ -44,7 +44,7 @@ async function main(): Promise<number> {
     github,
     repo: config.repo,
     linkBase: config.boardPublicUrl,
-    botLogin,
+    selfLogin: config.botLogin ?? (await github.selfLogin()),
     log,
   });
   // The poller, the webhook and the write-back take turns.
@@ -84,7 +84,9 @@ async function main(): Promise<number> {
       secret,
       repo: config.repo,
       botLogin,
-      deliveries: new FileDeliveries(deliveriesPath),
+      deliveries: new FileDeliveries(deliveriesPath, Date.now, undefined, (path) => {
+        log(`${path} could not be read as JSON; starting with no delivery ids`);
+      }),
       readIssue: (number) => github.issue(number),
       handle: async (issue) => {
         await intake.refresh();

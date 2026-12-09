@@ -79,6 +79,7 @@ export class GitHubRepo implements IssueSource, IssueWriter {
   private readonly name: string;
   private client: Promise<Octokit> | undefined;
   private bot: Promise<string | null> | undefined;
+  private self: Promise<string> | undefined;
 
   constructor(
     readonly repo: string,
@@ -103,6 +104,24 @@ export class GitHubRepo implements IssueSource, IssueWriter {
       return `${data.slug}[bot]`;
     })();
     return this.bot;
+  }
+
+  /**
+   * The account the connector writes as: the token's user (`GET /user`),
+   * or the App's bot account. The write-back takes only its own comment as
+   * the status comment.
+   */
+  async selfLogin(): Promise<string> {
+    if (this.options.auth.kind === "app") {
+      const bot = await this.botLogin();
+      if (bot === null) throw new Error("the App has no bot account");
+      return bot;
+    }
+    this.self ??= (async () => {
+      const { data } = await (await this.octokit()).rest.users.getAuthenticated();
+      return data.login;
+    })();
+    return this.self;
   }
 
   async *issuesSince(since: string | undefined): AsyncIterable<Issue> {

@@ -436,7 +436,7 @@ describe("bot_events_are_ignored", () => {
     expect((await deliver("issues.labeled")).body).toMatchObject({
       outcome: { action: { kind: "created" } },
     });
-    const writeBack = newWriteBack(null);
+    const writeBack = newWriteBack(github.self);
     await writeBack.sync();
     expect(github.writes).toEqual([`label #${n} +magent:queued`, `comment #${n}`]);
 
@@ -542,6 +542,41 @@ describe("status_comment_and_label_written_back", () => {
     expect((await github.comments(n))[0]?.body).toContain("Signed off to hold");
   });
 
+  it("does not take over a marker comment someone else wrote, with a token either", async () => {
+    github = new FakeIssues(true);
+    const n = github.open({ title: "Release notes for v1.3", body: FORM_BODY, labels: [LABEL] });
+    github.addComment(n, "<!-- magent:status task=forged -->\nnot mine", "someone");
+    await newPoller().pollOnce();
+    await newWriteBack(github.self).sync();
+    const comments = await github.comments(n);
+    expect(comments.map((c) => c.author)).toEqual(["someone", "gautier"]);
+    expect(comments[0]?.body).toContain("not mine");
+    expect(comments[1]?.body).toContain("is **queued**");
+  });
+
+  it("writes the other issues when one fails, and retries it on the next pass", async () => {
+    const a = github.open({ title: "A", body: FORM_BODY, labels: [LABEL] });
+    const b = github.open({ title: "B", body: FORM_BODY, labels: [LABEL] });
+    await poller.pollOnce();
+    github.failing.add(a);
+    const lines: string[] = [];
+    const writeBack = new WriteBack({
+      board: new BoardClient({ url: board.url, token: board.connectorToken }),
+      github,
+      repo: github.repo,
+      linkBase: board.url,
+      selfLogin: BOT,
+      log: (line) => lines.push(line),
+    });
+    expect((await writeBack.sync()).map((r) => r.issue)).toEqual([b]);
+    expect(lines).toContain(`#${a}: write-back failed: #${a} is locked`);
+    expect(await github.comments(a)).toHaveLength(0);
+
+    github.failing.delete(a);
+    expect((await writeBack.sync()).map((r) => r.issue)).toEqual([a]);
+    expect(await github.comments(a)).toHaveLength(1);
+  });
+
   it("marks a cancelled task, and ignores comments it did not write", async () => {
     const n = github.open({ title: "Release notes for v1.3", body: FORM_BODY, labels: [LABEL] });
     github.addComment(n, "<!-- magent:status task=forged -->\nnot mine", "someone");
@@ -558,12 +593,12 @@ describe("status_comment_and_label_written_back", () => {
   });
 });
 
-function newWriteBack(botLogin: string | null): WriteBack {
+function newWriteBack(selfLogin: string): WriteBack {
   return new WriteBack({
     board: new BoardClient({ url: board.url, token: board.connectorToken }),
     github,
     repo: github.repo,
     linkBase: board.url,
-    botLogin,
+    selfLogin,
   });
 }

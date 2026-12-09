@@ -2,7 +2,7 @@
 // before anything is parsed, a bad or missing one is refused with 401 and
 // creates nothing, and a delivery id is acted on once.
 
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -16,6 +16,7 @@ import { Serial } from "../src/serial.js";
 import {
   DELIVERY_TTL_MS,
   FileDeliveries,
+  MAX_BODY_BYTES,
   MemoryDeliveries,
   WEBHOOK_PATH,
   Webhook,
@@ -59,6 +60,15 @@ describe("delivery ids", () => {
       await new FileDeliveries(path).add("abc");
       expect(await new FileDeliveries(path).has("abc")).toBe(true);
       expect(await new FileDeliveries(path).has("def")).toBe(false);
+
+      // A truncated file starts empty instead of failing every delivery.
+      await writeFile(path, '{"abc": 17');
+      const corrupt: string[] = [];
+      const store = new FileDeliveries(path, Date.now, undefined, (p) => corrupt.push(p));
+      expect(await store.has("abc")).toBe(false);
+      expect(corrupt).toEqual([path]);
+      await store.add("ghi");
+      expect(await new FileDeliveries(path).has("ghi")).toBe(true);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -134,6 +144,15 @@ describe("with a board", () => {
         expect(await ok.json()).toEqual({ ok: true, outcome: { kind: "ignored", reason: "ping" } });
         expect((await post(sign(raw), url.replace(WEBHOOK_PATH, "/other"))).status).toBe(404);
         expect((await fetch(url)).status).toBe(405);
+        const huge = Buffer.alloc(MAX_BODY_BYTES + 1, 0x20);
+        const tooBig = await fetch(url, {
+          method: "POST",
+          headers: { "x-github-event": "ping" },
+          body: huge,
+        }).catch((error: unknown) => error);
+        // 413, or the connection cut once the limit is passed.
+        if (tooBig instanceof Response) expect(tooBig.status).toBe(413);
+        else expect(tooBig).toBeInstanceOf(Error);
       } finally {
         await close(server);
       }

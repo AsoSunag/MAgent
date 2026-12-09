@@ -48,7 +48,7 @@ With `WEBHOOK_PORT` (or `--webhook-port`) set, the connector also serves `POST /
 
 Every 30 seconds (`--write-back-seconds`, 0 turns it off) the connector reads the board's tasks and, for each issue that started one (its newest task):
 
-- keeps one status comment on the issue, found by its first line `<!-- magent:status task=<id> -->` (and, as an App, by its bot author), edited in place: the task's link (`BOARD_PUBLIC_URL/tasks/<id>`), its state, and a table of its children and their states. Child titles are escaped so they cannot break the table or mention anyone;
+- keeps one status comment on the issue, found by its first line `<!-- magent:status task=<id> -->` and its author, the account the connector writes as (the token's user from `GET /user`, or the App's bot), edited in place: the task's link (`BOARD_PUBLIC_URL/tasks/<id>`), its state, and a table of its children and their states. Child titles are escaped so they cannot break the table or mention anyone;
 - sets one `magent:<state>` label (`magent:queued`, `magent:in_progress`, `magent:awaiting_approval`, `magent:done`, `magent:cancelled`...) and removes any other `magent:` label. Once the run is done, the state follows its children: awaiting approval if any waits for a person, in progress while any is open, done when all are;
 - closes the issue when every `sign-off` child was approved with `decision: ship`. A `hold` leaves it open and says so.
 

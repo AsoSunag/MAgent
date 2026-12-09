@@ -56,7 +56,11 @@ export class FakeIssues implements IssueSource, IssueWriter {
     throw new Error(`no comment ${id}`);
   }
 
+  /** Issues whose label writes fail, as a locked issue or a 5xx would. */
+  readonly failing = new Set<number>();
+
   addLabel(number: number, label: string): Promise<void> {
+    if (this.failing.has(number)) return Promise.reject(new Error(`#${number} is locked`));
     const issue = this.must(number);
     if (!issue.labels.includes(label)) this.change(number, { labels: [...issue.labels, label] });
     this.writes.push(`label #${number} +${label}`);

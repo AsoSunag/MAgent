@@ -75,6 +75,7 @@ export class FileDeliveries extends MemoryDeliveries {
     private readonly path: string,
     now: () => number = Date.now,
     ttlMs = DELIVERY_TTL_MS,
+    private readonly onCorrupt: (path: string) => void = () => undefined,
   ) {
     super(now, ttlMs);
   }
@@ -102,7 +103,16 @@ export class FileDeliveries extends MemoryDeliveries {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       text = "{}";
     }
-    const value = JSON.parse(text) as unknown;
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      // Truncated (a full disk) or edited by hand: start empty rather than
+      // fail every delivery. A repeat in the next 7 days is then handled
+      // again, which the intake makes a no-op.
+      this.onCorrupt(this.path);
+      value = {};
+    }
     if (typeof value === "object" && value !== null) {
       for (const [id, at] of Object.entries(value))
         if (typeof at === "number") this.ids.set(id, at);
@@ -260,10 +270,19 @@ export async function listen(webhook: Webhook, port: number, host: string): Prom
       send(405, { ok: false, error: "POST only" });
       return;
     }
+    // Over the limit by its own account: refuse before reading any of it.
+    if (Number(request.headers["content-length"] ?? 0) > MAX_BODY_BYTES) {
+      response.setHeader("connection", "close");
+      send(413, { ok: false, error: `body over ${MAX_BODY_BYTES} bytes` });
+      request.destroy();
+      return;
+    }
     readBody(request)
       .then(async (raw) => {
         if (raw === null) {
+          response.setHeader("connection", "close");
           send(413, { ok: false, error: `body over ${MAX_BODY_BYTES} bytes` });
+          request.destroy();
           return;
         }
         const headers: Record<string, string | undefined> = {};
@@ -287,23 +306,24 @@ export async function listen(webhook: Webhook, port: number, host: string): Prom
   return server;
 }
 
-/** The raw body, or null once it passes MAX_BODY_BYTES. */
+/** The raw body, or null as soon as it passes MAX_BODY_BYTES (the rest is not read). */
 function readBody(request: IncomingMessage): Promise<Buffer | null> {
   return new Promise((done, fail) => {
     const chunks: Buffer[] = [];
     let size = 0;
-    let over = false;
-    request.on("data", (chunk: Buffer) => {
+    const onData = (chunk: Buffer) => {
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
-        over = true;
-        chunks.length = 0;
+        request.off("data", onData);
+        request.pause();
+        done(null);
         return;
       }
-      if (!over) chunks.push(chunk);
-    });
+      chunks.push(chunk);
+    };
+    request.on("data", onData);
     request.on("end", () => {
-      done(over ? null : Buffer.concat(chunks));
+      done(Buffer.concat(chunks));
     });
     request.on("error", fail);
   });
