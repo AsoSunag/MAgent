@@ -39,6 +39,7 @@ Before a cancel the intake reads the task again, and a 409 on an update or cance
 With `WEBHOOK_PORT` (or `--webhook-port`) set, the connector also serves `POST /github/webhook`:
 
 - It checks `X-Hub-Signature-256` (HMAC-SHA256 of the raw body under `WEBHOOK_SECRET`, compared in constant time) before parsing anything. A missing or bad signature gets 401 and nothing happens.
+- A body is capped at 1 MiB and a request must arrive within 10 s, since both come before the signature can be checked.
 - Each `X-GitHub-Delivery` id is kept for 7 days in `WEBHOOK_DELIVERIES`; a repeat answers 200 `duplicate` without touching the board. An id is kept only once its delivery was handled, so a delivery that failed (500, the board down) can be redelivered from the webhook's page.
 - An `issues` delivery only says which issue changed: the connector reads the issue again from GitHub and hands it to the same intake as the poller, so a late or out-of-order delivery cannot undo a newer change. A deleted issue counts as closed.
 - `issue_comment` deliveries change no task. `ping`, other events and other repositories are answered 200 and ignored.

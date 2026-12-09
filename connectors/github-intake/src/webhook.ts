@@ -24,8 +24,15 @@ export const WEBHOOK_PATH = "/github/webhook";
 /** How long a delivery id is kept. */
 export const DELIVERY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** GitHub caps payloads at 25 MB; an issue event is a few kB. */
-export const MAX_BODY_BYTES = 5 * 1024 * 1024;
+/**
+ * The most a delivery may send. An issue event is a few kB (an issue body is
+ * at most 64 kB); this is read before the signature can be checked, so it
+ * stays small.
+ */
+export const MAX_BODY_BYTES = 1024 * 1024;
+
+/** How long one request may take to arrive, headers and body. */
+export const REQUEST_TIMEOUT_MS = 10_000;
 
 /** Whether `header` is `sha256=<hex HMAC of raw under secret>`, compared in constant time. */
 export function signatureMatches(secret: string, raw: Buffer, header: string | undefined): boolean {
@@ -298,6 +305,9 @@ export async function listen(webhook: Webhook, port: number, host: string): Prom
         if (!response.headersSent) send(500, { ok: false, error: "internal error" });
       });
   });
+  // A slow sender cannot hold a socket open for long before it is checked.
+  server.requestTimeout = REQUEST_TIMEOUT_MS;
+  server.headersTimeout = REQUEST_TIMEOUT_MS;
   await new Promise<void>((done, fail) => {
     server.once("error", fail);
     server.listen(port, host, () => {
