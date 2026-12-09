@@ -52,6 +52,13 @@ pub enum StoreError {
          restore it from a backup (or fix and remove that migration row) before starting `board serve`"
     )]
     SchemaDirty { version: i64 },
+    /// A migration the file has had differs from this build's migration of
+    /// the same version (its checksum changed): `board serve` refuses it too.
+    #[error(
+        "migration {version} on this database differs from this board's migration {version}; \
+         it was changed after it was applied, and `board serve` will not start on it either"
+    )]
+    SchemaMismatch { version: i64 },
     /// The file has migrations this build does not know: a newer board
     /// wrote it.
     #[error(

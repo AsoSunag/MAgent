@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::{Stream, StreamExt};
 use magent_core::{
@@ -89,7 +89,9 @@ where
 /// without running any: [`StoreError::SchemaBehind`] if any is missing,
 /// [`StoreError::SchemaAhead`] if the file has one this build does not know.
 /// A file with no migrations table at all is behind by every migration; one
-/// with a failed migration is [`StoreError::SchemaDirty`].
+/// with a failed migration is [`StoreError::SchemaDirty`], and one whose
+/// applied migration differs from this build's (another checksum) is
+/// [`StoreError::SchemaMismatch`]: the same checks `Store::open` makes.
 async fn check_schema(pool: &SqlitePool) -> Result<(), StoreError> {
     let has_table: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' \
@@ -97,19 +99,37 @@ async fn check_schema(pool: &SqlitePool) -> Result<(), StoreError> {
     )
     .fetch_one(pool)
     .await?;
-    let rows: Vec<(i64, bool)> = if has_table {
-        sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
+    let rows: Vec<(i64, bool, Vec<u8>)> = if has_table {
+        sqlx::query_as("SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version")
             .fetch_all(pool)
             .await?
     } else {
         Vec::new()
     };
     // A failed migration is not "behind": `board serve` refuses it too.
-    if let Some((version, _)) = rows.iter().find(|(_, success)| !success) {
+    if let Some((version, ..)) = rows.iter().find(|(_, success, _)| !success) {
         return Err(StoreError::SchemaDirty { version: *version });
     }
-    let applied: BTreeSet<i64> = rows.into_iter().map(|(version, _)| version).collect();
-    let known: BTreeSet<i64> = MIGRATOR.iter().map(|m| m.version).collect();
+    let applied: BTreeMap<i64, Vec<u8>> = rows
+        .into_iter()
+        .map(|(version, _, checksum)| (version, checksum))
+        .collect();
+    // Nor is a migration edited after it was applied: sqlx's `run` refuses
+    // it with `VersionMismatch`, so `board serve` would not start on it.
+    let up = || {
+        MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+    };
+    if let Some(m) = up().find(|m| {
+        applied
+            .get(&m.version)
+            .is_some_and(|checksum| checksum.as_slice() != &*m.checksum)
+    }) {
+        return Err(StoreError::SchemaMismatch { version: m.version });
+    }
+    let applied: BTreeSet<i64> = applied.into_keys().collect();
+    let known: BTreeSet<i64> = up().map(|m| m.version).collect();
     let missing: Vec<i64> = known.difference(&applied).copied().collect();
     if !missing.is_empty() {
         return Err(StoreError::SchemaBehind { missing });

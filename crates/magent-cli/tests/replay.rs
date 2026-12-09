@@ -187,4 +187,38 @@ async fn read_only_commands_leave_the_file_unchanged() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    // A migration changed after it was applied is refused as `board serve`
+    // refuses it, not read as current.
+    let edited = dir.path().join("edited.sqlite");
+    std::fs::copy(&old, &edited).unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(&edited))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = x'00' WHERE version = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let edited_path = edited.to_str().unwrap();
+    let before = contents(&edited);
+    for args in [
+        &["metrics", "--db", edited_path][..],
+        &["replay", "--db", edited_path, "--rebuild"],
+    ] {
+        let out = board(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "board {args:?} accepted an edited migration"
+        );
+        assert!(
+            stderr.contains("migration 1 on this database differs"),
+            "board {args:?}: {stderr}"
+        );
+        assert_eq!(contents(&edited), before, "board {args:?} changed the file");
+    }
+    assert!(Store::open(&edited).await.is_err());
 }
