@@ -45,10 +45,11 @@ export type RoleName = (typeof ROLE_NAMES)[number];
 export function plannerRole(
   repo: string,
   listMerged: (repo: string, range: string, signal: AbortSignal) => Promise<MergedPr[]> = mergedPrs,
+  version: string = VERSION,
 ): Role {
   return {
     taskType: RUN_TYPE,
-    version: VERSION,
+    version,
     async perform({ task, signal }) {
       const inputs = RunInputs.parse(task.inputs);
       return planFor(inputs, await listMerged(repo, inputs.range, signal));

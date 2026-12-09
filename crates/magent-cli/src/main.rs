@@ -3,6 +3,7 @@
 //! `board serve` runs the board: the HTTP API and the lease sweeper on one
 //! SQLite file. `board replay` checks or rebuilds that file's projection,
 //! and `board metrics` reads the ladder's rates from its event log.
+//! `board redact` masks secrets in whatever text is piped through it.
 //! Every other command is a client of the HTTP API and nothing more: it goes
 //! through the same routes, tokens and policy checks as any worker, so the
 //! CLI can do nothing a `curl` could not.
@@ -58,6 +59,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Top::Approve(args) => client::approve(args).await,
         Top::Reject(args) => client::reject(args).await,
         Top::Transcript(args) => transcript::transcript(args).await,
+        Top::Redact(args) => transcript::redact_stdin(&args),
         Top::Worker(args) => client::worker(args).await,
     }
 }

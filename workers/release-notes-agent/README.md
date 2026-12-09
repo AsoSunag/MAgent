@@ -64,10 +64,11 @@ node dist/main.js --repo /path/to/repo      # or run it from the repo, or set RE
 | `SUMMARY_MODEL` | `claude-haiku-5-5` | the summariser's model |
 | `TRANSLATION_MODEL` | the drafter's | the translator's model |
 | `RELEASE_NOTES_REPO`, `--repo` | the current directory | the git repository to read |
+| `MAGENT_FAKE_MODELS` | off | `1`: every role answers with the fakes in `src/fakes.ts` instead of Claude and reports `<version>+fake`; for CI and a Quickstart with no API key |
 | `--poll-ms` | 5000 | wait between claims when nothing is queued |
 | `--once` | off | work one task (or find none) and exit |
 
-The model needs Claude credentials the Agent SDK can use: `ANTHROPIC_API_KEY`, or a signed-in Claude Code.
+The model needs Claude credentials the Agent SDK can use: `ANTHROPIC_API_KEY`, or a signed-in Claude Code. With `MAGENT_FAKE_MODELS=1` no model is called and none is needed.
 
 ## What it does
 

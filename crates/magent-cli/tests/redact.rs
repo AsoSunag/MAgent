@@ -168,3 +168,79 @@ fn a_transcript_that_is_not_text_is_refused() {
     assert!(out.get_output().stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("not UTF-8"));
 }
+
+/// Week 4, T2.1: `redact_cli_masks_planted_tokens`. `board redact` masks a
+/// demo result piped through it: board, GitHub and Anthropic tokens and a
+/// secret environment value go; the rest, line endings and accents
+/// included, comes back byte for byte.
+#[test]
+fn redact_cli_masks_planted_tokens() {
+    let admin = format!("mgt_{}", "0123456789abcdef".repeat(4));
+    let github = ["gh", "p_", "R4nd0mT0k3nF0rT3st1ngPurp0s3sOnly42"].concat();
+    let anthropic = [
+        "sk-",
+        "ant-api03-",
+        "Q2x1ZGVTZWNyZXRLZXlGb3JUZXN0aW5nT25seQ-AA",
+    ]
+    .concat();
+    let env_value = "plain-env-value-1234";
+    let text = format!(
+        "# Notes de version v0.2..v0.3\r\n\r\n- #17 Réclamer est plus rapide ({admin})\r\n\
+         - #18 git push with {github}\r\n- #19 key {anthropic} and {env_value}\r\n\
+         - commit 00283b7c1f2e3d4c5b6a79881726354433221100\r\n"
+    );
+
+    let out = Command::new(BOARD)
+        .arg("redact")
+        .env(ENV_NAME, env_value)
+        .write_stdin(text.clone())
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    for secret in [&admin, &github, &anthropic, &env_value.to_owned()] {
+        assert!(
+            !stdout.contains(secret.as_str()),
+            "{secret} survived: {stdout}"
+        );
+    }
+    for kind in ["board", "github", "anthropic", "env"] {
+        assert!(stdout.contains(&format!("[REDACTED:{kind}]")), "{stdout}");
+    }
+    let expected = text
+        .replace(&admin, "[REDACTED:board]")
+        .replace(&github, "[REDACTED:github]")
+        .replace(&anthropic, "[REDACTED:anthropic]")
+        .replace(env_value, "[REDACTED:env]");
+    assert_eq!(stdout, expected);
+    // Quiet by default, so a script can pipe through it.
+    assert!(out.get_output().stderr.is_empty());
+
+    // With --summary, the counts go to stderr.
+    let out = Command::new(BOARD)
+        .args(["redact", "--summary"])
+        .write_stdin(format!("token {admin}\n"))
+        .assert()
+        .success();
+    assert_eq!(
+        String::from_utf8_lossy(&out.get_output().stdout),
+        "token [REDACTED:board]\n"
+    );
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("1 (1 board) redactions"));
+
+    // Text with nothing secret passes unchanged.
+    Command::new(BOARD)
+        .arg("redact")
+        .write_stdin("nothing to hide\n")
+        .assert()
+        .success()
+        .stdout("nothing to hide\n");
+
+    // Fails closed: input that is not UTF-8 prints nothing.
+    let out = Command::new(BOARD)
+        .arg("redact")
+        .write_stdin(vec![0xff, 0xfe, 0x00, 0x41])
+        .assert()
+        .failure();
+    assert!(out.get_output().stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("not UTF-8"));
+}

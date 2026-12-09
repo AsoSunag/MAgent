@@ -6,6 +6,8 @@ import { DEFAULT_MODEL, isReadOnlyGit, promptFor, readOnly } from "../src/claude
 import { BoardClient, BoardError } from "../src/client.js";
 import { modelVersion } from "../src/claude.js";
 import { ConfigError, loadConfig } from "../src/config.js";
+import { FAKE_VERSION, FakeDrafter, FakeTranslator, fakeModelsOn } from "../src/fakes.js";
+import { roleFor } from "../src/role-for.js";
 import { MAX_CHILDREN, planFor, RunInputs } from "../src/planner.js";
 import { summariesOf } from "../src/roles.js";
 import { summaryPrompt } from "../src/summariser.js";
@@ -196,6 +198,28 @@ describe("worker versions", () => {
   });
 });
 
+describe("the fake models", () => {
+  const signal = new AbortController().signal;
+
+  it("draft in the run's language and translate the heading", async () => {
+    const drafter = new FakeDrafter();
+    const fr = await drafter.draft({
+      taskId: "t1",
+      title: "Notes",
+      range: "v0.2..v0.3",
+      language: "fr",
+      summaries: [{ pr: 17, summary: "PR 17: Faster claims." }],
+      signal,
+    });
+    expect(fr).toBe("# Notes de version v0.2..v0.3\n\n- #17 PR 17: Faster claims.");
+    const translator = new FakeTranslator();
+    expect(await translator.translate({ taskId: "t2", markdown: fr, language: "en", signal }))
+      .toBe("# Release notes v0.2..v0.3\n\n- #17 PR 17: Faster claims.");
+    expect(await translator.translate({ taskId: "t3", markdown: "Hallo", language: "de", signal }))
+      .toBe("[de] Hallo");
+  });
+});
+
 describe("the configuration", () => {
   const env = { BOARD_URL: "http://127.0.0.1:7700", BOARD_TOKEN: "mgt_x" };
 
@@ -208,6 +232,7 @@ describe("the configuration", () => {
       repo: "/repo",
       pollMs: 5000,
       once: false,
+      fakeModels: false,
     });
     expect(DEFAULT_MODEL).toBe("claude-opus-5-5");
   });
@@ -231,6 +256,26 @@ describe("the configuration", () => {
     expect(loadConfig({ ...env, TRANSLATION_MODEL: "m3" }, ["--role", "translator"], "/").model)
       .toBe("m3");
     expect(() => loadConfig(env, ["--role", "deployer"], "/")).toThrow(ConfigError);
+  });
+
+  it("turns fake models on with MAGENT_FAKE_MODELS=1, with no model and a +fake version", () => {
+    expect(fakeModelsOn({ MAGENT_FAKE_MODELS: "1" })).toBe(true);
+    expect(fakeModelsOn({ MAGENT_FAKE_MODELS: "true" })).toBe(true);
+    for (const off of [undefined, "", "0", "false", "yes"]) {
+      expect(fakeModelsOn({ MAGENT_FAKE_MODELS: off })).toBe(false);
+    }
+    const fake = { ...env, MAGENT_FAKE_MODELS: "1" };
+    expect(FAKE_VERSION).toBe(`${VERSION}+fake`);
+    for (const role of ["planner", "summariser", "drafter", "translator"]) {
+      const config = loadConfig(fake, ["--role", role], "/repo");
+      expect(config.fakeModels).toBe(true);
+      expect(config).not.toHaveProperty("model");
+      expect(roleFor(config).version).toBe(FAKE_VERSION);
+    }
+    // Without it, no role reports a fake version.
+    for (const role of ["planner", "summariser", "drafter", "translator"]) {
+      expect(roleFor(loadConfig(env, ["--role", role], "/repo")).version).not.toContain("+fake");
+    }
   });
 
   it("refuses a missing token, a bad URL or an unknown flag", () => {

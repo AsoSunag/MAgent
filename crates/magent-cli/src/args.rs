@@ -37,6 +37,9 @@ pub enum Top {
     Reject(RejectArgs),
     /// Redact and upload Claude Code session transcripts to a claim.
     Transcript(TranscriptArgs),
+    /// Mask secrets in any text: reads stdin, writes it to stdout with the
+    /// transcript redaction's rules applied.
+    Redact(RedactStdinArgs),
     /// Register workers and change them: the admin token's commands.
     Worker(WorkerArgs),
     /// Check the tasks and workers tables against the event log, or rebuild
@@ -355,6 +358,13 @@ pub struct AttachArgs {
 #[derive(Debug, Args)]
 pub struct RedactArgs {
     pub file: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct RedactStdinArgs {
+    /// Also print how many secrets of each kind came out, to stderr.
+    #[arg(long)]
+    pub summary: bool,
 }
 
 #[derive(Debug, Args)]

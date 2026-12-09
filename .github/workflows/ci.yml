@@ -50,3 +50,63 @@ jobs:
       - run: npx tsc --noEmit
       - run: npx eslint .
       - run: npx vitest run
+
+  # T2.4: the demo end to end under Windows PowerShell 5.1 (powershell.exe,
+  # not pwsh), with fake models and every review approved by -Yes. Runs as
+  # the README tells Windows users to: -ExecutionPolicy Bypass, npm.cmd.
+  demo-ps51:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the demo's range is two merged PRs of this history
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: $PSVersionTable.PSVersion; if ($PSVersionTable.PSVersion.Major -ne 5) { exit 1 }
+      - run: cargo build -p magent-cli; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            workers/release-notes-agent/package-lock.json
+            connectors/github-intake/package-lock.json
+      - name: npm ci and build both packages
+        run: |
+          foreach ($package in 'workers\release-notes-agent', 'connectors\github-intake') {
+            Push-Location $package
+            npm.cmd ci; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            npm.cmd run build; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Pop-Location
+          }
+      - run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\demo-ci.ps1; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: the demo's logs
+        if: always()
+        run: Get-ChildItem .magent\demo\*.log, .magent\demo-ci\*.log -ErrorAction SilentlyContinue | ForEach-Object { "=== $($_.Name)"; Get-Content $_.FullName -Encoding UTF8 }
+
+  # The same run with scripts/demo.sh on Ubuntu.
+  demo-sh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p magent-cli
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: workers/release-notes-agent/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: workers/release-notes-agent
+      - run: scripts/demo-ci.sh
+      - name: the demo's logs
+        if: always()
+        run: for f in .magent/demo/*.log .magent/demo-ci/*.log; do [ -f "$f" ] && { echo "=== $f"; cat "$f"; }; done; true

@@ -3,7 +3,8 @@
 // as its own registered worker, and a person approving and signing off. One
 // run shows every rung: L4 plan and summaries, the L2 draft, the L3
 // translation (the type's first result is sampled for review) and the L0
-// sign-off. No model is called.
+// sign-off. No model is called: the roles run the fakes that
+// MAGENT_FAKE_MODELS=1 selects (T2.2).
 
 import { execFileSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -13,40 +14,10 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { BoardClient } from "../src/client.js";
-import type { DraftRequest, Drafter } from "../src/drafter.js";
+import { FAKE_VERSION, FakeDrafter, FakeSummariser, FakeTranslator } from "../src/fakes.js";
 import { drafterRole, plannerRole, type Role, summariserRole, translatorRole } from "../src/roles.js";
-import type { SummaryRequest, Summariser } from "../src/summariser.js";
-import type { TranslateRequest, Translator } from "../src/translator.js";
 import { workOne } from "../src/worker.js";
 import { Board } from "./board.js";
-
-class FakeSummariser implements Summariser {
-  readonly version = "fake-summary.1";
-  summarise({ pr }: SummaryRequest): Promise<string> {
-    return Promise.resolve(`PR ${pr} makes claims faster.`);
-  }
-}
-
-class FakeDrafter implements Drafter {
-  readonly version = "fake-draft.1";
-  readonly requests: Omit<DraftRequest, "signal">[] = [];
-  draft({ signal, ...request }: DraftRequest): Promise<string> {
-    signal.throwIfAborted();
-    this.requests.push(request);
-    const lines = (request.summaries ?? []).map((s) => `- #${s.pr} ${s.summary}`);
-    return Promise.resolve([`# Notes de version ${request.range}`, "", ...lines].join("\n"));
-  }
-}
-
-class FakeTranslator implements Translator {
-  readonly version = "fake-translate.1";
-  readonly requests: Omit<TranslateRequest, "signal">[] = [];
-  translate({ signal, ...request }: TranslateRequest): Promise<string> {
-    signal.throwIfAborted();
-    this.requests.push(request);
-    return Promise.resolve(request.markdown.replace("Notes de version", "Release notes"));
-  }
-}
 
 /** A throwaway repo with two GitHub-style PR merges between v0.1 and v0.2. */
 function makeRepo(dir: string): void {
@@ -116,7 +87,7 @@ describe("the demo run", () => {
     const drafter = new FakeDrafter();
     const translator = new FakeTranslator();
     const roles = {
-      planner: plannerRole(repo),
+      planner: plannerRole(repo, undefined, FAKE_VERSION),
       summariser: summariserRole(new FakeSummariser()),
       drafter: drafterRole(drafter),
       translator: translatorRole(translator),
@@ -171,8 +142,8 @@ describe("the demo run", () => {
       range: "v0.1..v0.2",
       language: "fr",
       summaries: [
-        { pr: 12, title: "Make claims faster", summary: "PR 12 makes claims faster." },
-        { pr: 14, title: "Add board task tree", summary: "PR 14 makes claims faster." },
+        { pr: 12, title: "Make claims faster", summary: "PR 12: Make claims faster." },
+        { pr: 14, title: "Add board task tree", summary: "PR 14: Add board task tree." },
       ],
     });
     await board.cli(board.humanToken, ["approve", draft?.id ?? ""]);
@@ -188,7 +159,7 @@ describe("the demo run", () => {
       {
         taskId: translation?.id,
         language: "en",
-        markdown: "# Notes de version v0.1..v0.2\n\n- #12 PR 12 makes claims faster.\n- #14 PR 14 makes claims faster.",
+        markdown: "# Notes de version v0.1..v0.2\n\n- #12 PR 12: Make claims faster.\n- #14 PR 14: Add board task tree.",
       },
     ]);
     await board.cli(board.humanToken, ["approve", translation?.id ?? ""]);
@@ -216,17 +187,17 @@ describe("the demo run", () => {
       final.map((t) => [t.task_type, [t.submission?.worker, t.submission?.worker_version]]),
     );
     expect(Object.fromEntries(versions)).toMatchObject({
-      "release-notes.draft": ["release-notes-agent", "fake-draft.1"],
-      translate: ["release-notes-translator", "fake-translate.1"],
+      "release-notes.draft": ["release-notes-agent", FAKE_VERSION],
+      translate: ["release-notes-translator", FAKE_VERSION],
       "sign-off": ["gautier", expect.anything()],
     });
     const runEvents = await board.events(runId);
     const runSubmit = runEvents.find((e) => e.kind.type === "result_submitted");
-    expect(runSubmit?.kind.worker_version).toBe(roles.planner.version);
+    expect(runSubmit?.kind.worker_version).toBe(FAKE_VERSION);
     const summaryIds = (await child("summarise-pr")).map((t) => t.id);
     for (const id of summaryIds) {
       const submitted = (await board.events(id)).find((e) => e.kind.type === "result_submitted");
-      expect(submitted?.kind.worker_version).toBe("fake-summary.1");
+      expect(submitted?.kind.worker_version).toBe(FAKE_VERSION);
     }
   });
 });

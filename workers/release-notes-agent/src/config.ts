@@ -3,6 +3,7 @@
 
 import { DEFAULT_SUMMARY_MODEL } from "./claude.js";
 import { DEFAULT_MODEL } from "./claude-drafter.js";
+import { fakeModelsOn } from "./fakes.js";
 import { ROLE_NAMES, type RoleName } from "./roles.js";
 
 export interface Config {
@@ -10,8 +11,10 @@ export interface Config {
   boardToken: string;
   /** Which task type this process works; each role is its own worker. */
   role: RoleName;
-  /** The role's Claude model; the planner, which is code, has none. */
+  /** The role's Claude model; the planner, which is code, has none, nor has a fake. */
   model?: string;
+  /** MAGENT_FAKE_MODELS=1: answer with the fakes, report `<version>+fake`, call no model. */
+  fakeModels: boolean;
   /** The git repository the notes are about. */
   repo: string;
   pollMs: number;
@@ -37,6 +40,7 @@ Environment:
   SUMMARY_MODEL        the summariser's model (default ${DEFAULT_SUMMARY_MODEL})
   TRANSLATION_MODEL    the translator's model (default: the drafter's)
   RELEASE_NOTES_REPO   the git repository to read (default: the current directory)
+  MAGENT_FAKE_MODELS   1: answer with fakes instead of Claude, as version <version>+fake
 
 Options:
   --role ROLE   drafter, planner, summariser or translator (default drafter)
@@ -70,6 +74,7 @@ export function loadConfig(
     repo: env.RELEASE_NOTES_REPO?.trim() || cwd,
     pollMs: 5000,
     once: false,
+    fakeModels: fakeModelsOn(env),
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -103,7 +108,7 @@ export function loadConfig(
         throw new ConfigError(`unknown argument: ${String(arg)}`);
     }
   }
-  const model = modelFor(config.role, env);
+  const model = config.fakeModels ? undefined : modelFor(config.role, env);
   if (model !== undefined) config.model = model;
   return config;
 }

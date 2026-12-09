@@ -95,7 +95,7 @@ A result counts under the version of the worker that produced it, which `result_
 
 ## The demo
 
-`scripts/demo.sh` (or `scripts\demo.ps1` in Windows PowerShell) runs one release-notes run end to end on a board you started. It registers a worker for each role (or rotates its token if it exists), starts the four worker roles and, with `--intake-env FILE` (`-IntakeEnv`), the GitHub intake with the settings in that file, then waits for a run: from a labelled issue, or created at once with `--range v0.2..v0.3` (`-Range`). It prints the run's tree as it moves, shows each result that waits for a person and asks to approve or reject it, asks for the sign-off (ship or hold) and does it with the person's token, and ends with `board metrics`. The env file holds one `KEY=value` per line, no `export`, with any value that has spaces, `$` or `\` in single quotes, so both scripts read it alike (`demo.sh` sources it, `demo.ps1` parses it); the intake itself reads only its environment. The admin token comes from `BOARD_ADMIN_TOKEN` or a hidden prompt; the workers' tokens and logs go to `.magent/demo/`, which git ignores. Ctrl-C stops the workers.
+`scripts/demo.sh` (or `scripts\demo.ps1` in Windows PowerShell) runs one release-notes run end to end on a board you started. It registers a worker for each role (or rotates its token if it exists), starts the four worker roles and, with `--intake-env FILE` (`-IntakeEnv`), the GitHub intake with the settings in that file, then waits for a run: from a labelled issue, or created at once with `--range v0.2..v0.3` (`-Range`). It prints the run's tree as it moves, shows each result that waits for a person and asks to approve or reject it, asks for the sign-off (ship or hold) and does it with the person's token, and ends with `board metrics`. The env file holds one `KEY=value` per line, no `export`, with any value that has spaces, `$` or `\` in single quotes, so both scripts read it alike (`demo.sh` sources it, `demo.ps1` parses it); the intake itself reads only its environment. The admin token comes from `BOARD_ADMIN_TOKEN` or a hidden prompt; the workers' tokens and logs go to `.magent/demo/`, which git ignores. Each start appends to the logs after a dated `--- start ---` or `--- restart ---` line, so a restarted script keeps the first attempt's log. Every result and tree the scripts print goes through `board redact` first, which reads stdin and writes it back with the transcript redaction's rules applied (`--summary` adds the counts on stderr). Ctrl-C stops the workers.
 
 ```sh
 cargo build --release -p magent-cli
@@ -106,7 +106,20 @@ git tag v0.2 <commit> && git tag v0.3 <commit>   # the range the notes cover
 scripts/demo.sh --range v0.2..v0.3         # or --intake-env ~/.magent/github-intake.env and label an issue
 ```
 
-The workers use real models (the summaries with `claude-haiku-5-5`, the draft and the translation with `claude-opus-5-5`), so they need `ANTHROPIC_API_KEY` or a signed-in Claude Code, and a run costs money. `demo_run_reaches_done_with_fakes` in the worker package is the same run with fake models, in CI.
+In Windows PowerShell 5.1, where the execution policy blocks `npm.ps1`, call `npm.cmd`, and run the script with the policy bypassed for that one process:
+
+```powershell
+cargo build --release -p magent-cli
+cd workers\release-notes-agent; npm.cmd ci; npm.cmd run build; cd ..\..
+cd connectors\github-intake; npm.cmd ci; npm.cmd run build; cd ..\..
+target\release\board.exe serve            # in its own window; note the admin token
+git tag v0.2 <commit>; git tag v0.3 <commit>
+powershell.exe -ExecutionPolicy Bypass -File scripts\demo.ps1 -Range v0.2..v0.3
+```
+
+The workers use real models (the summaries with `claude-haiku-5-5`, the draft and the translation with `claude-opus-5-5`), so they need `ANTHROPIC_API_KEY` or a signed-in Claude Code, and a run costs money. With `MAGENT_FAKE_MODELS=1` every role answers with the fakes of `demo_run_reaches_done_with_fakes` instead: no key, no cost, and each result is versioned `<version>+fake`, so `board metrics` keeps fake runs apart from real ones. Only then do the scripts take `--yes` (`-Yes`), which approves every review and ships without asking; with real models a person always decides.
+
+CI runs the whole demo that way on every push: `demo-ps51` runs `scripts\demo-ci.ps1` under `powershell.exe` 5.1 on `windows-latest`, and `demo-sh` runs `scripts/demo-ci.sh` on Ubuntu. Each serves a fresh board, tags the checkout's last two merged PRs as `v0.0.1..v0.0.2`, runs the demo with `--yes`, and fails unless the run reaches done and `board metrics` shows every rung (L4, L3, L2, L0) with only `+fake` versions. Both run locally too, after the builds above.
 
 ## Session transcripts
 
