@@ -131,7 +131,8 @@ export function taskLink(base: string | undefined, id: string): string | undefin
 export function isLoopback(url: string): boolean {
   let host: string;
   try {
-    host = new URL(url).hostname.toLowerCase();
+    // `localhost.` is the same name, fully qualified.
+    host = new URL(url).hostname.toLowerCase().replace(/\.$/, "");
   } catch {
     return false;
   }

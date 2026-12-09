@@ -165,6 +165,7 @@ describe("the App path", () => {
   it("asks github.com for the current version, and a server elsewhere only when told", () => {
     expect(apiVersionFor(undefined)).toBe(GITHUB_API_VERSION);
     expect(apiVersionFor("https://api.github.com")).toBe(GITHUB_API_VERSION);
+    expect(apiVersionFor("https://api.octo.ghe.com")).toBe(GITHUB_API_VERSION);
     expect(apiVersionFor("https://ghe.example/api/v3")).toBeUndefined();
     expect(apiVersionFor("https://ghe.example/api/v3", "2022-11-28")).toBe("2022-11-28");
   });

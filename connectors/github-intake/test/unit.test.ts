@@ -262,6 +262,7 @@ describe("write-back", () => {
       "http://127.0.0.1:7700",
       "http://127.1.2.3",
       "http://localhost:7700/",
+      "http://localhost.:7700",
       "http://board.localhost",
       "http://[::1]:7700",
       "http://0.0.0.0:7700",

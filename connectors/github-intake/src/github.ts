@@ -112,15 +112,19 @@ export const GITHUB_API_VERSION = "2026-03-10";
 
 /**
  * The API version to ask for: the one given (GITHUB_API_VERSION), else
- * `GITHUB_API_VERSION` on github.com, else none. A GitHub Enterprise Server
- * answers a version it does not know with 400, so there the server's own
- * default stands unless one is set.
+ * `GITHUB_API_VERSION` on github.com and ghe.com, else none. A GitHub
+ * Enterprise Server answers a version it does not know with 400, so there
+ * the server's own default stands unless one is set.
  */
 export function apiVersionFor(baseUrl: string | undefined, given?: string): string | undefined {
   if (given !== undefined) return given;
   if (baseUrl === undefined) return GITHUB_API_VERSION;
   try {
-    return new URL(baseUrl).hostname === "api.github.com" ? GITHUB_API_VERSION : undefined;
+    const host = new URL(baseUrl).hostname;
+    // github.com, and GitHub Enterprise Cloud with data residency
+    // (`api.<subdomain>.ghe.com`), which follows github.com's versions.
+    const cloud = host === "api.github.com" || /^api\.[a-z0-9-]+\.ghe\.com$/.test(host);
+    return cloud ? GITHUB_API_VERSION : undefined;
   } catch {
     return undefined;
   }
