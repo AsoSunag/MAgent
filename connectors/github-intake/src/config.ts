@@ -1,19 +1,18 @@
 // The intake's configuration: the board's URL and a connector:github token,
-// the repository, and the GitHub App's id and private key.
+// the repository, how to sign in to GitHub (a token, or a GitHub App's id
+// and private key), and the webhook's port and secret.
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { splitRepo } from "./github.js";
+import { splitRepo, type GitHubAuth } from "./github.js";
 
 export interface Config {
   boardUrl: string;
   boardToken: string;
   /** `owner/repo`. */
   repo: string;
-  appId: string;
-  privateKey: string;
-  installationId?: number;
+  auth: GitHubAuth;
   githubApiUrl?: string;
   /** Overrides the bot account read from `GET /app`. */
   botLogin?: string;
@@ -21,32 +20,54 @@ export interface Config {
   statePath: string;
   pollSeconds: number;
   once: boolean;
+  /** The webhook receiver; absent when no port is set. */
+  webhook?: { port: number; host: string; secret: string; deliveriesPath: string };
+  /** Seconds between write-back passes; 0 turns the write-back off. */
+  writeBackSeconds: number;
+  /** The base of task links in status comments. */
+  boardPublicUrl: string;
 }
 
 export const DEFAULT_POLL_SECONDS = 180;
 export const DEFAULT_STATE = ".github-intake-state.json";
+export const DEFAULT_DELIVERIES = ".github-intake-deliveries.json";
+export const DEFAULT_WRITE_BACK_SECONDS = 30;
+export const DEFAULT_WEBHOOK_HOST = "127.0.0.1";
 
-export const USAGE = `Usage: github-intake [--once] [--poll-seconds N]
+export const USAGE = `Usage: github-intake [--once] [--poll-seconds N] [--webhook-port N] [--write-back-seconds N]
 
-Turns labelled GitHub issues into board tasks. Each task type whose policy
-has an intake block (intake: { github: { label: ... } }) takes the issues
-carrying that label. Stop it with Ctrl-C.
+Turns labelled GitHub issues into board tasks, and writes each task's
+status back to its issue. Each task type whose policy has an intake block
+(intake: { github: { label: ... } }) takes the issues carrying that label.
+Issues arrive through the poller, and through the webhook when a port is
+set. Stop it with Ctrl-C.
 
 Environment:
   BOARD_URL                    the board's base URL (required)
   BOARD_TOKEN                  a connector token, from board worker register --kind connector (required)
+  BOARD_PUBLIC_URL             the base of task links in status comments (default BOARD_URL)
   GITHUB_REPO                  owner/repo to read issues from (required)
-  GITHUB_APP_ID                the GitHub App's id (required)
+
+  Sign in to GitHub with a token, or as a GitHub App (one of the two):
+  GITHUB_TOKEN                 a fine-grained token for the repo with Issues: read and write
+  GITHUB_APP_ID                the GitHub App's id
   GITHUB_APP_PRIVATE_KEY       the App's private key, PEM (or GITHUB_APP_PRIVATE_KEY_FILE)
   GITHUB_APP_PRIVATE_KEY_FILE  a file holding the App's private key
   GITHUB_INSTALLATION_ID       the App's installation on the repo (default: looked up)
-  GITHUB_API_URL               default https://api.github.com
   GITHUB_BOT_LOGIN             the App's bot account (default: <app slug>[bot])
+
+  GITHUB_API_URL               default https://api.github.com
   INTAKE_STATE                 the poll cursor's file (default ${DEFAULT_STATE})
+  WEBHOOK_PORT                 serve POST /github/webhook on this port (default: no webhook)
+  WEBHOOK_HOST                 the address to listen on (default ${DEFAULT_WEBHOOK_HOST})
+  WEBHOOK_SECRET               the webhook's secret (or WEBHOOK_SECRET_FILE); required with a port
+  WEBHOOK_DELIVERIES           the delivery ids' file (default ${DEFAULT_DELIVERIES})
 
 Options:
-  --once            poll once and exit
-  --poll-seconds N  seconds between polls (default ${DEFAULT_POLL_SECONDS})`;
+  --once                  poll once, write back once and exit
+  --poll-seconds N        seconds between polls (default ${DEFAULT_POLL_SECONDS})
+  --webhook-port N        as WEBHOOK_PORT
+  --write-back-seconds N  seconds between write-back passes (default ${DEFAULT_WRITE_BACK_SECONDS}; 0: off)`;
 
 export class ConfigError extends Error {
   override readonly name = "ConfigError";
@@ -75,45 +96,34 @@ export function loadConfig(
   } catch {
     throw new ConfigError(`GITHUB_REPO must be owner/repo, got ${repo}`);
   }
-  const appId = required("GITHUB_APP_ID");
-
-  let privateKey = env.GITHUB_APP_PRIVATE_KEY?.trim();
-  const keyFile = env.GITHUB_APP_PRIVATE_KEY_FILE?.trim();
-  if (!privateKey && keyFile) {
-    try {
-      privateKey = readFileSync(resolve(cwd, keyFile), "utf8").trim();
-    } catch (error) {
-      throw new ConfigError(`cannot read GITHUB_APP_PRIVATE_KEY_FILE: ${String(error)}`);
-    }
-  }
-  if (!privateKey) {
-    throw new ConfigError("GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_FILE is not set");
-  }
-  // A key pasted into one line of an .env file keeps its newlines as \n.
-  privateKey = privateKey.replace(/\\n/g, "\n");
+  const auth = githubAuth(env, cwd);
+  const secret = secretFrom(env, cwd, "WEBHOOK_SECRET");
 
   const config: Config = {
     boardUrl,
     boardToken,
     repo,
-    appId,
-    privateKey,
+    auth,
     statePath: resolve(cwd, env.INTAKE_STATE?.trim() || DEFAULT_STATE),
     pollSeconds: DEFAULT_POLL_SECONDS,
     once: false,
+    writeBackSeconds: DEFAULT_WRITE_BACK_SECONDS,
+    boardPublicUrl: env.BOARD_PUBLIC_URL?.trim() || boardUrl,
   };
-  const installation = env.GITHUB_INSTALLATION_ID?.trim();
-  if (installation) {
-    const id = Number(installation);
-    if (!Number.isSafeInteger(id) || id < 1) {
-      throw new ConfigError(`GITHUB_INSTALLATION_ID must be a number, got ${installation}`);
-    }
-    config.installationId = id;
-  }
+  let port = env.WEBHOOK_PORT?.trim()
+    ? portNumber(env.WEBHOOK_PORT.trim(), "WEBHOOK_PORT")
+    : undefined;
   const api = env.GITHUB_API_URL?.trim();
   if (api) config.githubApiUrl = api;
   const bot = env.GITHUB_BOT_LOGIN?.trim();
-  if (bot) config.botLogin = bot;
+  if (bot) {
+    if (auth.kind === "token") {
+      // A token acts as a person: skipping their events would skip the
+      // labels they set. Its own writes are told apart by their markers.
+      throw new ConfigError("GITHUB_BOT_LOGIN goes with a GitHub App, not with GITHUB_TOKEN");
+    }
+    config.botLogin = bot;
+  }
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -125,9 +135,79 @@ export function loadConfig(
         throw new ConfigError("--poll-seconds needs a whole number of at least 10");
       }
       config.pollSeconds = n;
+    } else if (arg === "--webhook-port") {
+      port = portNumber(argv[++i] ?? "", "--webhook-port");
+    } else if (arg === "--write-back-seconds") {
+      const n = Number(argv[++i]);
+      if (!Number.isInteger(n) || n < 0 || (n > 0 && n < 5)) {
+        throw new ConfigError("--write-back-seconds needs 0 (off) or a whole number of at least 5");
+      }
+      config.writeBackSeconds = n;
     } else {
       throw new ConfigError(`unknown argument ${String(arg)}`);
     }
   }
+  if (port !== undefined) {
+    if (secret === undefined) {
+      throw new ConfigError("the webhook needs WEBHOOK_SECRET or WEBHOOK_SECRET_FILE");
+    }
+    if (secret.length < 16) throw new ConfigError("WEBHOOK_SECRET must be at least 16 characters");
+    config.webhook = {
+      port,
+      host: env.WEBHOOK_HOST?.trim() || DEFAULT_WEBHOOK_HOST,
+      secret,
+      deliveriesPath: resolve(cwd, env.WEBHOOK_DELIVERIES?.trim() || DEFAULT_DELIVERIES),
+    };
+  }
   return config;
+}
+
+/** A token, or a GitHub App's id and key: exactly one of the two. */
+function githubAuth(env: Record<string, string | undefined>, cwd: string): GitHubAuth {
+  const token = env.GITHUB_TOKEN?.trim();
+  const appId = env.GITHUB_APP_ID?.trim();
+  if (token && appId) throw new ConfigError("set GITHUB_TOKEN or GITHUB_APP_ID, not both");
+  if (token) return { kind: "token", token };
+  if (!appId) throw new ConfigError("GITHUB_TOKEN or GITHUB_APP_ID is not set");
+
+  let privateKey = secretFrom(env, cwd, "GITHUB_APP_PRIVATE_KEY");
+  if (!privateKey) {
+    throw new ConfigError("GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_FILE is not set");
+  }
+  // A key pasted into one line of an .env file keeps its newlines as \n.
+  privateKey = privateKey.replace(/\\n/g, "\n");
+  const auth: GitHubAuth = { kind: "app", appId, privateKey };
+  const installation = env.GITHUB_INSTALLATION_ID?.trim();
+  if (installation) {
+    const id = Number(installation);
+    if (!Number.isSafeInteger(id) || id < 1) {
+      throw new ConfigError(`GITHUB_INSTALLATION_ID must be a number, got ${installation}`);
+    }
+    auth.installationId = id;
+  }
+  return auth;
+}
+
+/** NAME, or the contents of the file NAME_FILE names. */
+function secretFrom(
+  env: Record<string, string | undefined>,
+  cwd: string,
+  name: string,
+): string | undefined {
+  const value = env[name]?.trim();
+  if (value) return value;
+  const file = env[`${name}_FILE`]?.trim();
+  if (!file) return undefined;
+  try {
+    return readFileSync(resolve(cwd, file), "utf8").trim() || undefined;
+  } catch (error) {
+    throw new ConfigError(`cannot read ${name}_FILE: ${String(error)}`);
+  }
+}
+
+function portNumber(text: string, name: string): number {
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 1 || n > 65535)
+    throw new ConfigError(`${name} must be a port number, got ${text}`);
+  return n;
 }

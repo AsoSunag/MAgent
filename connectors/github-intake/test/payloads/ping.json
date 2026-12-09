@@ -1,0 +1,7 @@
+{
+  "zen": "Design for failure.",
+  "hook_id": 520000001,
+  "hook": { "type": "Repository", "id": 520000001, "events": ["issues", "issue_comment"], "active": true },
+  "repository": { "id": 1100000001, "name": "MAgent", "full_name": "AsoSunag/MAgent", "private": true },
+  "sender": { "login": "AsoSunag", "id": 9293551, "type": "User" }
+}

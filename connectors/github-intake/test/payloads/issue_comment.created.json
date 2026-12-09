@@ -1,0 +1,25 @@
+{
+  "action": "created",
+  "issue": {
+    "url": "https://api.github.com/repos/AsoSunag/MAgent/issues/1",
+    "html_url": "https://github.com/AsoSunag/MAgent/issues/1",
+    "number": 1,
+    "title": "Release notes for v1.3",
+    "user": { "login": "AsoSunag", "id": 9293551, "type": "User" },
+    "labels": [{ "name": "task:release-notes" }],
+    "state": "open",
+    "updated_at": "2026-12-10T09:00:05Z",
+    "body": "```yaml\nrange: v1.2..v1.3\n```"
+  },
+  "comment": {
+    "id": 4100000001,
+    "html_url": "https://github.com/AsoSunag/MAgent/issues/1#issuecomment-4100000001",
+    "user": { "login": "magent-intake[bot]", "id": 250000001, "type": "Bot" },
+    "created_at": "2026-12-10T09:00:05Z",
+    "updated_at": "2026-12-10T09:00:05Z",
+    "author_association": "NONE",
+    "body": "<!-- magent:status task=01JXXXXXXXXXXXXXXXXXXXXXXX -->\n**MAgent** task is **queued**."
+  },
+  "repository": { "id": 1100000001, "name": "MAgent", "full_name": "AsoSunag/MAgent", "private": true },
+  "sender": { "login": "magent-intake[bot]", "id": 250000001, "type": "Bot" }
+}

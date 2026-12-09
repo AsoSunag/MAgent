@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { ConfigError, DEFAULT_POLL_SECONDS, loadConfig } from "../src/config.js";
+import {
+  ConfigError,
+  DEFAULT_POLL_SECONDS,
+  DEFAULT_WRITE_BACK_SECONDS,
+  loadConfig,
+} from "../src/config.js";
 import type { Issue } from "../src/github.js";
 import { splitRepo } from "../src/github.js";
 import {
@@ -14,6 +19,7 @@ import {
   yamlBlock,
 } from "../src/mapping.js";
 import type { PolicyInfo } from "../src/schemas.js";
+import { cell } from "../src/writeback.js";
 
 const RUN: PolicyInfo = {
   task_type: "release-notes.run",
@@ -52,6 +58,8 @@ describe("mapping", () => {
 
   it("maps each intake label to its type", () => {
     expect([...labels.keys()]).toEqual(["task:release-notes", "task:other"]);
+    const own = { ...RUN, task_type: "own", intake: { github: { label: "magent:queued" } } };
+    expect([...labelMap([own]).keys()]).toEqual([]);
   });
 
   it("wants a task for an open issue with one intake label, none otherwise", () => {
@@ -130,13 +138,52 @@ describe("config", () => {
     const config = loadConfig(env, [], "/work");
     expect(config).toMatchObject({
       repo: "AsoSunag/MAgent",
-      appId: "123",
-      privateKey: "-----BEGIN KEY-----\nabc\n-----END KEY-----",
+      auth: { kind: "app", appId: "123", privateKey: "-----BEGIN KEY-----\nabc\n-----END KEY-----" },
       statePath: "/work/.github-intake-state.json",
       pollSeconds: DEFAULT_POLL_SECONDS,
       once: false,
+      writeBackSeconds: DEFAULT_WRITE_BACK_SECONDS,
+      boardPublicUrl: "http://127.0.0.1:7700",
     });
-    expect(config.installationId).toBeUndefined();
+    expect(config.auth).not.toHaveProperty("installationId");
+    expect(config.webhook).toBeUndefined();
+  });
+
+  it("signs in with a token instead of an App", () => {
+    const token = {
+      ...env,
+      GITHUB_APP_ID: undefined,
+      GITHUB_APP_PRIVATE_KEY: undefined,
+      GITHUB_TOKEN: "github_pat_x",
+    };
+    expect(loadConfig(token, [], "/work").auth).toEqual({ kind: "token", token: "github_pat_x" });
+    expect(() => loadConfig({ ...env, GITHUB_TOKEN: "t" }, [], "/work")).toThrow("not both");
+    expect(() => loadConfig({ ...token, GITHUB_BOT_LOGIN: "me" }, [], "/work")).toThrow(
+      "GITHUB_BOT_LOGIN",
+    );
+  });
+
+  it("turns the webhook on with a port and a secret", () => {
+    const secret = "0123456789abcdef";
+    const config = loadConfig(
+      { ...env, WEBHOOK_SECRET: secret, BOARD_PUBLIC_URL: "https://board.example" },
+      ["--webhook-port", "8787", "--write-back-seconds", "0"],
+      "/work",
+    );
+    expect(config).toMatchObject({
+      webhook: {
+        port: 8787,
+        host: "127.0.0.1",
+        secret,
+        deliveriesPath: "/work/.github-intake-deliveries.json",
+      },
+      writeBackSeconds: 0,
+      boardPublicUrl: "https://board.example",
+    });
+    const port = { ...env, WEBHOOK_PORT: "8787" };
+    expect(() => loadConfig(port, [], "/work")).toThrow("WEBHOOK_SECRET");
+    expect(() => loadConfig({ ...port, WEBHOOK_SECRET: "short" }, [], "/work")).toThrow("at least 16");
+    expect(() => loadConfig({ ...env, WEBHOOK_PORT: "http" }, [], "/work")).toThrow("port number");
   });
 
   it("takes options and optional settings", () => {
@@ -146,7 +193,7 @@ describe("config", () => {
       "/work",
     );
     expect(config).toMatchObject({
-      installationId: 42,
+      auth: { installationId: 42 },
       botLogin: "x[bot]",
       statePath: "/work/s.json",
       once: true,
@@ -163,6 +210,8 @@ describe("config", () => {
       [{ GITHUB_INSTALLATION_ID: "x" }, [], "GITHUB_INSTALLATION_ID"],
       [{}, ["--poll-seconds", "1"], "--poll-seconds"],
       [{}, ["--webhook"], "unknown argument"],
+      [{}, ["--write-back-seconds", "2"], "--write-back-seconds"],
+      [{ GITHUB_APP_ID: undefined }, [], "GITHUB_TOKEN or GITHUB_APP_ID"],
     ] as const) {
       expect(() => loadConfig({ ...env, ...patch }, argv, "/work")).toThrow(ConfigError);
       expect(() => loadConfig({ ...env, ...patch }, argv, "/work")).toThrow(message);
@@ -172,5 +221,15 @@ describe("config", () => {
   it("splits owner/repo", () => {
     expect(splitRepo("AsoSunag/MAgent")).toEqual(["AsoSunag", "MAgent"]);
     expect(() => splitRepo("a/b/c")).toThrow();
+  });
+});
+
+describe("write-back", () => {
+  it("escapes child titles for a table cell", () => {
+    expect(cell("Fix | table\nbreak")).toBe("Fix \\| table break");
+    expect(cell("Thanks @someone for #12")).toBe("Thanks @\u200bsomeone for #\u200b12");
+    expect(cell("<b>*x*</b>")).toBe("\\<b\\>\\*x\\*\\</b\\>");
+    expect(cell("a".repeat(120))).toHaveLength(100);
+    expect(cell("&#64;user")).toBe("&amp;#\u200b64;user");
   });
 });

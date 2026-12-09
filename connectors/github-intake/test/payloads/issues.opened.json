@@ -1,0 +1,19 @@
+{
+  "action": "opened",
+  "issue": {
+    "url": "https://api.github.com/repos/AsoSunag/MAgent/issues/1",
+    "html_url": "https://github.com/AsoSunag/MAgent/issues/1",
+    "id": 3700000001,
+    "number": 1,
+    "title": "Release notes for v1.3",
+    "user": { "login": "magent-intake[bot]", "id": 250000001, "type": "Bot" },
+    "labels": [{ "id": 9100000001, "name": "task:release-notes" }],
+    "state": "open",
+    "created_at": "2026-12-10T09:00:01Z",
+    "updated_at": "2026-12-10T09:00:01Z",
+    "body": "```yaml\nrange: v1.2..v1.3\n```"
+  },
+  "repository": { "id": 1100000001, "name": "MAgent", "full_name": "AsoSunag/MAgent", "private": true },
+  "sender": { "login": "magent-intake[bot]", "id": 250000001, "type": "Bot" },
+  "installation": { "id": 60000001 }
+}

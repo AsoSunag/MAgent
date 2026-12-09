@@ -1,6 +1,7 @@
-// The GitHub side of the intake: the issues of one repository, read as a
-// GitHub App installed on it. The poller depends only on `IssueSource`, so
-// the tests run it against a fake.
+// The GitHub side of the intake: the issues of one repository, read and
+// written with a token or as a GitHub App installed on it. The poller, the
+// webhook and the write-back depend only on `IssueSource` and `IssueWriter`,
+// so the tests run them against a fake.
 
 import { createAppAuth } from "@octokit/auth-app";
 import { Octokit } from "@octokit/rest";
@@ -23,8 +24,11 @@ export interface Issue {
 export interface IssueSource {
   /** `owner/repo`. */
   readonly repo: string;
-  /** The App's own account, such as `magent-intake[bot]`, whose issues are skipped. */
-  botLogin(): Promise<string>;
+  /**
+   * The connector's own bot account, such as `magent-intake[bot]`, whose
+   * issues and events are skipped; null when it signs in with a token.
+   */
+  botLogin(): Promise<string | null>;
   /**
    * Issues, not pull requests, updated at or after `since` (every issue
    * when absent), oldest update first.
@@ -32,42 +36,96 @@ export interface IssueSource {
   issuesSince(since: string | undefined): AsyncIterable<Issue>;
 }
 
-export interface AppCredentials {
-  appId: string;
-  privateKey: string;
-  /** Looked up from the repository when absent. */
-  installationId?: number;
+/** A comment on an issue, as the write-back needs it. */
+export interface IssueComment {
+  id: number;
+  body: string;
+  author: string | null;
+}
+
+/**
+ * What the write-back changes on an issue: its status comment, its
+ * `magent:<state>` label and whether it is open. The tests use a fake.
+ */
+export interface IssueWriter {
+  /** The issue as it is now, or null if it is gone. */
+  issue(number: number): Promise<Issue | null>;
+  comments(number: number): Promise<IssueComment[]>;
+  createComment(number: number, body: string): Promise<void>;
+  updateComment(id: number, body: string): Promise<void>;
+  addLabel(number: number, label: string): Promise<void>;
+  removeLabel(number: number, label: string): Promise<void>;
+  close(number: number): Promise<void>;
+}
+
+/**
+ * How the connector signs in to GitHub: a token (a fine-grained personal
+ * access token limited to the repository, or any token with Issues read and
+ * write), or a GitHub App installed on the repository.
+ */
+export type GitHubAuth =
+  | { kind: "token"; token: string }
+  | { kind: "app"; appId: string; privateKey: string; installationId?: number };
+
+export interface GitHubOptions {
+  auth: GitHubAuth;
   /** Such as `https://api.github.com`. */
   baseUrl?: string;
 }
 
-/** The repository's issues, read with a GitHub App installation token. */
-export class GitHubAppSource implements IssueSource {
+/** One repository's issues, read and written through the REST API. */
+export class GitHubRepo implements IssueSource, IssueWriter {
   private readonly owner: string;
   private readonly name: string;
-  private installation: Promise<Octokit> | undefined;
-  private bot: Promise<string> | undefined;
+  private client: Promise<Octokit> | undefined;
+  private bot: Promise<string | null> | undefined;
+  private self: Promise<string> | undefined;
 
   constructor(
     readonly repo: string,
-    private readonly credentials: AppCredentials,
+    private readonly options: GitHubOptions,
   ) {
     const [owner, name] = splitRepo(repo);
     this.owner = owner;
     this.name = name;
   }
 
-  async botLogin(): Promise<string> {
+  /**
+   * The App's bot account (`<slug>[bot]`). A token has none: it acts as a
+   * person, whose own issues and label changes must still count, so the
+   * connector tells its own writes apart by their marker instead.
+   */
+  async botLogin(): Promise<string | null> {
+    const auth = this.options.auth;
+    if (auth.kind === "token") return null;
     this.bot ??= (async () => {
-      const { data } = await this.appClient().rest.apps.getAuthenticated();
+      const { data } = await this.appClient(auth).rest.apps.getAuthenticated();
       if (!data?.slug) throw new Error("GET /app answered without the App's slug");
       return `${data.slug}[bot]`;
     })();
     return this.bot;
   }
 
+  /**
+   * The account the connector writes as: the token's user (`GET /user`),
+   * or the App's bot account. The write-back takes only its own comment as
+   * the status comment.
+   */
+  async selfLogin(): Promise<string> {
+    if (this.options.auth.kind === "app") {
+      const bot = await this.botLogin();
+      if (bot === null) throw new Error("the App has no bot account");
+      return bot;
+    }
+    this.self ??= (async () => {
+      const { data } = await (await this.octokit()).rest.users.getAuthenticated();
+      return data.login;
+    })();
+    return this.self;
+  }
+
   async *issuesSince(since: string | undefined): AsyncIterable<Issue> {
-    const octokit = await this.installationClient();
+    const octokit = await this.octokit();
     const pages = octokit.paginate.iterator(octokit.rest.issues.listForRepo, {
       owner: this.owner,
       repo: this.name,
@@ -81,35 +139,118 @@ export class GitHubAppSource implements IssueSource {
       for (const issue of data) {
         // The issues API lists pull requests too.
         if (issue.pull_request !== undefined) continue;
-        yield {
-          number: issue.number,
-          title: issue.title,
-          body: issue.body ?? "",
-          state: issue.state === "closed" ? "closed" : "open",
-          labels: issue.labels.map((l) => (typeof l === "string" ? l : (l.name ?? ""))),
-          author: issue.user?.login ?? null,
-          updatedAt: issue.updated_at,
-          url: issue.html_url,
-        };
+        yield toIssue(issue);
       }
     }
   }
 
+  async issue(number: number): Promise<Issue | null> {
+    const octokit = await this.octokit();
+    try {
+      const { data } = await octokit.rest.issues.get({
+        owner: this.owner,
+        repo: this.name,
+        issue_number: number,
+      });
+      return data.pull_request === undefined ? toIssue(data) : null;
+    } catch (error) {
+      if (status(error) === 404 || status(error) === 410) return null;
+      throw error;
+    }
+  }
+
+  async comments(number: number): Promise<IssueComment[]> {
+    const octokit = await this.octokit();
+    const comments: IssueComment[] = [];
+    const pages = octokit.paginate.iterator(octokit.rest.issues.listComments, {
+      owner: this.owner,
+      repo: this.name,
+      issue_number: number,
+      per_page: 100,
+    });
+    for await (const { data } of pages) {
+      for (const c of data)
+        comments.push({ id: c.id, body: c.body ?? "", author: c.user?.login ?? null });
+    }
+    return comments;
+  }
+
+  async createComment(number: number, body: string): Promise<void> {
+    const octokit = await this.octokit();
+    await octokit.rest.issues.createComment({
+      owner: this.owner,
+      repo: this.name,
+      issue_number: number,
+      body,
+    });
+  }
+
+  async updateComment(id: number, body: string): Promise<void> {
+    const octokit = await this.octokit();
+    await octokit.rest.issues.updateComment({
+      owner: this.owner,
+      repo: this.name,
+      comment_id: id,
+      body,
+    });
+  }
+
+  async addLabel(number: number, label: string): Promise<void> {
+    const octokit = await this.octokit();
+    await octokit.rest.issues.addLabels({
+      owner: this.owner,
+      repo: this.name,
+      issue_number: number,
+      labels: [label],
+    });
+  }
+
+  async removeLabel(number: number, label: string): Promise<void> {
+    const octokit = await this.octokit();
+    try {
+      await octokit.rest.issues.removeLabel({
+        owner: this.owner,
+        repo: this.name,
+        issue_number: number,
+        name: label,
+      });
+    } catch (error) {
+      // Already gone: someone removed it by hand.
+      if (status(error) !== 404) throw error;
+    }
+  }
+
+  async close(number: number): Promise<void> {
+    const octokit = await this.octokit();
+    await octokit.rest.issues.update({
+      owner: this.owner,
+      repo: this.name,
+      issue_number: number,
+      state: "closed",
+      state_reason: "completed",
+    });
+  }
+
   /** Authenticated as the App itself (a JWT): only for App-level reads. */
-  private appClient(): Octokit {
+  private appClient(auth: Extract<GitHubAuth, { kind: "app" }>): Octokit {
     return new Octokit({
       authStrategy: createAppAuth,
-      auth: { appId: this.credentials.appId, privateKey: this.credentials.privateKey },
+      auth: { appId: auth.appId, privateKey: auth.privateKey },
       ...this.base(),
     });
   }
 
-  /** Authenticated as the App's installation on the repository. */
-  private async installationClient(): Promise<Octokit> {
-    this.installation ??= (async () => {
-      let installationId = this.credentials.installationId;
+  /** The client for the repository: the token, or the App's installation. */
+  private async octokit(): Promise<Octokit> {
+    const auth = this.options.auth;
+    if (auth.kind === "token") {
+      this.client ??= Promise.resolve(new Octokit({ auth: auth.token, ...this.base() }));
+      return this.client;
+    }
+    this.client ??= (async () => {
+      let installationId = auth.installationId;
       if (installationId === undefined) {
-        const { data } = await this.appClient().rest.apps.getRepoInstallation({
+        const { data } = await this.appClient(auth).rest.apps.getRepoInstallation({
           owner: this.owner,
           repo: this.name,
         });
@@ -117,20 +258,50 @@ export class GitHubAppSource implements IssueSource {
       }
       return new Octokit({
         authStrategy: createAppAuth,
-        auth: {
-          appId: this.credentials.appId,
-          privateKey: this.credentials.privateKey,
-          installationId,
-        },
+        auth: { appId: auth.appId, privateKey: auth.privateKey, installationId },
         ...this.base(),
       });
     })();
-    return this.installation;
+    return this.client;
   }
 
   private base(): { baseUrl?: string } {
-    return this.credentials.baseUrl === undefined ? {} : { baseUrl: this.credentials.baseUrl };
+    return this.options.baseUrl === undefined ? {} : { baseUrl: this.options.baseUrl };
   }
+}
+
+/** The fields of a REST issue (or a webhook payload's `issue`) the intake reads. */
+export interface RestIssue {
+  number: number;
+  title: string;
+  body?: string | null;
+  state: string;
+  labels: (string | { name?: string | null })[];
+  user?: { login: string } | null;
+  updated_at: string;
+  html_url: string;
+}
+
+export function toIssue(issue: RestIssue): Issue {
+  return {
+    number: issue.number,
+    title: issue.title,
+    body: issue.body ?? "",
+    state: issue.state === "closed" ? "closed" : "open",
+    labels: issue.labels.map((l) => (typeof l === "string" ? l : (l.name ?? ""))),
+    author: issue.user?.login ?? null,
+    updatedAt: issue.updated_at,
+    url: issue.html_url,
+  };
+}
+
+function status(error: unknown): number | undefined {
+  return typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    typeof error.status === "number"
+    ? error.status
+    : undefined;
 }
 
 /** `owner/repo` into its two parts; throws on anything else. */

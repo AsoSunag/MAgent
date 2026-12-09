@@ -10,6 +10,7 @@ import { dirname } from "node:path";
 
 import type { IssueSource } from "./github.js";
 import { type Action, type Intake } from "./intake.js";
+import { Serial } from "./serial.js";
 
 /** Where the poll cursor is kept between runs. */
 export interface CursorStore {
@@ -89,12 +90,18 @@ export class Poller {
 
   /**
    * Poll every `intervalMs` until `signal` aborts. A failed poll is logged
-   * and retried at the next interval.
+   * and retried at the next interval. Each poll runs in `serial`, which the
+   * webhook and the write-back share.
    */
-  async run(intervalMs: number, signal: AbortSignal, log: (line: string) => void): Promise<void> {
+  async run(
+    intervalMs: number,
+    signal: AbortSignal,
+    log: (line: string) => void,
+    serial = new Serial(),
+  ): Promise<void> {
     while (!signal.aborted) {
       try {
-        const { handled } = await this.pollOnce();
+        const { handled } = await serial.run(() => this.pollOnce());
         const changed = handled.filter((h) => !["unchanged", "skipped"].includes(h.action.kind));
         log(`polled ${handled.length} issue(s), ${changed.length} changed`);
       } catch (error) {

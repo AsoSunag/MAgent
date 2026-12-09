@@ -1,5 +1,5 @@
 // From an issue to the task it asks for: which type (by label), what title
-// and inputs. Pure: no I/O, so the poller and Day 5's webhook share it.
+// and inputs. Pure: no I/O, so the poller and the webhook share it.
 //
 // The issue's text is untrusted. It reaches the task in two ways only: the
 // whole body as `inputs.description`, which the policy marks as untrusted
@@ -22,12 +22,19 @@ export const SOURCE_SYSTEM = "github";
 /** The input that carries the issue's body. */
 export const DESCRIPTION = "description";
 
-/** Each intake label and the type it maps to, from `GET /policies`. */
+/** The write-back's labels start with this; no intake label may (see writeback.ts). */
+export const WRITE_BACK_PREFIX = "magent:";
+
+/**
+ * Each intake label and the type it maps to, from `GET /policies`. A label
+ * starting with `magent:` is left out: the write-back sets and removes
+ * those, and the webhook skips their deliveries as its own.
+ */
 export function labelMap(policies: readonly PolicyInfo[]): Map<string, PolicyInfo> {
   const map = new Map<string, PolicyInfo>();
   for (const policy of policies) {
     const label = policy.intake.github?.label;
-    if (label !== undefined) map.set(label, policy);
+    if (label !== undefined && !label.startsWith(WRITE_BACK_PREFIX)) map.set(label, policy);
   }
   return map;
 }
