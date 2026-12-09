@@ -60,9 +60,16 @@ if (-not $admin) {
 if (-not $admin) { Fail 'no admin token' }
 
 # One `board` call; returns its JSON answer parsed, or $null with -Quiet on failure.
+# The token goes in BOARD_TOKEN, not --token, so it never shows in a process list.
 function Board([string]$token, [string[]]$arguments, [switch]$Quiet) {
     $ErrorActionPreference = 'Continue'
-    $out = & $board @arguments --url $BoardUrl --token $token --json 2>&1
+    $savedToken = $env:BOARD_TOKEN
+    $env:BOARD_TOKEN = $token
+    try {
+        $out = & $board @arguments --url $BoardUrl --json 2>&1
+    } finally {
+        $env:BOARD_TOKEN = $savedToken
+    }
     if ($LASTEXITCODE) {
         if ($Quiet) { return $null }
         Fail ("board $($arguments -join ' ') failed: " + ($out | Out-String).Trim())

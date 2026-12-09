@@ -73,13 +73,14 @@ fi
 [ -n "$admin" ] || fail "no admin token"
 
 # One `board` call as TOKEN; prints its JSON answer. Fails the script unless
-# the first argument is --quiet, which turns a failure into status 1.
+# the first argument is --quiet, which turns a failure into status 1. The
+# token goes in BOARD_TOKEN, not --token, so it never shows in `ps`.
 call() {
   local quiet=0
   if [ "$1" = "--quiet" ]; then quiet=1; shift; fi
   local token="$1"; shift
   local out err="$demo_dir/board.err"
-  if ! out="$("$board" "$@" --url "$board_url" --token "$token" --json 2>"$err")"; then
+  if ! out="$(BOARD_TOKEN="$token" "$board" "$@" --url "$board_url" --json 2>"$err")"; then
     [ "$quiet" = 1 ] && return 1
     fail "board $* failed: $(cat "$err")"
   fi
