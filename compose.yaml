@@ -59,8 +59,10 @@ services:
       # key are not in the container. It is mounted outside /repo, the
       # drafter's working directory, and reached through the image's
       # /repo/.git file (`gitdir: /clone/.git`): git follows it, but the
-      # drafter's Read, Grep and Glob tools stay inside /repo, so
-      # .git/config and any credential in a remote URL are out of reach.
+      # drafter's Read, Grep and Glob tools stay inside /repo, and its Bash
+      # gate refuses git arguments that name a path outside it (no
+      # `diff --no-index`, no absolute or `..` paths), so .git/config and
+      # any credential in a remote URL are out of reach.
       - ./.git:/clone/.git:ro
       # The workers' tokens and logs, kept between runs.
       - demo-state:/magent/.magent

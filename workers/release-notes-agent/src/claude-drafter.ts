@@ -37,8 +37,25 @@ const GIT_READS = new Set([
   "blame",
 ]);
 
-/** git options that write a file or run a configured external program. */
-const GIT_REFUSED_OPTIONS = /^--(output|ext-diff|textconv)\b/;
+/**
+ * git options that write a file, run a configured external program, or read
+ * a file outside the repository (`diff --no-index`, `blame --contents`).
+ */
+const GIT_REFUSED_OPTIONS = /^--(output|ext-diff|textconv|no-index|contents)\b/;
+
+/**
+ * Whether an argument, or an option's `=` value, names a path outside the
+ * working directory: absolute, home-relative or with a `..` segment.
+ * `git diff a b` with either path outside the repository diffs the files
+ * themselves, as if `--no-index` were given, so such paths are refused.
+ * A range like `v1.2..v1.3` has no `..` segment and still passes.
+ */
+function leavesRepo(arg: string): boolean {
+  const eq = arg.indexOf("=");
+  return [arg, eq === -1 ? "" : arg.slice(eq + 1)].some(
+    (path) => /^[/~]/.test(path) || path.split("/").includes(".."),
+  );
+}
 
 /** Shell syntax that could chain, redirect or substitute commands. */
 const SHELL_SYNTAX = /[;&|`$<>(){}\\\n\r]/;
@@ -54,7 +71,7 @@ export function isReadOnlyGit(command: string): boolean {
   if (words[0] !== "git" || words.length < 2) return false;
   const sub = words[1] ?? "";
   const args = words.slice(2).map(unquote);
-  if (args.some((a) => GIT_REFUSED_OPTIONS.test(a))) return false;
+  if (args.some((a) => GIT_REFUSED_OPTIONS.test(a) || leavesRepo(a))) return false;
   if (GIT_READS.has(sub)) return true;
   // `git tag` lists only with -l/--list; any other form may create or delete a tag.
   return sub === "tag" && (args[0] === "-l" || args[0] === "--list");
