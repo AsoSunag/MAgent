@@ -133,8 +133,8 @@ jobs:
           target: board
           tags: ghcr.io/asosunag/magent-board:latest
           load: true
-          cache-from: type=gha,scope=quickstart
-          cache-to: type=gha,scope=quickstart,mode=max
+          cache-from: type=gha,scope=quickstart-board
+          cache-to: type=gha,scope=quickstart-board,mode=max
       - name: build the demo image
         uses: docker/build-push-action@v6
         with:
@@ -142,6 +142,6 @@ jobs:
           target: demo
           tags: ghcr.io/asosunag/magent-demo:latest
           load: true
-          cache-from: type=gha,scope=quickstart
-          cache-to: type=gha,scope=quickstart,mode=max
+          cache-from: type=gha,scope=quickstart-demo
+          cache-to: type=gha,scope=quickstart-demo,mode=max
       - run: scripts/quickstart-ci.sh

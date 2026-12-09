@@ -56,13 +56,18 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
         (Some(token), None) => {
             eprintln!("board: admin token (shown once, keep it safe): {token}")
         }
-        (Some(token), Some(file)) => {
-            file.write(&token)?;
-            eprintln!(
+        (Some(token), Some(file)) => match file.write(&token) {
+            Ok(()) => eprintln!(
                 "board: wrote the admin token to {}, readable by this user only",
                 file.path.display()
-            );
-        }
+            ),
+            // The board already keeps the token's hash, and no later start
+            // issues another: print it rather than lose it.
+            Err(err) => {
+                eprintln!("board: {err:#}");
+                eprintln!("board: admin token (shown once, keep it safe): {token}");
+            }
+        },
         (None, Some(file)) if !file.path.exists() => eprintln!(
             "board: this database issued its admin token on an earlier start; {} does not hold it",
             file.path.display()
