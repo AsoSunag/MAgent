@@ -4,7 +4,7 @@
 
 import { z } from "zod";
 
-import { CommandBody, ErrorBody, Event, Inbox, PolicyInfo, Task, type TaskState } from "./schemas.js";
+import { CommandBody, ErrorBody, Event, Inbox, PolicyInfo, Task, Transcript, type TaskState } from "./schemas.js";
 
 /** Every board request gives up after this long. */
 export const REQUEST_TIMEOUT_MS = 30_000;
@@ -138,8 +138,14 @@ export class BoardClient {
     return this.command("POST", `/leases/${encodeURIComponent(lease)}/release`, {});
   }
 
-  async submit(lease: string, result: unknown): Promise<CommandBody> {
-    return this.command("POST", `/leases/${encodeURIComponent(lease)}/submit`, { result });
+  /** Submit `result`, attaching the uploaded transcripts the user confirmed. */
+  async submit(lease: string, result: unknown, transcripts: readonly string[] = []): Promise<CommandBody> {
+    return this.command("POST", `/leases/${encodeURIComponent(lease)}/submit`, { result, transcripts });
+  }
+
+  /** The transcripts uploaded on a live claim, attached or waiting, for its holder. */
+  async claimTranscripts(lease: string): Promise<Transcript[]> {
+    return this.request(`/leases/${encodeURIComponent(lease)}/transcripts`, z.array(Transcript));
   }
 
   private async command(method: string, path: string, body: unknown): Promise<CommandBody> {

@@ -2,6 +2,9 @@
 // with BOARD_URL and BOARD_TOKEN in its environment.
 
 import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { Client } from "@modelcontextprotocol/client";
@@ -61,6 +64,8 @@ describe("magent-mcp over stdio", () => {
   });
 
   it("claims and submits a task end to end, and a person approves it with the board CLI", async () => {
+    // Claude Code starts the server in the session's directory.
+    const work = await mkdtemp(join(tmpdir(), "magent-stdio-"));
     const reviewer = await board.register({ id: "ana", kind: "human", capabilities: [], owner: "ana" });
     const id = await board.create(board.humanToken, {
       task_type: "chore",
@@ -71,6 +76,7 @@ describe("magent-mcp over stdio", () => {
       command: process.execPath,
       args: [MAIN],
       env: { BOARD_URL: board.url, BOARD_TOKEN: board.copilotToken },
+      cwd: work,
       stderr: "pipe",
     });
     const client = new Client({ name: "stdio-e2e", version: "0.0.0" });
@@ -78,9 +84,14 @@ describe("magent-mcp over stdio", () => {
 
     const claimed = await tool(client, "claim_task", { id });
     expect(claimed.claimed).toBe(true);
+    // The claim left its context where `board transcript hook` looks for it.
+    const claim = JSON.parse(await readFile(join(work, ".magent", "claim.json"), "utf8")) as { task: string };
+    expect(claim.task).toBe(id);
     const submitted = await tool(client, "submit_result", { id, result: { summary: "Added the MCP server" } });
     expect((submitted.task as { state: string }).state).toBe("awaiting_approval");
+    expect(existsSync(join(work, ".magent", "claim.json"))).toBe(false);
     await client.close();
+    await rm(work, { recursive: true, force: true });
 
     // A person, not the copilot's owner, approves with the CLI.
     const approve = spawnSync(boardBinary(), ["approve", id], {

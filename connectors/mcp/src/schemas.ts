@@ -87,13 +87,31 @@ export const DepResult = z.looseObject({
 });
 export type DepResult = z.infer<typeof DepResult>;
 
+/** The upload token a person's claim answers with: it uploads transcripts for that claim only. */
+export const UploadToken = z.looseObject({
+  token: z.string(),
+  expires_at: z.string(),
+});
+export type UploadToken = z.infer<typeof UploadToken>;
+
+/** A transcript uploaded on a claim, as `GET /leases/{id}/transcripts` lists it. */
+export const Transcript = z.looseObject({
+  id: z.string(),
+  session: z.string(),
+  bytes: z.number(),
+  redactions: z.number(),
+  uploaded_at: z.string(),
+  attached_at: z.string().nullable().optional(),
+});
+export type Transcript = z.infer<typeof Transcript>;
+
 /** What an accepted task command answers. */
 export const CommandBody = z.looseObject({
   task: Task.nullable(),
   events: z.array(Event),
   lease: Lease.optional(),
   /** After a person's claim: the claim's transcript upload token, shown once. */
-  upload: z.unknown().optional(),
+  upload: UploadToken.optional(),
   dep_results: z.array(DepResult).default([]),
   cascade: z.array(Event).default([]),
 });
