@@ -91,7 +91,10 @@ jobs:
         env:
           INSTA_UPDATE: "no"
         with:
-          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Claude Pro/Max subscription token from `claude setup-token`, shared with the other Claude workflows.
+          claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Or pay per token with an API key instead:
+          # anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }} # or ${{ steps.app-token.outputs.token }}
           mode: propose # or autofix
           trusted-bots: claude[bot]
