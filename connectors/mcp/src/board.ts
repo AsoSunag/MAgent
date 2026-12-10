@@ -1,10 +1,10 @@
-// The board's read routes, as the MCP server uses them on day 1. It knows
-// only the board's URL and one token, a copilot worker's: the board decides
-// what that token may do, so nothing here widens it.
+// The board's task routes, as the MCP server uses them. It knows only the
+// board's URL and one token, a copilot worker's: the board decides what that
+// token may do, so nothing here widens it.
 
 import { z } from "zod";
 
-import { ErrorBody, Event, Inbox, PolicyInfo, Task, type TaskState } from "./schemas.js";
+import { CommandBody, ErrorBody, Event, Inbox, PolicyInfo, Task, type TaskState } from "./schemas.js";
 
 /** Every board request gives up after this long. */
 export const REQUEST_TIMEOUT_MS = 30_000;
@@ -23,7 +23,39 @@ export class BoardError extends Error {
   ) {
     super(status === 0 ? `board unreachable: ${reason}` : `board answered ${status} ${rule}: ${reason}`);
   }
+
+  /**
+   * The board has taken the lease back, or never gave it to this token:
+   * cancelled (410), revoked (401), not the holder (403), gone (404), or a
+   * task that moved on (409, except the races the board lost before writing
+   * anything). Heartbeats stop for good.
+   */
+  get leaseGone(): boolean {
+    if (this.status === 410 || this.status === 401 || this.status === 403 || this.status === 404) return true;
+    return this.status === 409 && this.rule !== "version_conflict" && this.rule !== "lease_taken";
+  }
 }
+
+/** A new task, as `POST /tasks` takes it. `source` is set by the client. */
+export interface NewTask {
+  task_type: string;
+  title: string;
+  inputs?: unknown;
+  deps?: string[] | undefined;
+  parent?: string | undefined;
+  priority?: number | undefined;
+  idempotency_key?: string | undefined;
+}
+
+/** The fields an update may change. */
+export interface TaskPatch {
+  title?: string;
+  inputs?: unknown;
+  priority?: number;
+}
+
+/** Who the server says created a task: tasks Claude creates are marked as such. */
+export const SOURCE = { system: "mcp" } as const;
 
 export interface BoardClientOptions {
   url: string;
@@ -69,20 +101,73 @@ export class BoardClient {
     return this.request("/policies", z.array(PolicyInfo));
   }
 
-  private async request<S extends z.ZodType>(path: string, schema: S): Promise<z.infer<S>> {
+  async createTask(task: NewTask): Promise<CommandBody> {
+    return this.command("POST", "/tasks", { ...task, source: SOURCE });
+  }
+
+  async updateTask(id: string, expectedVersion: number, patch: TaskPatch): Promise<CommandBody> {
+    return this.command("PATCH", `/tasks/${encodeURIComponent(id)}`, { ...patch, expected_version: expectedVersion });
+  }
+
+  async cancelTask(id: string, options: { reason?: string; expectedVersion?: number } = {}): Promise<CommandBody> {
+    const body: Record<string, unknown> = {};
+    if (options.reason !== undefined) body.reason = options.reason;
+    if (options.expectedVersion !== undefined) body.expected_version = options.expectedVersion;
+    return this.command("POST", `/tasks/${encodeURIComponent(id)}/cancel`, body);
+  }
+
+  async comment(id: string, body: string): Promise<CommandBody> {
+    return this.command("POST", `/tasks/${encodeURIComponent(id)}/comments`, { body });
+  }
+
+  /** Claim one task by id. */
+  async claimTask(id: string): Promise<CommandBody> {
+    return this.command("POST", `/tasks/${encodeURIComponent(id)}/claim`, {});
+  }
+
+  /** Claim the next queued task of a type; `null` when none is queued. */
+  async claimNext(taskType: string): Promise<CommandBody | null> {
+    return this.request("/tasks/claim", CommandBody.nullable(), { method: "POST", body: { task_type: taskType } });
+  }
+
+  async heartbeat(lease: string): Promise<CommandBody> {
+    return this.command("POST", `/leases/${encodeURIComponent(lease)}/heartbeat`, {});
+  }
+
+  async release(lease: string): Promise<CommandBody> {
+    return this.command("POST", `/leases/${encodeURIComponent(lease)}/release`, {});
+  }
+
+  async submit(lease: string, result: unknown): Promise<CommandBody> {
+    return this.command("POST", `/leases/${encodeURIComponent(lease)}/submit`, { result });
+  }
+
+  private async command(method: string, path: string, body: unknown): Promise<CommandBody> {
+    return this.request(path, CommandBody, { method, body });
+  }
+
+  private async request<S extends z.ZodType>(
+    path: string,
+    schema: S,
+    send: { method: string; body: unknown } = { method: "GET", body: undefined },
+  ): Promise<z.infer<S>> {
+    const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
+    const init: RequestInit = { method: send.method, headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) };
+    if (send.body !== undefined) {
+      init.body = JSON.stringify(send.body);
+      headers["content-type"] = "application/json";
+    }
     let response: Response;
     try {
-      response = await this.fetch(`${this.base}${path}`, {
-        headers: { authorization: `Bearer ${this.token}` },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
+      response = await this.fetch(`${this.base}${path}`, init);
     } catch (error) {
       throw new BoardError(0, "unreachable", `${this.base}: ${errorText(error)}`);
     }
     const text = await response.text();
     let json: unknown;
     try {
-      json = text === "" ? undefined : JSON.parse(text);
+      // 204 (nothing to claim) has no body: read it as null.
+      json = text === "" ? null : JSON.parse(text);
     } catch {
       json = undefined;
     }

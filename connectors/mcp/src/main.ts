@@ -25,7 +25,10 @@ function main(): void {
     return;
   }
   const board = new BoardClient({ url: config.boardUrl, token: config.boardToken });
-  serveStdio(() => createServer(board), {
+  const log = (line: string): void => {
+    console.error(`magent-mcp: ${line}`);
+  };
+  serveStdio(() => createServer(board, { log }), {
     onerror: (error) => {
       console.error(`magent-mcp: ${error.message}`);
     },

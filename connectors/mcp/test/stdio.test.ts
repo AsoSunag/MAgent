@@ -8,7 +8,7 @@ import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { Board } from "./board.js";
+import { Board, boardBinary } from "./board.js";
 
 const PACKAGE = resolve(import.meta.dirname, "..");
 const MAIN = join(PACKAGE, "dist", "main.js");
@@ -24,6 +24,14 @@ beforeAll(async () => {
 afterAll(async () => {
   await board.stop();
 });
+
+/** Call a tool and parse its JSON answer; a tool error fails the test. */
+async function tool(client: Client, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const result = await client.callTool({ name, arguments: args });
+  const text = (result.content as { text: string }[])[0]?.text ?? "";
+  expect(result.isError, text).not.toBe(true);
+  return JSON.parse(text) as Record<string, unknown>;
+}
 
 describe("magent-mcp over stdio", () => {
   it("lists the inbox and explains a task to an MCP client", async () => {
@@ -50,6 +58,46 @@ describe("magent-mcp over stdio", () => {
     const task = await client.callTool({ name: "get_task", arguments: { id } });
     expect((task.content as { text: string }[])[0]?.text).toContain("Add the v1.1.0 entry");
     await client.close();
+  });
+
+  it("claims and submits a task end to end, and a person approves it with the board CLI", async () => {
+    const reviewer = await board.register({ id: "ana", kind: "human", capabilities: [], owner: "ana" });
+    const id = await board.create(board.humanToken, {
+      task_type: "chore",
+      title: "Write the changelog entry",
+      inputs: { description: "One line for v1.1.0" },
+    });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [MAIN],
+      env: { BOARD_URL: board.url, BOARD_TOKEN: board.copilotToken },
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "stdio-e2e", version: "0.0.0" });
+    await client.connect(transport);
+
+    const claimed = await tool(client, "claim_task", { id });
+    expect(claimed.claimed).toBe(true);
+    const submitted = await tool(client, "submit_result", { id, result: { summary: "Added the MCP server" } });
+    expect((submitted.task as { state: string }).state).toBe("awaiting_approval");
+    await client.close();
+
+    // A person, not the copilot's owner, approves with the CLI.
+    const approve = spawnSync(boardBinary(), ["approve", id], {
+      env: { ...process.env, BOARD_URL: board.url, BOARD_TOKEN: reviewer },
+      encoding: "utf8",
+    });
+    expect(approve.status, approve.stderr).toBe(0);
+
+    const task = (await board.call(board.humanToken, "GET", `/tasks/${id}`)) as { state: string };
+    expect(task.state).toBe("done");
+    const events = (await board.call(board.humanToken, "GET", `/tasks/${id}/events`)) as {
+      kind: { type: string };
+      actor?: { kind: string };
+    }[];
+    expect(events.map((e) => e.kind.type)).toEqual(
+      expect.arrayContaining(["task_claimed", "task_started", "result_submitted", "result_approved"]),
+    );
   });
 
   it("exits 2 with the usage when BOARD_URL is missing, and writes nothing to stdout", () => {

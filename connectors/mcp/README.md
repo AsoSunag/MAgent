@@ -2,7 +2,7 @@
 
 Lets Claude Code and Claude Desktop work a MAgent board through the [Model Context Protocol](https://modelcontextprotocol.io) (week 5). Claude acts as your **copilot** worker: it sees and does what the board lets that worker see and do, and it can never approve a result. Like the GitHub intake, the server is only a client of the board's HTTP API, so the board's rules apply to it unchanged ([design decision 12](../../docs/design-decisions.md#12-claude-works-the-board-as-a-persons-copilot)).
 
-Day 1 has the read tools over stdio. Claim, submit, create and comment come on day 2, and Streamable HTTP on day 4.
+It has the read tools (day 1) and the write tools (day 2) over stdio. Streamable HTTP comes on day 4.
 
 ## Tools
 
@@ -14,7 +14,22 @@ Day 1 has the read tools over stdio. Claim, submit, create and comment come on d
 | `task_types` | `GET /policies` | Each type's autonomy rung and input schema |
 | `run_tree` | `GET /tasks/{id}`, `GET /tasks` | The pipeline run a task belongs to, with every child under it |
 
-All of them are marked read-only. A refusal comes back as a tool error that names the board's `rule` and `reason`, with a hint for 401, 403, 404 and a board that does not answer.
+| `my_claims` | none | The tasks this session holds a claim on, with each lease's expiry |
+| `create_task` | `POST /tasks` | The new task, created by you through your copilot (`source.system` is `mcp`); an `idempotency_key` makes a retry return the same task |
+| `update_task` | `PATCH /tasks/{id}` | The task after the change; needs the `expected_version` read with `get_task` |
+| `cancel_task` | `POST /tasks/{id}/cancel` | The cancelled task; only tasks you created |
+| `comment` | `POST /tasks/{id}/comments` | The comment's event |
+| `claim_task` | `POST /tasks/{id}/claim`, `POST /tasks/claim` | By id, or the next queued task of a type: its inputs and `dep_results` |
+| `submit_result` | `POST /leases/{id}/submit` | The task after the submit, usually `awaiting_approval` |
+| `release_task` | `POST /leases/{id}/release` | The task, back in the queue |
+
+The read tools are marked read-only; `update_task`, `cancel_task`, `submit_result` and `release_task` are marked destructive. A refusal comes back as a tool error that names the board's `rule`, `reason` and the `event` that records it, with a hint for a board that does not answer, 400, 401, 403, 404, 409 and 410.
+
+### Claims and leases
+
+The server holds the lease, so Claude only names the task. A claim's first heartbeat starts the task, then the server renews the lease every third of its length until Claude submits or releases it. If the board refuses a result (it does not meet the type's output schema), the claim stays and Claude can submit again. If the board takes the lease back, for example because the task was cancelled, the heartbeat stops and the next submit says why. When the session ends, the heartbeats stop and the lease expires: the board's sweeper puts the task back in the queue. A claim from an earlier session cannot be submitted from a new one.
+
+Claude cannot approve the result, and neither can you: you submitted it through your copilot. Another person approves it with `board approve <task>`, or the admin does.
 
 The server checks on its first call that `BOARD_TOKEN` belongs to a `copilot` worker and refuses every tool otherwise: an admin, agent, human or connector token would let Claude act as something other than your assistant.
 
@@ -65,4 +80,4 @@ cargo build -p magent-cli   # the tests start a real board serve
 npx tsc --noEmit && npx eslint . && npx vitest run
 ```
 
-`test/tools.test.ts` drives each tool over an in-memory MCP connection against a real `board serve`. `test/stdio.test.ts` builds the server and runs it as Claude Code does, over stdio.
+`test/tools.test.ts` and `test/write.test.ts` drive each tool over an in-memory MCP connection against a real `board serve`. `test/stdio.test.ts` builds the server and runs it as Claude Code does, over stdio, through a claim and a submit to a person's approval with the CLI.

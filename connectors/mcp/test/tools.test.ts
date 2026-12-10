@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BoardClient } from "../src/board.js";
 import { MAX_DEPTH, createServer } from "../src/server.js";
 import { Board } from "./board.js";
+import { call, connect as mcpConnect } from "./mcp.js";
 
 let board: Board;
 
@@ -17,46 +18,35 @@ afterAll(async () => {
   await board.stop();
 });
 
-/** An MCP client connected to a fresh server holding `token`. */
-async function connect(token: string, url = board.url): Promise<Client> {
-  const server = createServer(new BoardClient({ url, token }));
-  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverSide);
-  const client = new Client({ name: "test", version: "0.0.0" });
-  await client.connect(clientSide);
-  return client;
+function connect(token: string, url = board.url): Promise<Client> {
+  return mcpConnect(url, token);
 }
 
-interface Answer {
-  isError: boolean;
-  json: Record<string, unknown>;
-}
-
-async function call(client: Client, name: string, args: Record<string, unknown> = {}): Promise<Answer> {
-  const result = await client.callTool({ name, arguments: args });
-  const content = result.content as { type: string; text: string }[];
-  const text = content[0]?.text ?? "";
-  let json: Record<string, unknown>;
-  try {
-    json = JSON.parse(text) as Record<string, unknown>;
-  } catch {
-    json = { text };
-  }
-  return { isError: result.isError === true, json };
-}
+const READ_TOOLS = ["get_task", "inbox", "list_tasks", "my_claims", "run_tree", "task_types"];
+const WRITE_TOOLS = [
+  "cancel_task",
+  "claim_task",
+  "comment",
+  "create_task",
+  "release_task",
+  "submit_result",
+  "update_task",
+];
 
 function ids(list: unknown): string[] {
   return (list as { id: string }[]).map((t) => t.id);
 }
 
 describe("the read tools", () => {
-  it("offers the five read tools, all read-only, and no approve or reject", async () => {
+  it("offers the read and write tools, the read ones read-only, and no approve or reject", async () => {
     const client = await connect(board.copilotToken);
     const { tools } = await client.listTools();
-    expect(tools.map((t) => t.name).sort()).toEqual(["get_task", "inbox", "list_tasks", "run_tree", "task_types"]);
+    expect(tools.map((t) => t.name).sort()).toEqual([...READ_TOOLS, ...WRITE_TOOLS].sort());
     for (const tool of tools) {
-      expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);
-      expect(tool.annotations?.destructiveHint, tool.name).toBe(false);
+      const reads = READ_TOOLS.includes(tool.name);
+      expect(tool.annotations?.readOnlyHint, tool.name).toBe(reads);
+      if (reads) expect(tool.annotations?.destructiveHint, tool.name).toBe(false);
+      expect(tool.name, tool.name).not.toMatch(/approve|reject/);
     }
     await client.close();
   });
