@@ -21,7 +21,7 @@ import { BoardError, type BoardClient, type TaskPatch } from "./board.js";
 import { forgetClaim, writeClaim } from "./claim.js";
 import { Leases, NotHeld, leaseMsOf } from "./leases.js";
 import { TaskState, type CommandBody, type Task, type Transcript, type Worker } from "./schemas.js";
-import { UNTRUSTED_INSTRUCTIONS, markEvent, markTask } from "./untrusted.js";
+import { UNTRUSTED_INSTRUCTIONS, markDepResult, markEvent, markTask } from "./untrusted.js";
 
 export const SERVER_NAME = "magent";
 export const SERVER_VERSION = "0.1.0";
@@ -584,7 +584,7 @@ function registerWriteTools(
         claimed: true,
         task: markTask(body.task, user),
         lease: { id: body.lease.id, expires_at: body.lease.expires_at },
-        dep_results: body.dep_results,
+        dep_results: body.dep_results.map(markDepResult),
       };
       if (body.upload !== undefined) answer.transcripts = await claimContext(body.task.id, body.lease.id, body.upload);
       return answer;

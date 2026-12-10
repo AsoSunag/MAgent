@@ -252,6 +252,38 @@ describe("untrusted text", () => {
     expect(unfence(rejected?.kind.feedback)).toEqual({ source: "feedback by person ana", content: INJECTED });
   });
 
+  it("fences another person's result in its result_submitted event and in a dependent's dep_results", async () => {
+    const dep = await board.create(board.humanToken, { task_type: "chore", title: "Collect the quotes" });
+    const lease = await board.claim(ana, dep);
+    await board.submit(ana, lease, { summary: INJECTED });
+    await board.call(board.humanToken, "POST", `/tasks/${dep}/approve`);
+    const next = (await board.call(board.humanToken, "POST", "/tasks", {
+      task_type: "chore",
+      title: "Pick a quote",
+      inputs: {},
+      deps: [dep],
+      source: { system: "test" },
+    })) as { task: { id: string } };
+
+    const client = await copilot();
+    const claimed = await call(client, "claim_task", { id: next.task.id });
+    expect(claimed.isError).toBe(false);
+    const [first] = claimed.json.dep_results as { task: string; result: unknown }[];
+    expect(first?.task).toBe(dep);
+    const fenced = unfence(first?.result);
+    expect(fenced.source).toBe(`result of chore ${dep}`);
+    expect(JSON.parse(fenced.content)).toEqual({ summary: INJECTED });
+    await call(client, "release_task", { id: next.task.id });
+
+    const read = await call(client, "get_task", { id: dep, events: true });
+    const submitted = (read.json.events as { kind: { type: string; result?: unknown } }[]).find(
+      (e) => e.kind.type === "result_submitted",
+    );
+    const inEvent = unfence(submitted?.kind.result);
+    expect(inEvent.source).toBe("result by person ana");
+    expect(JSON.parse(inEvent.content)).toEqual({ summary: INJECTED });
+  });
+
   it("picks a new id when the text holds the one it drew", () => {
     const text = fence("plain", "test");
     expect(text).toMatch(/^<untrusted source="test" id="[0-9a-f]{12}">\nplain\n<\/untrusted id="[0-9a-f]{12}">$/);

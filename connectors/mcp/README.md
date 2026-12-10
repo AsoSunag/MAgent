@@ -33,7 +33,7 @@ Claude cannot approve the result, and neither can you: you submitted it through 
 
 ### Untrusted text
 
-A task's `inputs.description` can be a GitHub issue body, and anyone the board lets comment can write to a task's history. So the server fences what someone other than you wrote before Claude reads it: `inputs.description` of a task you did not create, other people's comments, a reviewer's feedback, and a cancel's reason, in `get_task`, its events, `claim_task` and the write tools' answers. A fence looks like this, with a new random id each time, so the text inside cannot close it:
+A task's `inputs.description` can be a GitHub issue body, and anyone the board lets comment can write to a task's history. So the server fences what someone other than you wrote before Claude reads it: `inputs.description` of a task you did not create, other people's comments, a reviewer's feedback, a cancel's reason, and results: another worker's `result_submitted` event, and every dep's result in `claim_task`'s `dep_results`, as its JSON in one fence. This applies in `get_task`, its events, `claim_task` and the write tools' answers. A fence looks like this, with a new random id each time, so the text inside cannot close it:
 
 ```
 <untrusted source="comment by person ana" id="3f9c0a1b2d4e">
