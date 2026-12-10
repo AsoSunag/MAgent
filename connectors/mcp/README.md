@@ -111,7 +111,7 @@ Without Docker, run it next to a board: `BOARD_URL=http://127.0.0.1:7700 node di
 
 What changes over HTTP:
 
-- **Claims outlive a connection, not the server.** A claim stays held, with its heartbeat, from one request to the next and across reconnects with the same token. A token that sends nothing for `--idle-minutes` (60 by default) has its heartbeats stopped, and its leases expire on the board as when a stdio session ends. Stopping the server does the same for every token.
+- **Claims outlive a connection, not the server.** A claim stays held, with its heartbeat, from one request to the next and across reconnects with the same token. A token that sends nothing for `--idle-minutes` (60 by default) has its heartbeats stopped, and its leases expire on the board as when a stdio session ends. Only tool calls count, so set `--idle-minutes` above the longest stretch you expect Claude to work on a claim without calling a tool; otherwise the board requeues the task and the later `submit_result` is refused. Stopping the server does the same for every token.
 - **No transcripts.** The server may run in a container or on another machine, far from your session's directory, so a claim writes no `.magent/claim.json` and `board transcript hook` has nothing to upload to. Use stdio when you want transcripts attached.
 - **Browsers are refused** unless you name their origin: a request with an `Origin` header gets 403 unless `--allow-origin` lists it. MCP Inspector's web UI, for example, needs `--allow-origin http://localhost:6274`. Clients that are not browsers, such as Claude Code, send no `Origin`.
 - **A request without a bearer token gets 401.** `GET /health` answers without one, for Compose's health check.
