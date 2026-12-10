@@ -183,6 +183,31 @@ describe("the tools over HTTP", () => {
   });
 });
 
+describe("tokens the board does not vouch for", () => {
+  it("take no place, so they cannot crowd out a copilot", async () => {
+    const full = await serveHttp(config(), { maxSessions: 1 });
+    try {
+      for (const token of ["junk-1", "junk-2", board.agentToken]) {
+        const response = await fetch(full.url, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        });
+        expect(response.status).not.toBe(503);
+      }
+      const client = await connect(board.copilotToken, full.url);
+      expect((await call(client, "inbox")).isError).toBe(false);
+      await client.close();
+    } finally {
+      await full.close();
+    }
+  });
+});
+
 describe("an idle token", () => {
   it("has its heartbeats stopped, so the lease expires and the task goes back to the queue", async () => {
     const idle = await serveHttp(config({ idleMs: 200 }));

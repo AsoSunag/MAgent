@@ -30,7 +30,10 @@ import { Session, serverFor } from "./server.js";
 export const MCP_PATH = "/mcp";
 /** A liveness check for Compose and load balancers: no token, no board call. */
 export const HEALTH_PATH = "/health";
-/** At most this many tokens hold a session at once; a new one beyond it gets 503. */
+/**
+ * At most this many tokens hold a session at once; a new one beyond it gets
+ * 503. Only a token the board vouches for as a copilot's takes a place.
+ */
 export const MAX_SESSIONS = 256;
 
 interface Entry {
@@ -53,6 +56,8 @@ export interface HttpOptions {
   now?: () => number;
   /** For tests: the board client for a token. */
   boardFor?: (token: string) => BoardClient;
+  /** For tests: how many tokens may hold a session at once (MAX_SESSIONS). */
+  maxSessions?: number;
 }
 
 /** Serve the tools over Streamable HTTP until `close()`. */
@@ -60,15 +65,16 @@ export async function serveHttp(config: HttpConfig, options: HttpOptions = {}): 
   const log = options.log ?? (() => undefined);
   const now = options.now ?? Date.now;
   const boardFor = options.boardFor ?? ((token: string) => new BoardClient({ url: config.boardUrl, token }));
+  const maxSessions = options.maxSessions ?? MAX_SESSIONS;
   const sessions = new Map<string, Entry>();
   const allowed = new Set(config.allowedOrigins);
 
   const handler = createMcpHandler(
     (ctx) => {
-      // fetch() below passes the token only after finding its session.
-      const entry = sessions.get(keyOf(ctx.authInfo?.token ?? ""));
-      if (entry === undefined) throw new Error("no session for this request's token");
-      return serverFor(entry.session, { log });
+      // fetch() below passes the request's session along with its token.
+      const session = ctx.authInfo?.extra?.session;
+      if (!(session instanceof Session)) throw new Error("no session for this request's token");
+      return serverFor(session, { log });
     },
     {
       onerror: (error) => {
@@ -77,24 +83,40 @@ export async function serveHttp(config: HttpConfig, options: HttpOptions = {}): 
     },
   );
 
-  /** The token's session, made on its first request; undefined when there is no room. */
-  function sessionOf(token: string): Entry | undefined {
+  /**
+   * The token's session, and whether it is held for the token's next requests.
+   * Undefined when there is no room for one more.
+   *
+   * A token gets a place only once the board has vouched for it as a
+   * copilot's, so tokens the board refuses cannot fill the map. Any other
+   * token is served with a session for this one request, whose tools answer
+   * with the reason, as over stdio.
+   */
+  async function sessionOf(token: string): Promise<{ session: Session; held: boolean } | undefined> {
     const key = keyOf(token);
-    let entry = sessions.get(key);
-    if (entry === undefined) {
-      if (sessions.size >= MAX_SESSIONS) return undefined;
-      const name = key.slice(0, 8);
-      entry = {
-        session: new Session(boardFor(token), (line) => {
-          log(`[${name}] ${line}`);
-        }),
-        name,
-        lastUsed: now(),
-      };
-      sessions.set(key, entry);
+    const name = key.slice(0, 8);
+    const found = sessions.get(key);
+    if (found !== undefined) {
+      found.lastUsed = now();
+      return { session: found.session, held: true };
     }
-    entry.lastUsed = now();
-    return entry;
+    const session = new Session(boardFor(token), (line) => {
+      log(`[${name}] ${line}`);
+    });
+    try {
+      await session.identity.check();
+    } catch {
+      return { session, held: false };
+    }
+    // Another first request for this token may have been vouched for meanwhile.
+    const raced = sessions.get(key);
+    if (raced !== undefined) {
+      raced.lastUsed = now();
+      return { session: raced.session, held: true };
+    }
+    if (sessions.size >= maxSessions) return undefined;
+    sessions.set(key, { session, name, lastUsed: now() });
+    return { session, held: true };
   }
 
   async function sweep(): Promise<void> {
@@ -139,8 +161,8 @@ export async function serveHttp(config: HttpConfig, options: HttpOptions = {}): 
       reply(res, 401, { error: "send your copilot worker's token as Authorization: Bearer <token>" });
       return;
     }
-    const entry = sessionOf(token);
-    if (entry === undefined) {
+    const found = await sessionOf(token);
+    if (found === undefined) {
       res.setHeader("Retry-After", "60");
       reply(res, 503, { error: "too many tokens hold a session on this server; try again later" });
       return;
@@ -151,11 +173,19 @@ export async function serveHttp(config: HttpConfig, options: HttpOptions = {}): 
     res.on("close", () => {
       if (!res.writableFinished) abort.abort();
     });
-    const response = await handler.fetch(toRequest(req, abort.signal), {
-      authInfo: { token, clientId: "magent-copilot", scopes: [] },
-    });
-    entry.lastUsed = now();
-    await send(res, response);
+    const { session, held } = found;
+    try {
+      const response = await handler.fetch(toRequest(req, abort.signal), {
+        authInfo: { token, clientId: "magent-copilot", scopes: [], extra: { session } },
+      });
+      const entry = sessions.get(keyOf(token));
+      if (entry?.session === session) entry.lastUsed = now();
+      await send(res, response);
+    } finally {
+      // A session for one request holds no claim past it: had the board come
+      // back mid-request and a claim been made, its lease expires.
+      if (!held) await session.close();
+    }
   }
 
   const http = createHttpServer((req, res) => {
