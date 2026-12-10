@@ -1,14 +1,27 @@
 // The MCP server: one McpServer per connection, with the board's read tools
-// (week 5, day 1) and its write tools (day 2). Every tool goes through the board's HTTP API with
-// the copilot token the server was started with, so the board's rules apply
-// unchanged: the server adds no permission of its own (design decision 12).
+// (week 5, day 1), its write tools (day 2), and the day 3 safety work:
+// untrusted text fenced, and the claim context for transcripts. Every tool
+// goes through the board's HTTP API with the copilot token the server was
+// started with, so the board's rules apply unchanged: the server adds no
+// permission of its own (design decision 12).
 
-import { McpServer } from "@modelcontextprotocol/server";
+import {
+  CLIENT_CAPABILITIES_META_KEY,
+  McpServer,
+  inputRequired,
+  inputResponse,
+  isInputRequiredResult,
+  type ClientCapabilities,
+  type InputRequiredResult,
+  type ServerContext,
+} from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 import { BoardError, type BoardClient, type TaskPatch } from "./board.js";
+import { forgetClaim, writeClaim } from "./claim.js";
 import { Leases, NotHeld, leaseMsOf } from "./leases.js";
-import { TaskState, type CommandBody, type Task, type Worker } from "./schemas.js";
+import { TaskState, type CommandBody, type Task, type Transcript, type Worker } from "./schemas.js";
+import { UNTRUSTED_INSTRUCTIONS, markDepResult, markEvent, markTask } from "./untrusted.js";
 
 export const SERVER_NAME = "magent";
 export const SERVER_VERSION = "0.1.0";
@@ -30,7 +43,9 @@ review, \`get_task\` to read one, and \`task_types\` for what each type expects.
 To work a task: \`claim_task\`, do the work, then \`submit_result\` with a
 result that meets the type's output schema, or \`release_task\` to give it
 back. This server keeps the claim alive while you work; a person then reviews
-the result on the board.`;
+the result on the board.
+
+${UNTRUSTED_INSTRUCTIONS}`;
 
 /** A tool's answer: the JSON as text, and as structured content. */
 interface ToolResult {
@@ -58,7 +73,7 @@ export function toolError(error: unknown): ToolResult {
     if (hint !== undefined) body.hint = hint;
     return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }], isError: true };
   }
-  if (error instanceof CopilotOnly || error instanceof NotHeld) {
+  if (error instanceof CopilotOnly || error instanceof NotHeld || error instanceof BadArguments) {
     return { content: [{ type: "text", text: error.message }], isError: true };
   }
   throw error;
@@ -95,6 +110,11 @@ function hintFor(error: BoardError): string | undefined {
 /** The server was started with a token that is not a copilot worker's. */
 export class CopilotOnly extends Error {
   override readonly name = "CopilotOnly";
+}
+
+/** Tool arguments that pass the input schema but do not go together. */
+export class BadArguments extends Error {
+  override readonly name = "BadArguments";
 }
 
 /** The fields Claude needs to pick a task from a list. */
@@ -162,9 +182,9 @@ const ADDS = { readOnlyHint: false, destructiveHint: false, idempotentHint: fals
 const CHANGES = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
 
 /** What a command did: the task after it and the events it wrote, by type. */
-function outcome(body: CommandBody): Record<string, unknown> {
+function outcome(body: CommandBody, user: Worker): Record<string, unknown> {
   const result: Record<string, unknown> = {
-    task: body.task,
+    task: body.task === null ? null : markTask(body.task, user),
     events: body.events.map((e) => e.kind.type),
   };
   if (body.cascade.length > 0) {
@@ -221,6 +241,12 @@ class Identity {
 export interface ServerOptions {
   /** Where the server logs, such as a lost claim. Stderr in main.ts. */
   log?: (line: string) => void;
+  /**
+   * The session's directory, where a claim leaves `.magent/claim.json` for
+   * `board transcript hook`. The server's working directory in main.ts;
+   * left out, no claim context is written.
+   */
+  claimDir?: string;
 }
 
 /** A new server with the board's tools, for one connection. */
@@ -230,17 +256,19 @@ export function createServer(board: BoardClient, options: ServerOptions = {}): M
     { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
   );
   const identity = new Identity(board);
-  const leases = new Leases(board, options.log);
+  const log = options.log ?? (() => undefined);
+  const leases = new Leases(board, log);
   // A closed connection stops the heartbeats; the leases expire on the board.
   server.server.onclose = () => {
     void leases.stop();
   };
-  const guarded =
-    <A>(handler: (args: A) => Promise<Record<string, unknown>>) =>
-    async (args: A): Promise<ToolResult> => {
+  const guarded: Guard =
+    (handler) =>
+    async (args, ctx): Promise<ToolResult | InputRequiredResult> => {
       try {
-        await identity.check();
-        return ok(await handler(args));
+        const user = await identity.check();
+        const value = await handler(args, user, ctx);
+        return isInputRequiredResult(value) ? value : ok(value);
       } catch (error) {
         return toolError(error);
       }
@@ -310,11 +338,15 @@ export function createServer(board: BoardClient, options: ServerOptions = {}): M
       }),
       annotations: READ_ONLY,
     },
-    guarded(async ({ id, events, events_limit }) => {
-      const task = await board.task(id);
+    guarded(async ({ id, events, events_limit }, user) => {
+      const task = markTask(await board.task(id), user);
       if (!events) return { task };
       const all = await board.events(id);
-      return { task, events_total: all.length, events: all.slice(-events_limit) };
+      return {
+        task,
+        events_total: all.length,
+        events: all.slice(-events_limit).map((event) => markEvent(event, user)),
+      };
     }),
   );
 
@@ -359,13 +391,74 @@ export function createServer(board: BoardClient, options: ServerOptions = {}): M
     }),
   );
 
-  registerWriteTools(server, board, leases, guarded);
+  registerWriteTools(server, board, leases, guarded, { log, claimDir: options.claimDir });
   return server;
 }
 
-type Guard = <A>(handler: (args: A) => Promise<Record<string, unknown>>) => (args: A) => Promise<ToolResult>;
+/**
+ * A tool's handler, run once the token is known to be a copilot's: its
+ * answer, or a request for the user's input (the transcripts to attach).
+ */
+type Handler<A> = (
+  args: A,
+  user: Worker,
+  ctx: ServerContext,
+) => Promise<Record<string, unknown> | InputRequiredResult>;
+type Guard = <A>(handler: Handler<A>) => (args: A, ctx: ServerContext) => Promise<ToolResult | InputRequiredResult>;
 
-function registerWriteTools(server: McpServer, board: BoardClient, leases: Leases, guarded: Guard): void {
+/** Whether the client can show the user a form (elicitation), on either protocol era. */
+function canAskUser(server: McpServer, ctx: ServerContext): boolean {
+  const envelope = ctx.mcpReq.envelope as Record<string, unknown> | undefined;
+  const capabilities =
+    (envelope?.[CLIENT_CAPABILITIES_META_KEY] as ClientCapabilities | undefined) ??
+    // A 2025-era connection declares them once, at initialize.
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    server.server.getClientCapabilities();
+  const elicitation = capabilities?.elicitation as Record<string, unknown> | undefined;
+  if (elicitation === undefined) return false;
+  // An empty elicitation capability means form mode, as before modes existed.
+  return Object.keys(elicitation).length === 0 || elicitation.form !== undefined;
+}
+
+/** The elicitation key for the transcripts form. */
+const ATTACH = "attach_transcripts";
+
+/** The form asking the user which uploaded transcripts to attach; nothing is ticked. */
+function attachForm(task: string, waiting: readonly Transcript[]): InputRequiredResult {
+  const properties: Record<string, unknown> = {};
+  for (const t of waiting) {
+    properties[t.id] = {
+      type: "boolean",
+      title: `Attach session ${t.session}`,
+      description: `${t.bytes} bytes, ${t.redactions} redacted, uploaded ${t.uploaded_at}`,
+      default: false,
+    };
+  }
+  return inputRequired({
+    inputRequests: {
+      [ATTACH]: inputRequired.elicit({
+        message:
+          `Claude is submitting its result for task ${task}. These Claude Code session transcripts were ` +
+          "uploaded on the claim, redacted on your machine. Tick the ones to attach to the result for the " +
+          "reviewer to read; the board deletes the others.",
+        requestedSchema: { type: "object", properties: properties as never },
+      }),
+    },
+  });
+}
+
+interface WriteOptions {
+  log: (line: string) => void;
+  claimDir: string | undefined;
+}
+
+function registerWriteTools(
+  server: McpServer,
+  board: BoardClient,
+  leases: Leases,
+  guarded: Guard,
+  options: WriteOptions,
+): void {
   const taskId = z.string().min(1).describe("The task id");
 
   server.registerTool(
@@ -387,11 +480,11 @@ function registerWriteTools(server: McpServer, board: BoardClient, leases: Lease
       }),
       annotations: ADDS,
     },
-    guarded(async (task) => {
+    guarded(async (task, user) => {
       // No inputs is an empty object, as the CLI sends: the board reads a missing field as null.
       const body = await board.createTask({ ...task, inputs: task.inputs ?? {} });
       // A repeated create writes no event and returns the task it made first.
-      return { ...outcome(body), created: body.events.length > 0 };
+      return { ...outcome(body, user), created: body.events.length > 0 };
     }),
   );
 
@@ -412,12 +505,12 @@ function registerWriteTools(server: McpServer, board: BoardClient, leases: Lease
       }),
       annotations: CHANGES,
     },
-    guarded(async ({ id, expected_version, title, inputs, priority }) => {
+    guarded(async ({ id, expected_version, title, inputs, priority }, user) => {
       const patch: TaskPatch = {};
       if (title !== undefined) patch.title = title;
       if (inputs !== undefined) patch.inputs = inputs;
       if (priority !== undefined) patch.priority = priority;
-      return outcome(await board.updateTask(id, expected_version, patch));
+      return outcome(await board.updateTask(id, expected_version, patch), user);
     }),
   );
 
@@ -435,11 +528,11 @@ function registerWriteTools(server: McpServer, board: BoardClient, leases: Lease
       }),
       annotations: CHANGES,
     },
-    guarded(async ({ id, reason, expected_version }) => {
+    guarded(async ({ id, reason, expected_version }, user) => {
       const options: { reason?: string; expectedVersion?: number } = {};
       if (reason !== undefined) options.reason = reason;
       if (expected_version !== undefined) options.expectedVersion = expected_version;
-      return outcome(await board.cancelTask(id, options));
+      return outcome(await board.cancelTask(id, options), user);
     }),
   );
 
@@ -451,7 +544,7 @@ function registerWriteTools(server: McpServer, board: BoardClient, leases: Lease
       inputSchema: z.object({ id: taskId, body: z.string().trim().min(1).describe("The comment, in Markdown") }),
       annotations: ADDS,
     },
-    guarded(async ({ id, body }) => outcome(await board.comment(id, body))),
+    guarded(async ({ id, body }, user) => outcome(await board.comment(id, body), user)),
   );
 
   server.registerTool(
@@ -468,9 +561,9 @@ function registerWriteTools(server: McpServer, board: BoardClient, leases: Lease
       }),
       annotations: ADDS,
     },
-    guarded(async ({ id, task_type }) => {
+    guarded(async ({ id, task_type }, user) => {
       if ((id === undefined) === (task_type === undefined)) {
-        throw new NotHeld("Give either id or task_type, not both and not neither.");
+        throw new BadArguments("Give either id or task_type, not both and not neither.");
       }
       const body = id !== undefined ? await board.claimTask(id) : await board.claimNext(task_type ?? "");
       if (body === null) return { claimed: false, reason: `No ${task_type ?? ""} task is queued that you may claim.` };
@@ -486,15 +579,57 @@ function registerWriteTools(server: McpServer, board: BoardClient, leases: Lease
       if (lost !== undefined) {
         return { claimed: false, reason: `The board took the claim back at once: ${lost}` };
       }
-      // The upload token stays out of the answer: it is for transcripts (day 3).
-      return {
+      // The upload token goes to the claim context only, never into the answer.
+      const answer: Record<string, unknown> = {
         claimed: true,
-        task: body.task,
+        task: markTask(body.task, user),
         lease: { id: body.lease.id, expires_at: body.lease.expires_at },
-        dep_results: body.dep_results,
+        dep_results: body.dep_results.map(markDepResult),
       };
+      if (body.upload !== undefined) answer.transcripts = await claimContext(body.task.id, body.lease.id, body.upload);
+      return answer;
     }),
   );
+
+  /** Leave `.magent/claim.json` for `board transcript hook`; what to tell Claude about it. */
+  async function claimContext(
+    task: string,
+    lease: string,
+    upload: { token: string; expires_at: string },
+  ): Promise<string> {
+    if (options.claimDir === undefined) {
+      return "This server writes no claim context, so session transcripts cannot be uploaded to this claim.";
+    }
+    try {
+      const path = await writeClaim(options.claimDir, {
+        board: board.base,
+        task,
+        lease,
+        upload_token: upload.token,
+        expires_at: upload.expires_at,
+      });
+      options.log(`claim context in ${path}`);
+      return (
+        `Claim context written to ${path}. A Claude Code session that ends in this directory uploads its ` +
+        "redacted transcript to the claim (board transcript hook). On submit_result, the user picks which " +
+        "uploaded transcripts to attach."
+      );
+    } catch (error) {
+      options.log(`could not write the claim context in ${options.claimDir}: ${String(error)}`);
+      return `Could not write the claim context in ${options.claimDir}, so session transcripts cannot be uploaded to this claim.`;
+    }
+  }
+
+  /** The claim on `lease` ended: remove its context, if it is still this claim's. */
+  async function forget(lease: string): Promise<void> {
+    if (options.claimDir === undefined) return;
+    try {
+      const path = await forgetClaim(options.claimDir, lease);
+      if (path !== undefined) options.log(`removed ${path}`);
+    } catch (error) {
+      options.log(`could not remove the claim context: ${String(error)}`);
+    }
+  }
 
   server.registerTool(
     "submit_result",
@@ -502,19 +637,49 @@ function registerWriteTools(server: McpServer, board: BoardClient, leases: Lease
       title: "Submit a result",
       description:
         "Submit the result of a task this session claimed. It must meet the type's output schema; if the board " +
-        "refuses it, the claim stays yours, so fix the result and submit again. Most types then wait for a " +
-        "person's approval: you cannot approve it, and you should not ask to.",
+        "refuses it, the claim stays yours, so fix the result and submit again. If session transcripts were " +
+        "uploaded on the claim, the user is asked which to attach; you cannot choose for them. Most types then " +
+        "wait for a person's approval: you cannot approve it, and you should not ask to.",
       inputSchema: z.object({
         id: taskId,
         result: JsonObject.describe("The result, as the type's output schema asks"),
       }),
       annotations: CHANGES,
     },
-    guarded(async ({ id, result }) =>
-      outcome(
-        await leases.end(id, (lease) => board.submit(lease, result)),
-      ),
-    ),
+    guarded(async ({ id, result }, user, ctx) => {
+      // The transcripts waiting on the claim, and which ones the user ticked.
+      let attach: string[] = [];
+      let note: string | undefined;
+      const lease = leases.leaseOf(id);
+      if (lease !== undefined) {
+        const waiting = (await board.claimTranscripts(lease)).filter((t) => !t.attached_at);
+        if (waiting.length > 0) {
+          const answer = inputResponse(ctx.mcpReq.inputResponses, ATTACH);
+          if (answer.kind === "missing") {
+            if (canAskUser(server, ctx)) return attachForm(id, waiting);
+            note =
+              `${waiting.length} uploaded transcript(s) not attached: this client cannot ask the user to ` +
+              "confirm them, and none is attached without that. The board deletes them.";
+          } else if (answer.kind === "elicit" && answer.action === "accept") {
+            const ticked = answer.content ?? {};
+            // Only the uploads listed now count, whatever else the answer names.
+            attach = waiting.filter((t) => ticked[t.id] === true).map((t) => t.id);
+            note = `The user attached ${attach.length} of ${waiting.length} uploaded transcript(s); the board deletes the rest.`;
+          } else {
+            note = `The user attached none of the ${waiting.length} uploaded transcript(s); the board deletes them.`;
+          }
+        }
+      }
+      let used = "";
+      const body = await leases.end(id, (held) => {
+        used = held;
+        return board.submit(held, result, attach);
+      });
+      await forget(used);
+      const answer = outcome(body, user);
+      if (note !== undefined) answer.transcripts = note;
+      return answer;
+    }),
   );
 
   server.registerTool(
@@ -527,11 +692,15 @@ function registerWriteTools(server: McpServer, board: BoardClient, leases: Lease
       inputSchema: z.object({ id: taskId }),
       annotations: CHANGES,
     },
-    guarded(async ({ id }) =>
-      outcome(
-        await leases.end(id, (lease) => board.release(lease)),
-      ),
-    ),
+    guarded(async ({ id }, user) => {
+      let used = "";
+      const body = await leases.end(id, (held) => {
+        used = held;
+        return board.release(held);
+      });
+      await forget(used);
+      return outcome(body, user);
+    }),
   );
 
   server.registerTool(

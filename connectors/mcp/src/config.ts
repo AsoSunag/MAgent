@@ -16,6 +16,8 @@ Environment:
   BOARD_URL    the board's base URL, such as http://127.0.0.1:7700 (required)
   BOARD_TOKEN  a copilot worker's token (required), from
                board worker register --id <you>-copilot --kind copilot --owner <you> --can <type>
+  MAGENT_CLAIM_DIR  where a claim leaves .magent/claim.json for board transcript
+               hook (default: the directory Claude starts the server in)
 
 Options:
   --help       print this and exit`;

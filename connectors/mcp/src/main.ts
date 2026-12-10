@@ -28,7 +28,10 @@ function main(): void {
   const log = (line: string): void => {
     console.error(`magent-mcp: ${line}`);
   };
-  serveStdio(() => createServer(board, { log }), {
+  // Claude Code starts the server in the session's directory: claims leave
+  // their context there for `board transcript hook`.
+  const claimDir = process.env.MAGENT_CLAIM_DIR?.trim() || process.cwd();
+  serveStdio(() => createServer(board, { log, claimDir }), {
     onerror: (error) => {
       console.error(`magent-mcp: ${error.message}`);
     },

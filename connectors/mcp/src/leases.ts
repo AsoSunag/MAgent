@@ -142,6 +142,11 @@ export class Leases {
     return keeper.lost;
   }
 
+  /** The lease this server holds on `task`, if it holds one. */
+  leaseOf(task: string): string | undefined {
+    return this.keepers.get(task)?.held.lease;
+  }
+
   /** The claims held now. */
   list(): Held[] {
     return [...this.keepers.values()].map((k) => ({ ...k.held }));
