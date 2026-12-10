@@ -6,7 +6,11 @@ const env = { BOARD_URL: "http://127.0.0.1:7700", BOARD_TOKEN: "t0ken" };
 
 describe("loadConfig", () => {
   it("reads BOARD_URL and BOARD_TOKEN", () => {
-    expect(loadConfig(env, [])).toEqual({ boardUrl: "http://127.0.0.1:7700", boardToken: "t0ken" });
+    expect(loadConfig(env, [])).toEqual({
+      transport: "stdio",
+      boardUrl: "http://127.0.0.1:7700",
+      boardToken: "t0ken",
+    });
   });
 
   it("answers help for --help", () => {
@@ -33,6 +37,63 @@ describe("loadConfig", () => {
   );
 
   it("refuses an unknown argument", () => {
-    expect(() => loadConfig(env, ["--http"])).toThrow(/unknown argument --http/);
+    expect(() => loadConfig(env, ["--stdio"])).toThrow(/unknown argument --stdio/);
+  });
+});
+
+describe("loadConfig --http", () => {
+  const board = { BOARD_URL: "http://127.0.0.1:7700" };
+
+  it("listens on 127.0.0.1:7800 by default, with no token of its own", () => {
+    expect(loadConfig(board, ["--http"])).toEqual({
+      transport: "http",
+      boardUrl: "http://127.0.0.1:7700",
+      host: "127.0.0.1",
+      port: 7800,
+      allowedOrigins: [],
+      idleMs: 60 * 60_000,
+    });
+  });
+
+  it("reads --host, --port, --allow-origin and --idle-minutes", () => {
+    expect(
+      loadConfig(board, [
+        "--http",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "0",
+        "--allow-origin",
+        "http://localhost:6274",
+        "--allow-origin",
+        "https://inspector.example/",
+        "--idle-minutes",
+        "5",
+      ]),
+    ).toEqual({
+      transport: "http",
+      boardUrl: "http://127.0.0.1:7700",
+      host: "0.0.0.0",
+      port: 0,
+      allowedOrigins: ["http://localhost:6274", "https://inspector.example"],
+      idleMs: 5 * 60_000,
+    });
+  });
+
+  it("refuses BOARD_TOKEN, which would let anyone who reaches the port act as that copilot", () => {
+    expect(() => loadConfig(env, ["--http"])).toThrow(/BOARD_TOKEN is for stdio only/);
+  });
+
+  it.each([
+    [["--port", "7800"], /--port only goes with --http/],
+    [["--http", "--port"], /--port needs a value/],
+    [["--http", "--port", "--host"], /--port needs a value/],
+    [["--http", "--port", "70000"], /--port must be a whole number/],
+    [["--http", "--port", "7e3"], /--port must be a whole number/],
+    [["--http", "--idle-minutes", "0"], /--idle-minutes must be a whole number/],
+    [["--http", "--allow-origin", "*"], /not a URL/],
+    [["--http", "--allow-origin", "http://localhost:6274/path"], /takes an origin/],
+  ])("refuses %o", (argv, message) => {
+    expect(() => loadConfig(board, argv)).toThrow(message);
   });
 });

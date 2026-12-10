@@ -1,13 +1,15 @@
 // The built server as Claude Code runs it: `node dist/main.js` over stdio,
-// with BOARD_URL and BOARD_TOKEN in its environment.
+// with BOARD_URL and BOARD_TOKEN in its environment, and as the magent-mcp
+// image runs it: `node dist/main.js --http`.
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 
-import { Client } from "@modelcontextprotocol/client";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -117,5 +119,54 @@ describe("magent-mcp over stdio", () => {
     expect(run.stdout).toBe("");
     expect(run.stderr).toMatch(/BOARD_URL is not set/);
     expect(run.stderr).toMatch(/Usage: magent-mcp/);
+  });
+});
+
+describe("magent-mcp --http", () => {
+  it("serves the tools over Streamable HTTP until SIGTERM, then exits 0", async () => {
+    const child = spawn(process.execPath, [MAIN, "--http", "--port", "0"], {
+      env: { PATH: process.env.PATH, BOARD_URL: board.url },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    const exited = new Promise<number | null>((done) => child.once("exit", done));
+    const url = await new Promise<string>((done, fail) => {
+      const timer = setTimeout(() => {
+        fail(new Error("magent-mcp --http did not start in 10 s"));
+      }, 10_000);
+      createInterface({ input: child.stderr }).on("line", (line) => {
+        const serving = / at (http:\S+)$/.exec(line);
+        if (serving?.[1] !== undefined) {
+          clearTimeout(timer);
+          done(serving[1]);
+        }
+      });
+    });
+
+    const transport = new StreamableHTTPClientTransport(new URL(url), {
+      requestInit: { headers: { Authorization: `Bearer ${board.copilotToken}` } },
+    });
+    const client = new Client({ name: "http-e2e", version: "0.0.0" });
+    await client.connect(transport);
+    expect(client.getServerVersion()?.name).toBe("magent");
+    const inbox = await tool(client, "inbox", {});
+    expect(inbox.claim).toBeInstanceOf(Array);
+    await client.close();
+
+    child.kill("SIGTERM");
+    expect(await exited).toBe(0);
+    expect(stdout).toBe("");
+  });
+
+  it("exits 2 when BOARD_TOKEN is set: over HTTP each client sends its own", () => {
+    const run = spawnSync(process.execPath, [MAIN, "--http"], {
+      env: { PATH: process.env.PATH, BOARD_URL: board.url, BOARD_TOKEN: board.copilotToken },
+      encoding: "utf8",
+    });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toMatch(/BOARD_TOKEN is for stdio only/);
   });
 });

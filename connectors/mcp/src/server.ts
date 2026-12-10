@@ -84,7 +84,7 @@ function hintFor(error: BoardError): string | undefined {
     case 0:
       return "The board did not answer. Check that it is running at BOARD_URL, then try again.";
     case 401:
-      return "The board does not know BOARD_TOKEN, or it was revoked. The user needs a new copilot token (board worker rotate-token <id>).";
+      return "The board does not know the copilot token (BOARD_TOKEN, or the Authorization header over HTTP), or it was revoked. The user needs a new copilot token (board worker rotate-token <id>).";
     case 403:
       return "The board's policy refuses this for the user's copilot worker. Do not retry; tell the user.";
     case 404:
@@ -207,7 +207,7 @@ const JsonObject = z
   });
 
 /**
- * Checks once per server that the token is a copilot worker's, and keeps
+ * Checks once per session that the token is a copilot worker's, and keeps
  * the answer. Only a refusal is kept: any other failure (a board that did
  * not answer, or answered in a shape this server does not read) is not, so
  * the next call tries again.
@@ -222,7 +222,7 @@ class Identity {
       const worker = inbox.worker;
       if (worker?.kind !== "copilot") {
         throw new CopilotOnly(
-          `BOARD_TOKEN must be a copilot worker's token, so that the board knows Claude is working for a person ` +
+          `The token must be a copilot worker's token, so that the board knows Claude is working for a person ` +
             `and never lets it approve. This one acts as ${worker === null ? "no worker (an admin token?)" : `a ${worker.kind} worker, ${worker.id}`}. ` +
             `Register one with: board worker register --id <you>-copilot --kind copilot --owner <you> --can <type>`,
         );
@@ -238,6 +238,31 @@ class Identity {
   }
 }
 
+/**
+ * What outlives one MCP server instance: the board client with its token,
+ * the copilot check, and the claims with their heartbeats. Over stdio a
+ * session is the connection. Over HTTP the SDK builds a fresh server for
+ * every request, so http.ts keeps one session per token and hands it to each
+ * of them; the claims stay held between requests.
+ */
+export class Session {
+  readonly identity: Identity;
+  readonly leases: Leases;
+
+  constructor(
+    readonly board: BoardClient,
+    log: (line: string) => void = () => undefined,
+  ) {
+    this.identity = new Identity(board);
+    this.leases = new Leases(board, log);
+  }
+
+  /** Stop every heartbeat. The leases expire on the board, and its sweeper puts the tasks back. */
+  close(): Promise<void> {
+    return this.leases.stop();
+  }
+}
+
 export interface ServerOptions {
   /** Where the server logs, such as a lost claim. Stderr in main.ts. */
   log?: (line: string) => void;
@@ -249,19 +274,31 @@ export interface ServerOptions {
   claimDir?: string;
 }
 
-/** A new server with the board's tools, for one connection. */
+/**
+ * A new server with the board's tools, for one connection, with a session of
+ * its own: closing the connection stops its heartbeats.
+ */
 export function createServer(board: BoardClient, options: ServerOptions = {}): McpServer {
+  const session = new Session(board, options.log);
+  const server = serverFor(session, options);
+  // A closed connection stops the heartbeats; the leases expire on the board.
+  server.server.onclose = () => {
+    void session.close();
+  };
+  return server;
+}
+
+/**
+ * A new server with the board's tools on a session that outlives it, as one
+ * HTTP request is served: closing the server leaves the claims held.
+ */
+export function serverFor(session: Session, options: ServerOptions = {}): McpServer {
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
     { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
   );
-  const identity = new Identity(board);
+  const { board, identity, leases } = session;
   const log = options.log ?? (() => undefined);
-  const leases = new Leases(board, log);
-  // A closed connection stops the heartbeats; the leases expire on the board.
-  server.server.onclose = () => {
-    void leases.stop();
-  };
   const guarded: Guard =
     (handler) =>
     async (args, ctx): Promise<ToolResult | InputRequiredResult> => {

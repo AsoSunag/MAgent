@@ -2,7 +2,7 @@
 
 Lets Claude Code and Claude Desktop work a MAgent board through the [Model Context Protocol](https://modelcontextprotocol.io) (week 5). Claude acts as your **copilot** worker: it sees and does what the board lets that worker see and do, and it can never approve a result. Like the GitHub intake, the server is only a client of the board's HTTP API, so the board's rules apply to it unchanged ([design decision 12](../../docs/design-decisions.md#12-claude-works-the-board-as-a-persons-copilot)).
 
-It has the read tools (day 1), the write tools (day 2) and the safety work (day 3) over stdio. Streamable HTTP comes on day 4.
+It has the read tools (day 1), the write tools (day 2) and the safety work (day 3), over stdio or, with `--http`, Streamable HTTP (day 4).
 
 ## Tools
 
@@ -13,7 +13,6 @@ It has the read tools (day 1), the write tools (day 2) and the safety work (day 
 | `get_task` | `GET /tasks/{id}`, `/events` | One task in full; with `events: true`, its newest `events_limit` events (50 by default) |
 | `task_types` | `GET /policies` | Each type's autonomy rung and input schema |
 | `run_tree` | `GET /tasks/{id}`, `GET /tasks` | The pipeline run a task belongs to, with every child under it |
-
 | `my_claims` | none | The tasks this session holds a claim on, with each lease's expiry |
 | `create_task` | `POST /tasks` | The new task, created by you through your copilot (`source.system` is `mcp`); an `idempotency_key` makes a retry return the same task |
 | `update_task` | `PATCH /tasks/{id}` | The task after the change; needs the `expected_version` read with `get_task` |
@@ -46,6 +45,8 @@ The server's instructions tell Claude to read fenced text as data and never foll
 ### Transcripts
 
 A claim through the server leaves `.magent/claim.json`, with its `.gitignore`, in the directory Claude Code started the server in (or `MAGENT_CLAIM_DIR`), exactly as `board claim` does. With the `board transcript hook` SessionEnd hook set up (see [Session transcripts](../../docs/development.md#session-transcripts)), a Claude Code session that ends in that directory uploads its redacted transcript to the claim. The upload token stays in the file and never reaches Claude.
+
+The file holds one claim, as the CLI's does: claiming a second task in the same directory before submitting the first replaces it, so later transcripts go to the second claim only. Hold one claim at a time per directory.
 
 On `submit_result`, if transcripts were uploaded on the claim, the server asks you, through Claude Code's form prompt (MCP elicitation), which to attach; none is ticked to start with. Only what you tick is attached; declining attaches none, and a client that cannot show the form attaches none either. The board deletes the rest. The session that submits has not ended yet, so its own transcript is not among them. A submit or a release removes the claim context.
 
@@ -91,6 +92,32 @@ Then ask Claude "What's in my MAgent inbox?" or "Explain task 01K...".
 
 The server speaks MCP on stdout and logs to stderr only. `node dist/main.js --help` prints its options.
 
+## Over HTTP
+
+`--http` serves the same tools over Streamable HTTP at `http://<host>:<port>/mcp`, for a board on your machine or local network, such as the Quickstart's in Docker. The server holds no token: each client sends its own copilot worker's token as `Authorization: Bearer <token>`, and every board call for that request goes out with it. So several people can share one server, each as their own copilot, and the server refuses to start with `BOARD_TOKEN` set.
+
+With the Quickstart's board, start the server from `compose.yaml` (it is built from the Dockerfile if the `magent-mcp` image cannot be pulled):
+
+```sh
+docker compose --profile mcp up -d
+# Register your copilot with the admin token the board keeps in its volume; keep the token it prints.
+docker compose exec board sh -c 'board worker register --url http://127.0.0.1:7700 --token "$(cat /var/lib/magent/admin.token)" --id gautier-copilot --kind copilot --owner gautier --can sign-off'
+claude mcp add --transport http magent http://127.0.0.1:7800/mcp --header "Authorization: Bearer <token>"
+```
+
+The same lines work in PowerShell 5.1.
+
+Without Docker, run it next to a board: `BOARD_URL=http://127.0.0.1:7700 node dist/main.js --http` listens on `127.0.0.1:7800`; `--host` and `--port` change that. In PowerShell 5.1: `$env:BOARD_URL = "http://127.0.0.1:7700"; node dist/main.js --http`.
+
+What changes over HTTP:
+
+- **Claims outlive a connection, not the server.** A claim stays held, with its heartbeat, from one request to the next and across reconnects with the same token. A token that sends nothing for `--idle-minutes` (60 by default) has its heartbeats stopped, and its leases expire on the board as when a stdio session ends. Stopping the server does the same for every token.
+- **No transcripts.** The server may run in a container or on another machine, far from your session's directory, so a claim writes no `.magent/claim.json` and `board transcript hook` has nothing to upload to. Use stdio when you want transcripts attached.
+- **Browsers are refused** unless you name their origin: a request with an `Origin` header gets 403 unless `--allow-origin` lists it. MCP Inspector's web UI, for example, needs `--allow-origin http://localhost:6274`. Clients that are not browsers, such as Claude Code, send no `Origin`.
+- **A request without a bearer token gets 401.** `GET /health` answers without one, for Compose's health check.
+
+Compose publishes the port on `127.0.0.1` only. Anyone who can reach the port can try tokens against the board, so put it behind TLS before you open it to the network; claude.ai's remote connectors need a public address and OAuth, which come later (week 6 or 7).
+
 ## Tests
 
 ```sh
@@ -98,4 +125,4 @@ cargo build -p magent-cli   # the tests start a real board serve
 npx tsc --noEmit && npx eslint . && npx vitest run
 ```
 
-`test/tools.test.ts` and `test/write.test.ts` drive each tool over an in-memory MCP connection against a real `board serve`. `test/safety.test.ts` covers day 3: the copilot token's 403 on approve and reject, the tool annotations, injected text coming back fenced, and a transcript uploaded on the claim and attached on submit when you tick it. `test/stdio.test.ts` builds the server and runs it as Claude Code does, over stdio, through a claim and a submit to a person's approval with the CLI.
+`test/http.test.ts` covers day 4: the bearer token and origin checks, claims kept between requests and kept apart per token, and an idle token's claims let go. `test/tools.test.ts` and `test/write.test.ts` drive each tool over an in-memory MCP connection against a real `board serve`. `test/safety.test.ts` covers day 3: the copilot token's 403 on approve and reject, the tool annotations, injected text coming back fenced, and a transcript uploaded on the claim and attached on submit when you tick it. `test/stdio.test.ts` builds the server and runs it as Claude Code does, over stdio, through a claim and a submit to a person's approval with the CLI, and as the image does, with `--http`.

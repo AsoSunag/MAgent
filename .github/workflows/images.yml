@@ -1,8 +1,9 @@
 name: images
 
-# T4.1: a version tag (v1.0.0, v1.2.3) publishes the Quickstart's two images
+# T4.1: a version tag (v1.0.0, v1.2.3) publishes the Quickstart's images
 # to GHCR, so a clean clone pulls them instead of compiling Rust:
-# ghcr.io/asosunag/magent-board and ghcr.io/asosunag/magent-demo, tagged
+# ghcr.io/asosunag/magent-board, ghcr.io/asosunag/magent-demo and (week 5)
+# ghcr.io/asosunag/magent-mcp, tagged
 # with the version, its major.minor and latest. Tags are pushed only by the
 # owner, so no fork or pull request ever runs this.
 on:
@@ -19,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [board, demo]
+        image: [board, demo, mcp]
     steps:
       - uses: actions/checkout@v4
       # compose.yaml pins the image tag a clone pulls: every MAgent image
