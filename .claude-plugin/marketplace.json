@@ -1,0 +1,12 @@
+{
+  "name": "magent",
+  "description": "MAgent's Claude Code plugin: work a MAgent board as your copilot worker.",
+  "owner": { "name": "AsoSunag", "url": "https://github.com/AsoSunag" },
+  "plugins": [
+    {
+      "name": "magent",
+      "source": "./plugins/magent",
+      "description": "Connects Claude Code to a MAgent board's MCP server and teaches it how to work a task."
+    }
+  ]
+}

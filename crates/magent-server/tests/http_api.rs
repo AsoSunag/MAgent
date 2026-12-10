@@ -781,6 +781,7 @@ async fn policies_route_lists_intake_and_inputs() {
     assert_eq!(
         types,
         [
+            "chore",
             "release-notes.draft",
             "release-notes.run",
             "sign-off",
@@ -788,7 +789,7 @@ async fn policies_route_lists_intake_and_inputs() {
             "translate"
         ]
     );
-    let run = &body[1];
+    let run = &body[2];
     assert_eq!(run["autonomy"], "L4");
     assert_eq!(
         run["intake"],
@@ -797,7 +798,7 @@ async fn policies_route_lists_intake_and_inputs() {
     assert_eq!(run["input_schema"]["required"], json!(["range"]));
     assert!(run["input_schema"]["properties"]["description"].is_object());
     // A type with no intake says so with an empty block.
-    assert_eq!(body[0]["intake"], json!({}));
+    assert_eq!(body[1]["intake"], json!({}));
     // Who may create, claim or approve is not part of the answer.
     assert!(run.get("create").is_none() && run.get("claim").is_none());
 }

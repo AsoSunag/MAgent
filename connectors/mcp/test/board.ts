@@ -1,11 +1,11 @@
 // A real `board serve` for the MCP tests: a temp database, every policy in
-// the repo plus two types people may create and claim (`chore`, and `quick`
-// with a 2-second lease for the heartbeat tests), and four
+// the repo, including `chore`, which people may create and claim, plus
+// `quick`, a chore with a 2-second lease for the heartbeat tests, and four
 // workers: gautier (human), gautier-copilot (copilot, which the MCP server
 // uses), the release-notes agent and the GitHub connector.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -13,29 +13,14 @@ import { createInterface } from "node:readline";
 
 const REPO = resolve(import.meta.dirname, "../../..");
 
-/** A type a person, or their copilot, may create and claim. */
-const CHORE = `type: chore
-autonomy: L0
-create:
-  kinds: [human]
-claim:
-  kinds: [human]
-approve:
-  kinds: [human]
-lease_seconds: 600
-input_schema:
-  type: object
-  properties:
-    description: { type: string }
-output_schema:
-  type: object
-  required: [summary]
-  properties:
-    summary: { type: string, minLength: 1 }
-`;
+/** A type a person, or their copilot, may create and claim: the repo's own, which the Claude quickstart works. */
+const CHORE = readFileSync(join(REPO, "policies", "chore.yaml"), "utf8");
 
 /** Like a chore, with a lease short enough that only heartbeats keep it. */
-const QUICK = CHORE.replace("type: chore", "type: quick").replace("lease_seconds: 600", "lease_seconds: 2");
+const QUICK = CHORE.replace(/^type: chore$/m, "type: quick").replace(/^lease_seconds: \d+$/m, "lease_seconds: 2");
+if (!QUICK.includes("type: quick") || !QUICK.includes("lease_seconds: 2\n")) {
+  throw new Error("policies/chore.yaml changed shape: test/board.ts can no longer derive the quick type from it");
+}
 
 /** The `board` binary: BOARD_BIN, or the workspace's debug build. */
 export function boardBinary(): string {
@@ -71,7 +56,6 @@ export class Board {
         await writeFile(join(policies, name), await readFile(join(REPO, "policies", name), "utf8"));
       }
     }
-    await writeFile(join(policies, "chore.yaml"), CHORE);
     await writeFile(join(policies, "quick.yaml"), QUICK);
     const child = spawn(
       boardBinary(),

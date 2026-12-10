@@ -1,0 +1,26 @@
+{
+  "name": "magent",
+  "displayName": "MAgent",
+  "version": "1.1.0",
+  "description": "Work a MAgent board from Claude Code as your copilot worker: read the inbox, claim a task, do it, and submit the result for a person to approve.",
+  "author": { "name": "AsoSunag", "url": "https://github.com/AsoSunag" },
+  "homepage": "https://github.com/AsoSunag/MAgent/blob/main/docs/claude-quickstart.md",
+  "repository": "https://github.com/AsoSunag/MAgent",
+  "license": "MIT",
+  "keywords": ["magent", "task-board", "mcp"],
+  "userConfig": {
+    "copilot_token": {
+      "type": "string",
+      "title": "Copilot token",
+      "description": "The token board worker register printed for your copilot worker (--kind copilot).",
+      "sensitive": true,
+      "required": true
+    },
+    "mcp_url": {
+      "type": "string",
+      "title": "MCP server URL",
+      "description": "The magent-mcp server's Streamable HTTP endpoint, such as the Quickstart's Compose service.",
+      "default": "http://127.0.0.1:7800/mcp"
+    }
+  }
+}

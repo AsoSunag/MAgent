@@ -2,7 +2,7 @@
 
 Lets Claude Code and Claude Desktop work a MAgent board through the [Model Context Protocol](https://modelcontextprotocol.io) (week 5). Claude acts as your **copilot** worker: it sees and does what the board lets that worker see and do, and it can never approve a result. Like the GitHub intake, the server is only a client of the board's HTTP API, so the board's rules apply to it unchanged ([design decision 12](../../docs/design-decisions.md#12-claude-works-the-board-as-a-persons-copilot)).
 
-It has the read tools (day 1), the write tools (day 2) and the safety work (day 3), over stdio or, with `--http`, Streamable HTTP (day 4).
+It has the read tools (day 1), the write tools (day 2) and the safety work (day 3), over stdio or, with `--http`, Streamable HTTP (day 4). The `magent` Claude Code plugin in [`plugins/magent`](../../plugins/magent) connects Claude Code to the HTTP server and adds a skill on working a task (day 5): [Use MAgent from Claude](../../docs/claude-quickstart.md) walks through it from a clean clone.
 
 ## Tools
 
@@ -54,7 +54,7 @@ The server checks on its first call that `BOARD_TOKEN` belongs to a `copilot` wo
 
 ## Set it up
 
-1. Register a copilot worker for yourself, with the task types it may claim, and keep the token it prints:
+1. Register a copilot worker for yourself, with the task types it may claim (`chore`, in [`policies/chore.yaml`](../../policies/chore.yaml), is one any person may hand out), and keep the token it prints:
 
    ```sh
    board worker register --id gautier-copilot --kind copilot --owner gautier --can chore
@@ -101,17 +101,17 @@ With the Quickstart's board, start the server from `compose.yaml` (it is built f
 ```sh
 docker compose --profile mcp up -d
 # Register your copilot with the admin token the board keeps in its volume; keep the token it prints.
-docker compose exec board sh -c 'board worker register --url http://127.0.0.1:7700 --token "$(cat /var/lib/magent/admin.token)" --id gautier-copilot --kind copilot --owner gautier --can sign-off'
+docker compose exec board sh -c 'board worker register --token $(cat /var/lib/magent/admin.token) --id gautier-copilot --kind copilot --owner gautier --can chore'
 claude mcp add --transport http magent http://127.0.0.1:7800/mcp --header "Authorization: Bearer <token>"
 ```
 
-The same lines work in PowerShell 5.1.
+The same lines work in PowerShell 5.1: the `sh -c` line has no double quotes inside, which Windows PowerShell 5.1 would not pass through to `docker`. Or install the plugin, which sets up the last line for you: see [Use MAgent from Claude](../../docs/claude-quickstart.md).
 
 Without Docker, run it next to a board: `BOARD_URL=http://127.0.0.1:7700 node dist/main.js --http` listens on `127.0.0.1:7800`; `--host` and `--port` change that. In PowerShell 5.1: `$env:BOARD_URL = "http://127.0.0.1:7700"; node dist/main.js --http`.
 
 What changes over HTTP:
 
-- **Claims outlive a connection, not the server.** A claim stays held, with its heartbeat, from one request to the next and across reconnects with the same token. A token that sends nothing for `--idle-minutes` (60 by default) has its heartbeats stopped, and its leases expire on the board as when a stdio session ends. Stopping the server does the same for every token.
+- **Claims outlive a connection, not the server.** A claim stays held, with its heartbeat, from one request to the next and across reconnects with the same token. A token that sends nothing for `--idle-minutes` (60 by default) has its heartbeats stopped, and its leases expire on the board as when a stdio session ends. Only tool calls count, so set `--idle-minutes` above the longest stretch you expect Claude to work on a claim without calling a tool; otherwise the board requeues the task and the later `submit_result` is refused. Stopping the server does the same for every token.
 - **No transcripts.** The server may run in a container or on another machine, far from your session's directory, so a claim writes no `.magent/claim.json` and `board transcript hook` has nothing to upload to. Use stdio when you want transcripts attached.
 - **Browsers are refused** unless you name their origin: a request with an `Origin` header gets 403 unless `--allow-origin` lists it. MCP Inspector's web UI, for example, needs `--allow-origin http://localhost:6274`. Clients that are not browsers, such as Claude Code, send no `Origin`.
 - **A request without a bearer token gets 401.** `GET /health` answers without one, for Compose's health check.
@@ -125,4 +125,4 @@ cargo build -p magent-cli   # the tests start a real board serve
 npx tsc --noEmit && npx eslint . && npx vitest run
 ```
 
-`test/http.test.ts` covers day 4: the bearer token and origin checks, claims kept between requests and kept apart per token, and an idle token's claims let go. `test/tools.test.ts` and `test/write.test.ts` drive each tool over an in-memory MCP connection against a real `board serve`. `test/safety.test.ts` covers day 3: the copilot token's 403 on approve and reject, the tool annotations, injected text coming back fenced, and a transcript uploaded on the claim and attached on submit when you tick it. `test/stdio.test.ts` builds the server and runs it as Claude Code does, over stdio, through a claim and a submit to a person's approval with the CLI, and as the image does, with `--http`.
+`test/http.test.ts` covers day 4: the bearer token and origin checks, claims kept between requests and kept apart per token, and an idle token's claims let go. `test/tools.test.ts` and `test/write.test.ts` drive each tool over an in-memory MCP connection against a real `board serve`. `test/safety.test.ts` covers day 3: the copilot token's 403 on approve and reject, the tool annotations, injected text coming back fenced, and a transcript uploaded on the claim and attached on submit when you tick it. `test/stdio.test.ts` builds the server and runs it as Claude Code does, over stdio, through a claim and a submit to a person's approval with the CLI, and as the image does, with `--http`. `test/plugin.test.ts` covers day 5: it reads the plugin's marketplace entry, options, server entry and skill as Claude Code does, and works a chore through that server entry up to another person's approval.
