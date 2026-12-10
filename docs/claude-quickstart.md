@@ -14,19 +14,7 @@ cd MAgent
 docker compose --profile mcp up -d --wait   # the board, and the MCP server at http://127.0.0.1:7800/mcp
 ```
 
-> **Before v1.1.0 is released**, the published images do not have the `chore` type or the MCP server yet. Build them from your clone instead, which compiles Rust and takes several minutes the first time. Set the tag once in your shell, then run the `up` line with `--build`:
->
-> ```powershell
-> $env:MAGENT_TAG = "dev"                              # Windows PowerShell 5.1
-> ```
->
-> ```sh
-> export MAGENT_TAG=dev                                # sh
-> ```
->
-> ```sh
-> docker compose --profile mcp up -d --wait --build
-> ```
+`up` pulls the v1.1.0 images from GHCR. To run your clone's own code instead, set `MAGENT_TAG` to a tag no release uses, such as `dev`, and add `--build` to the `up` line.
 
 ## 2. Register your copilot
 

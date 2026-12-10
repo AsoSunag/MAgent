@@ -50,7 +50,7 @@ Before the switch, also set **Settings > Actions > General > Fork pull request w
    git push origin v1.0.0
    ```
 
-   For a later release, first bump the image tag default in `compose.yaml` (`${MAGENT_TAG:-1.0.0}`) to the new version and merge that: `images.yml` refuses a tag that `compose.yaml` does not pin, so a clone of the tag never runs older images.
+   For a later release, first bump the image tag default in `compose.yaml` (the `${MAGENT_TAG:-<version>}` defaults) to the new version and merge that: `images.yml` refuses a tag that `compose.yaml` does not pin, so a clone of the tag never runs older images.
 
    `v0.2` and `v0.3` do not match `v*.*.*`, so only `v1.0.0` runs `images.yml`. It publishes `ghcr.io/asosunag/magent-board` and `ghcr.io/asosunag/magent-demo`, tagged `1.0.0`, `1.0` and `latest`.
 
@@ -67,3 +67,26 @@ docker pull ghcr.io/asosunag/magent-demo:1.0.0
 ## 5. Rerun the Quickstart
 
 From a fresh clone of the public repository, in a new folder, follow the README's Quickstart and time it: `docker compose up` should now pull the images instead of building them, and the run should reach Done in under 5 minutes.
+
+## 6. Later releases (v1.1.0 on)
+
+The repository is already public, so a release is a tag and a check:
+
+1. Merge a pull request that sets every image tag default in `compose.yaml` to the new version (`scripts/check-compose-tag.sh 1.1.0` passes), with the release's docs.
+2. Tag `main` and push the tag:
+
+   ```powershell
+   git checkout main; git pull
+   git tag -a v1.1.0 -m "MAgent v1.1.0"
+   git push origin v1.1.0
+   ```
+
+   `images.yml` publishes `magent-board`, `magent-demo` and `magent-mcp`, each tagged `1.1.0`, `1.1` and `latest`.
+3. A package that is new in this release (in v1.1.0, `magent-mcp`) starts private: make it public as in section 4, then check the pull from a signed-out client:
+
+   ```sh
+   docker logout ghcr.io
+   docker pull ghcr.io/asosunag/magent-mcp:1.1.0
+   ```
+
+4. Create the GitHub Release from the tag with the release notes, and follow the release's quickstart from a fresh clone.

@@ -22,8 +22,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
-  # The TypeScript packages: the reference worker, the GitHub intake and the
-  # MCP server.
+  # The TypeScript packages: the reference worker and the GitHub intake. The
+  # MCP server has its own job below, on Ubuntu and Windows.
   # Their end-to-end tests drive a real `board serve`, so the job builds the
   # board first. No model or GitHub API is called: the live tests run only
   # with MAGENT_LIVE=1, never here.
@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [workers/release-notes-agent, connectors/github-intake, connectors/mcp]
+        package: [workers/release-notes-agent, connectors/github-intake]
     defaults:
       run:
         working-directory: ${{ matrix.package }}
@@ -47,6 +47,36 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: ${{ matrix.package }}/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx eslint .
+      - run: npx vitest run
+
+  # The MCP server's tests, end to end, on Ubuntu and Windows: they start a
+  # real `board serve`, drive it through the server over stdio and HTTP as
+  # Claude Code would, and approve with the `board` CLI as a person. The
+  # Windows leg runs the server as the Claude quickstart's Windows users do.
+  mcp-e2e:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: connectors/mcp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p magent-cli
+        working-directory: .
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: connectors/mcp/package-lock.json
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npx eslint .
@@ -149,6 +179,17 @@ jobs:
           load: true
           cache-from: type=gha,scope=quickstart-demo
           cache-to: type=gha,scope=quickstart-demo,mode=max
+      # Not part of the timed run, but images.yml publishes it from the same
+      # Dockerfile on a version tag: a broken target fails here first.
+      - name: build the mcp image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: mcp
+          tags: ghcr.io/asosunag/magent-mcp:ci
+          load: true
+          cache-from: type=gha,scope=quickstart-mcp
+          cache-to: type=gha,scope=quickstart-mcp,mode=max
       - run: scripts/quickstart-ci.sh
 
   # T6.2: the publish gate's scans over the full history, on both shells.

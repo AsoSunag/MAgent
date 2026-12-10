@@ -21,7 +21,7 @@ name: magent
 
 services:
   board:
-    image: ghcr.io/asosunag/magent-board:${MAGENT_TAG:-1.0.0}
+    image: ghcr.io/asosunag/magent-board:${MAGENT_TAG:-1.1.0}
     # Pulled if missing; built from the Dockerfile if the pull fails.
     pull_policy: missing
     build:
@@ -40,7 +40,7 @@ services:
     restart: unless-stopped
 
   demo:
-    image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.0.0}
+    image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.1.0}
     pull_policy: missing
     build:
       context: .
@@ -81,7 +81,7 @@ services:
   # Only `--profile mcp` starts it. It holds no token: each client sends its
   # own copilot worker's token, so the board's rules apply to each person.
   mcp:
-    image: ghcr.io/asosunag/magent-mcp:${MAGENT_TAG:-1.0.0}
+    image: ghcr.io/asosunag/magent-mcp:${MAGENT_TAG:-1.1.0}
     pull_policy: missing
     build:
       context: .

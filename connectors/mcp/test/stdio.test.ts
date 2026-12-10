@@ -123,7 +123,10 @@ describe("magent-mcp over stdio", () => {
 });
 
 describe("magent-mcp --http", () => {
-  it("serves the tools over Streamable HTTP until SIGTERM, then exits 0", async () => {
+  // On Windows there are no signals: kill() ends the process at once, so no
+  // handler runs and there is no exit code. The graceful stop is for the
+  // image (Linux, compose's `init`); there the test only checks the kill.
+  it("serves the tools over Streamable HTTP until SIGTERM, then exits 0 (killed on Windows)", async () => {
     const child = spawn(process.execPath, [MAIN, "--http", "--port", "0"], {
       env: { PATH: process.env.PATH, BOARD_URL: board.url },
       stdio: ["ignore", "pipe", "pipe"],
@@ -132,7 +135,11 @@ describe("magent-mcp --http", () => {
     child.stdout.on("data", (chunk: Buffer) => {
       stdout += chunk.toString();
     });
-    const exited = new Promise<number | null>((done) => child.once("exit", done));
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done) =>
+      child.once("exit", (code, signal) => {
+        done({ code, signal });
+      }),
+    );
     const url = await new Promise<string>((done, fail) => {
       const timer = setTimeout(() => {
         fail(new Error("magent-mcp --http did not start in 10 s"));
@@ -157,7 +164,7 @@ describe("magent-mcp --http", () => {
     await client.close();
 
     child.kill("SIGTERM");
-    expect(await exited).toBe(0);
+    expect(await exited).toEqual(process.platform === "win32" ? { code: null, signal: "SIGTERM" } : { code: 0, signal: null });
     expect(stdout).toBe("");
   });
 
