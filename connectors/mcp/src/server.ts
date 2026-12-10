@@ -69,6 +69,9 @@ function hintFor(error: BoardError): string | undefined {
     case 404:
       return "No such task. Check the id with list_tasks or inbox.";
     default:
+      if (error.rule === "unexpected_answer") {
+        return "The board answered in a shape this server does not read: the board and magent-mcp versions may differ. Tell the user.";
+      }
       return undefined;
   }
 }
@@ -140,8 +143,9 @@ const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: 
 
 /**
  * Checks once per server that the token is a copilot worker's, and keeps
- * the answer. A failure to reach the board is not kept, so the next call
- * tries again.
+ * the answer. Only a refusal is kept: any other failure (a board that did
+ * not answer, or answered in a shape this server does not read) is not, so
+ * the next call tries again.
  */
 class Identity {
   private worker: Promise<Worker> | undefined;
@@ -163,7 +167,7 @@ class Identity {
     try {
       return await this.worker;
     } catch (error) {
-      if (error instanceof BoardError) this.worker = undefined;
+      if (!(error instanceof CopilotOnly)) this.worker = undefined;
       throw error;
     }
   }

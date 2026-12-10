@@ -94,7 +94,15 @@ export class BoardClient {
       }
       throw new BoardError(response.status, "http", text.slice(0, 200) || response.statusText);
     }
-    return schema.parse(json);
+    const parsed = schema.safeParse(json);
+    if (!parsed.success) {
+      const issues = parsed.error.issues
+        .slice(0, 3)
+        .map((issue) => `${issue.path.join(".") || "(root)"}: ${issue.message}`)
+        .join("; ");
+      throw new BoardError(response.status, "unexpected_answer", `${path}: ${issues}`);
+    }
+    return parsed.data;
   }
 }
 

@@ -232,4 +232,32 @@ describe("errors", () => {
     expect((retried.json.worker as { kind: string }).kind).toBe("copilot");
     await client.close();
   });
+
+  it("an answer the server does not read is a tool error, and the next call tries again", async () => {
+    let garbled = true;
+    const odd: typeof fetch = async (input, init) => {
+      const response = await fetch(input, init);
+      if (!garbled) return response;
+      const inbox = (await response.json()) as { worker: { kind: string } };
+      inbox.worker.kind = "robot";
+      return new Response(JSON.stringify(inbox), { status: response.status, headers: response.headers });
+    };
+    const server = createServer(new BoardClient({ url: board.url, token: board.copilotToken, fetch: odd }));
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverSide);
+    const client = new Client({ name: "test", version: "0.0.0" });
+    await client.connect(clientSide);
+
+    const failed = await call(client, "inbox");
+    expect(failed.isError).toBe(true);
+    expect((failed.json.error as { rule: string }).rule).toBe("unexpected_answer");
+    expect((failed.json.error as { reason: string }).reason).toMatch(/^\/inbox: worker\.kind: /);
+    expect(failed.json.hint).toMatch(/versions may differ/);
+
+    garbled = false;
+    const retried = await call(client, "inbox");
+    expect(retried.isError).toBe(false);
+    expect((retried.json.worker as { kind: string }).kind).toBe("copilot");
+    await client.close();
+  });
 });
