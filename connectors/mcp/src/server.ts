@@ -58,7 +58,7 @@ export function toolError(error: unknown): ToolResult {
     if (hint !== undefined) body.hint = hint;
     return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }], isError: true };
   }
-  if (error instanceof CopilotOnly || error instanceof NotHeld) {
+  if (error instanceof CopilotOnly || error instanceof NotHeld || error instanceof BadArguments) {
     return { content: [{ type: "text", text: error.message }], isError: true };
   }
   throw error;
@@ -95,6 +95,11 @@ function hintFor(error: BoardError): string | undefined {
 /** The server was started with a token that is not a copilot worker's. */
 export class CopilotOnly extends Error {
   override readonly name = "CopilotOnly";
+}
+
+/** Tool arguments that pass the input schema but do not go together. */
+export class BadArguments extends Error {
+  override readonly name = "BadArguments";
 }
 
 /** The fields Claude needs to pick a task from a list. */
@@ -470,7 +475,7 @@ function registerWriteTools(server: McpServer, board: BoardClient, leases: Lease
     },
     guarded(async ({ id, task_type }) => {
       if ((id === undefined) === (task_type === undefined)) {
-        throw new NotHeld("Give either id or task_type, not both and not neither.");
+        throw new BadArguments("Give either id or task_type, not both and not neither.");
       }
       const body = id !== undefined ? await board.claimTask(id) : await board.claimNext(task_type ?? "");
       if (body === null) return { claimed: false, reason: `No ${task_type ?? ""} task is queued that you may claim.` };
