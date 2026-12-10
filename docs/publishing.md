@@ -67,3 +67,26 @@ docker pull ghcr.io/asosunag/magent-demo:1.0.0
 ## 5. Rerun the Quickstart
 
 From a fresh clone of the public repository, in a new folder, follow the README's Quickstart and time it: `docker compose up` should now pull the images instead of building them, and the run should reach Done in under 5 minutes.
+
+## 6. Later releases (v1.1.0 on)
+
+The repository is already public, so a release is a tag and a check:
+
+1. Merge a pull request that sets every image tag default in `compose.yaml` to the new version (`scripts/check-compose-tag.sh 1.1.0` passes), with the release's docs.
+2. Tag `main` and push the tag:
+
+   ```powershell
+   git checkout main; git pull
+   git tag -a v1.1.0 -m "MAgent v1.1.0"
+   git push origin v1.1.0
+   ```
+
+   `images.yml` publishes `magent-board`, `magent-demo` and `magent-mcp`, each tagged `1.1.0`, `1.1` and `latest`.
+3. A package that is new in this release (in v1.1.0, `magent-mcp`) starts private: make it public as in section 4, then check the pull from a signed-out client:
+
+   ```sh
+   docker logout ghcr.io
+   docker pull ghcr.io/asosunag/magent-mcp:1.1.0
+   ```
+
+4. Create the GitHub Release from the tag with the release notes, and follow the release's quickstart from a fresh clone.
