@@ -187,7 +187,7 @@ describe("errors", () => {
     for (const name of ["inbox", "list_tasks", "task_types"]) {
       const { isError, json } = await call(client, name);
       expect(isError, name).toBe(true);
-      expect(json.text).toMatch(/BOARD_TOKEN must be a copilot worker's token/);
+      expect(json.text).toMatch(/The token must be a copilot worker's token/);
       expect(json.text).toMatch(message);
     }
     await client.close();

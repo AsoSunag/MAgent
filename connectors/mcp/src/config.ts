@@ -1,46 +1,139 @@
-// The server's configuration: the board's URL and a copilot worker's token,
-// from the environment Claude Code or Claude Desktop starts it with.
+// The server's configuration: the board's URL, and how Claude reaches the
+// server. Over stdio (the default) Claude Code or Claude Desktop starts it
+// with a copilot worker's token in BOARD_TOKEN. With --http it serves
+// Streamable HTTP, and each client sends its own copilot token in the
+// Authorization header, so the server holds no token of its own.
 
-export interface Config {
+export interface StdioConfig {
+  transport: "stdio";
   boardUrl: string;
   boardToken: string;
 }
 
-export const USAGE = `Usage: magent-mcp
+export interface HttpConfig {
+  transport: "http";
+  boardUrl: string;
+  /** The address to listen on: 127.0.0.1 unless --host says otherwise. */
+  host: string;
+  port: number;
+  /** Browser origins allowed to call the server; a request from any other is refused. */
+  allowedOrigins: string[];
+  /** A token's claims are let go after this long without a request from it. */
+  idleMs: number;
+}
 
-An MCP server over stdio that lets Claude Code or Claude Desktop work a
-MAgent board as your copilot worker. Claude starts it; it reads requests on
-stdin, answers on stdout and logs to stderr.
+export type Config = StdioConfig | HttpConfig;
+
+export const DEFAULT_HOST = "127.0.0.1";
+export const DEFAULT_PORT = 7800;
+export const DEFAULT_IDLE_MINUTES = 60;
+
+export const USAGE = `Usage: magent-mcp [--http [--host <address>] [--port <port>]
+                   [--allow-origin <origin>]... [--idle-minutes <n>]]
+
+An MCP server that lets Claude Code or Claude Desktop work a MAgent board as
+your copilot worker.
+
+By default it speaks stdio: Claude starts it, it reads requests on stdin,
+answers on stdout and logs to stderr. With --http it serves Streamable HTTP
+at http://<host>:<port>/mcp instead, for a board on your machine or local
+network; each client sends its copilot token as "Authorization: Bearer <token>".
 
 Environment:
   BOARD_URL    the board's base URL, such as http://127.0.0.1:7700 (required)
-  BOARD_TOKEN  a copilot worker's token (required), from
+  BOARD_TOKEN  a copilot worker's token (required over stdio, refused with
+               --http), from
                board worker register --id <you>-copilot --kind copilot --owner <you> --can <type>
   MAGENT_CLAIM_DIR  where a claim leaves .magent/claim.json for board transcript
-               hook (default: the directory Claude starts the server in)
+               hook, over stdio (default: the directory Claude starts the server in)
 
 Options:
-  --help       print this and exit`;
+  --http                serve Streamable HTTP instead of stdio
+  --host <address>      the address to listen on (default ${DEFAULT_HOST}; 0.0.0.0 in a container)
+  --port <port>         the port to listen on (default ${DEFAULT_PORT})
+  --allow-origin <o>    a browser origin allowed to call the server, such as
+                        http://localhost:6274 for MCP Inspector; repeat for more.
+                        Requests without an Origin header are always allowed.
+  --idle-minutes <n>    let a token's claims go after n minutes without a
+                        request from it (default ${DEFAULT_IDLE_MINUTES})
+  --help                print this and exit`;
 
 export class ConfigError extends Error {
   override readonly name = "ConfigError";
 }
 
 /** The config, or `"help"` for --help. */
-export function loadConfig(
-  env: Record<string, string | undefined>,
-  argv: readonly string[],
-): Config | "help" {
-  for (const arg of argv) {
-    if (arg === "--help" || arg === "-h") return "help";
-    throw new ConfigError(`unknown argument ${arg}`);
+export function loadConfig(env: Record<string, string | undefined>, argv: readonly string[]): Config | "help" {
+  let http = false;
+  let host: string | undefined;
+  let port: number | undefined;
+  let idleMinutes: number | undefined;
+  const allowedOrigins: string[] = [];
+  const httpOnly: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] as string;
+    const value = (): string => {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) throw new ConfigError(`${arg} needs a value`);
+      i++;
+      return next;
+    };
+    switch (arg) {
+      case "--help":
+      case "-h":
+        return "help";
+      case "--http":
+        http = true;
+        break;
+      case "--host":
+        host = value();
+        httpOnly.push(arg);
+        break;
+      case "--port":
+        port = wholeNumber(arg, value(), 0, 65535);
+        httpOnly.push(arg);
+        break;
+      case "--allow-origin":
+        allowedOrigins.push(origin(value()));
+        httpOnly.push(arg);
+        break;
+      case "--idle-minutes":
+        idleMinutes = wholeNumber(arg, value(), 1, 7 * 24 * 60);
+        httpOnly.push(arg);
+        break;
+      default:
+        throw new ConfigError(`unknown argument ${arg}`);
+    }
   }
-  const required = (name: string): string => {
-    const value = env[name]?.trim();
-    if (!value) throw new ConfigError(`${name} is not set`);
-    return value;
+  if (!http && httpOnly.length > 0) throw new ConfigError(`${httpOnly[0]} only goes with --http`);
+
+  const boardUrl = boardUrlFrom(env);
+  if (!http) return { transport: "stdio", boardUrl, boardToken: required(env, "BOARD_TOKEN") };
+  // One server, many clients: a token in its environment would let anyone
+  // who reaches the port act as that copilot.
+  if (env.BOARD_TOKEN?.trim()) {
+    throw new ConfigError(
+      "BOARD_TOKEN is for stdio only: over --http each client sends its own copilot token in the Authorization header",
+    );
+  }
+  return {
+    transport: "http",
+    boardUrl,
+    host: host ?? DEFAULT_HOST,
+    port: port ?? DEFAULT_PORT,
+    allowedOrigins,
+    idleMs: (idleMinutes ?? DEFAULT_IDLE_MINUTES) * 60_000,
   };
-  const boardUrl = required("BOARD_URL");
+}
+
+function required(env: Record<string, string | undefined>, name: string): string {
+  const value = env[name]?.trim();
+  if (!value) throw new ConfigError(`${name} is not set`);
+  return value;
+}
+
+function boardUrlFrom(env: Record<string, string | undefined>): string {
+  const boardUrl = required(env, "BOARD_URL");
   let parsed: URL;
   try {
     parsed = new URL(boardUrl);
@@ -55,5 +148,27 @@ export function loadConfig(
   if (parsed.username !== "" || parsed.password !== "") {
     throw new ConfigError("BOARD_URL must not carry a user name or password: the token goes in BOARD_TOKEN");
   }
-  return { boardUrl, boardToken: required("BOARD_TOKEN") };
+  return boardUrl;
+}
+
+function wholeNumber(flag: string, text: string, min: number, max: number): number {
+  const n = /^\d+$/.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new ConfigError(`${flag} must be a whole number from ${min} to ${max}`);
+  }
+  return n;
+}
+
+/** An origin as browsers send it: scheme, host and port, nothing else. */
+function origin(text: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    throw new ConfigError(`--allow-origin ${text} is not a URL`);
+  }
+  if (parsed.origin === "null" || parsed.origin !== text.replace(/\/$/, "")) {
+    throw new ConfigError(`--allow-origin takes an origin such as http://localhost:6274, not ${text}`);
+  }
+  return parsed.origin;
 }

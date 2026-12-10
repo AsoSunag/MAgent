@@ -4,13 +4,15 @@
 #   board  the `board` binary and the policies; runs `board serve`
 #   demo   both TypeScript packages built, git, and the `board` binary;
 #          runs scripts/demo.sh against the board service
+#   mcp    the MCP server (week 5), serving Streamable HTTP on port 7800
 #
-# A version tag publishes both to GHCR (.github/workflows/images.yml), so a
+# A version tag publishes them to GHCR (.github/workflows/images.yml), so a
 # clean clone pulls them instead of compiling Rust. compose.yaml keeps
 # `build:` as the fallback:
 #
 #   docker build --target board -t ghcr.io/asosunag/magent-board .
 #   docker build --target demo  -t ghcr.io/asosunag/magent-demo .
+#   docker build --target mcp   -t ghcr.io/asosunag/magent-mcp .
 #
 # Both run as uid 1000, so the demo can read the admin token the board
 # writes, readable by its owner only, to their shared volume.
@@ -83,3 +85,31 @@ RUN mkdir -p .magent/demo && chown -R node:node .magent \
     && mkdir /repo && printf 'gitdir: /clone/.git\n' > /repo/.git
 USER node
 ENTRYPOINT ["/magent/scripts/demo-entrypoint.sh"]
+
+# ---- the MCP server, built -----------------------------------------------
+FROM node:${NODE_VERSION}-bookworm-slim AS mcp-build
+WORKDIR /magent/connectors/mcp
+COPY connectors/mcp/package.json connectors/mcp/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY connectors/mcp ./
+RUN npm run build && npm prune --omit=dev --no-audit --no-fund
+
+# ---- mcp: Claude's way onto the board, over Streamable HTTP --------------
+# Serves http://<host>:7800/mcp. It holds no token: each client sends its
+# copilot worker's token as `Authorization: Bearer <token>`. BOARD_URL
+# names the board; compose.yaml sets it to the board service.
+FROM node:${NODE_VERSION}-bookworm-slim AS mcp
+LABEL org.opencontainers.image.source="https://github.com/AsoSunag/MAgent" \
+      org.opencontainers.image.description="MAgent's MCP server: Claude Code and Claude Desktop work the board as a person's copilot, over Streamable HTTP" \
+      org.opencontainers.image.licenses="MIT"
+ENV NODE_ENV=production
+WORKDIR /magent/mcp
+COPY --from=mcp-build /magent/connectors/mcp/package.json ./
+COPY --from=mcp-build /magent/connectors/mcp/node_modules node_modules
+COPY --from=mcp-build /magent/connectors/mcp/dist dist
+USER node
+EXPOSE 7800
+HEALTHCHECK --interval=5s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["node", "-e", "fetch('http://127.0.0.1:7800/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+ENTRYPOINT ["node", "/magent/mcp/dist/main.js"]
+CMD ["--http", "--host", "0.0.0.0", "--port", "7800"]

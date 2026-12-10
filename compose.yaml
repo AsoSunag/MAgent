@@ -3,6 +3,8 @@
 #
 #   docker compose up -d              # the board, with its database in a volume
 #   docker compose run --rm demo      # one release-notes run; you approve each review
+#   docker compose --profile mcp up -d  # also the MCP server, for Claude Code
+#                                       # at http://127.0.0.1:7800/mcp
 #   docker compose down -v            # stop, and delete the board's data
 #
 # The images are pulled from GHCR (published by a version tag); without
@@ -72,6 +74,32 @@ services:
       - ./.git:/clone/.git:ro
       # The workers' tokens and logs, kept between runs.
       - demo-state:/magent/.magent
+
+  # The MCP server over Streamable HTTP (week 5), for Claude Code or Claude
+  # Desktop on this machine: claude mcp add --transport http magent
+  # http://127.0.0.1:7800/mcp --header "Authorization: Bearer <copilot token>".
+  # Only `--profile mcp` starts it. It holds no token: each client sends its
+  # own copilot worker's token, so the board's rules apply to each person.
+  mcp:
+    image: ghcr.io/asosunag/magent-mcp:${MAGENT_TAG:-1.0.0}
+    pull_policy: missing
+    build:
+      context: .
+      target: mcp
+    depends_on:
+      board:
+        condition: service_healthy
+    profiles: [mcp]
+    environment:
+      BOARD_URL: http://board:7700
+    # Published on this machine's loopback only: anyone who can reach the
+    # port can try tokens against the board.
+    ports:
+      - "127.0.0.1:7800:7800"
+    # Node does not stop on SIGTERM as PID 1 unless it handles it; it does,
+    # and init reaps anything else.
+    init: true
+    restart: unless-stopped
 
 volumes:
   board-data:
