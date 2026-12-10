@@ -9,7 +9,7 @@ cargo test --workspace; if ($LASTEXITCODE) { exit $LASTEXITCODE }
 # The TypeScript packages; their end-to-end tests use target/debug/board.exe.
 cargo build -p magent-cli; if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $root = Get-Location
-foreach ($package in 'workers/release-notes-agent', 'connectors/github-intake') {
+foreach ($package in 'workers/release-notes-agent', 'connectors/github-intake', 'connectors/mcp') {
     Set-Location (Join-Path $root $package)
     npm ci; if ($LASTEXITCODE) { exit $LASTEXITCODE }
     npx tsc --noEmit; if ($LASTEXITCODE) { exit $LASTEXITCODE }

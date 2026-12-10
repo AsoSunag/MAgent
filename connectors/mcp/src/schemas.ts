@@ -1,0 +1,78 @@
+// The board's JSON, as the Rust core writes it (crates/magent-core and
+// crates/magent-server/src/http.rs). Only what the tools read is checked;
+// other fields are kept as they are (looseObject), so a newer board still
+// parses and Claude sees everything the board sent.
+
+import { z } from "zod";
+
+export const TaskState = z.enum([
+  "blocked",
+  "queued",
+  "claimed",
+  "in_progress",
+  "awaiting_approval",
+  "done",
+  "cancelled",
+]);
+export type TaskState = z.infer<typeof TaskState>;
+
+export const Task = z.looseObject({
+  id: z.string(),
+  task_type: z.string(),
+  title: z.string(),
+  inputs: z.unknown(),
+  deps: z.array(z.string()).optional(),
+  parent: z.string().nullable(),
+  state: TaskState,
+  priority: z.number().int().optional(),
+  holder: z.string().nullable().optional(),
+  version: z.number().int(),
+});
+export type Task = z.infer<typeof Task>;
+
+/** One event. `kind.type` names it; the rest of `kind` is its payload. */
+export const Event = z.looseObject({
+  id: z.string(),
+  task_id: z.string().nullable(),
+  at: z.string().optional(),
+  actor: z.looseObject({ kind: z.string() }).optional(),
+  kind: z.looseObject({ type: z.string() }),
+});
+export type Event = z.infer<typeof Event>;
+
+export const WorkerKind = z.enum(["agent", "human", "copilot", "connector"]);
+
+/** A worker record, as `GET /inbox` names the one a token acts through. */
+export const Worker = z.looseObject({
+  id: z.string(),
+  kind: WorkerKind,
+  owner: z.string(),
+  capabilities: z.array(z.string()),
+  status: z.string(),
+});
+export type Worker = z.infer<typeof Worker>;
+
+/** `GET /inbox`: what the token's holder may do next. */
+export const Inbox = z.object({
+  worker: Worker.nullable(),
+  claim: z.array(Task),
+  review: z.array(Task),
+});
+export type Inbox = z.infer<typeof Inbox>;
+
+/** One task type, from `GET /policies`. */
+export const PolicyInfo = z.looseObject({
+  task_type: z.string(),
+  autonomy: z.string(),
+  input_schema: z.unknown(),
+});
+export type PolicyInfo = z.infer<typeof PolicyInfo>;
+
+/** Every error the board answers: `{"error": {"rule", "reason", "event"?}}`. */
+export const ErrorBody = z.object({
+  error: z.object({
+    rule: z.string(),
+    reason: z.string(),
+    event: z.string().optional(),
+  }),
+});

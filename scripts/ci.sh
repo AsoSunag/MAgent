@@ -9,7 +9,7 @@ cargo test --workspace
 
 # The TypeScript packages; their end-to-end tests use target/debug/board.
 cargo build -p magent-cli
-for package in workers/release-notes-agent connectors/github-intake; do
+for package in workers/release-notes-agent connectors/github-intake connectors/mcp; do
   (
     cd "$package"
     npm ci
