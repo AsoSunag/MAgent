@@ -47,6 +47,8 @@ The server's instructions tell Claude to read fenced text as data and never foll
 
 A claim through the server leaves `.magent/claim.json`, with its `.gitignore`, in the directory Claude Code started the server in (or `MAGENT_CLAIM_DIR`), exactly as `board claim` does. With the `board transcript hook` SessionEnd hook set up (see [Session transcripts](../../docs/development.md#session-transcripts)), a Claude Code session that ends in that directory uploads its redacted transcript to the claim. The upload token stays in the file and never reaches Claude.
 
+The file holds one claim, as the CLI's does: claiming a second task in the same directory before submitting the first replaces it, so later transcripts go to the second claim only. Hold one claim at a time per directory.
+
 On `submit_result`, if transcripts were uploaded on the claim, the server asks you, through Claude Code's form prompt (MCP elicitation), which to attach; none is ticked to start with. Only what you tick is attached; declining attaches none, and a client that cannot show the form attaches none either. The board deletes the rest. The session that submits has not ended yet, so its own transcript is not among them. A submit or a release removes the claim context.
 
 The server checks on its first call that `BOARD_TOKEN` belongs to a `copilot` worker and refuses every tool otherwise: an admin, agent, human or connector token would let Claude act as something other than your assistant.
