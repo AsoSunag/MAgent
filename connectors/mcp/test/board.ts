@@ -1,5 +1,6 @@
 // A real `board serve` for the MCP tests: a temp database, every policy in
-// the repo plus a `chore` type people may create and claim, and four
+// the repo plus two types people may create and claim (`chore`, and `quick`
+// with a 2-second lease for the heartbeat tests), and four
 // workers: gautier (human), gautier-copilot (copilot, which the MCP server
 // uses), the release-notes agent and the GitHub connector.
 
@@ -28,7 +29,13 @@ input_schema:
     description: { type: string }
 output_schema:
   type: object
+  required: [summary]
+  properties:
+    summary: { type: string, minLength: 1 }
 `;
+
+/** Like a chore, with a lease short enough that only heartbeats keep it. */
+const QUICK = CHORE.replace("type: chore", "type: quick").replace("lease_seconds: 600", "lease_seconds: 2");
 
 /** The `board` binary: BOARD_BIN, or the workspace's debug build. */
 export function boardBinary(): string {
@@ -65,9 +72,20 @@ export class Board {
       }
     }
     await writeFile(join(policies, "chore.yaml"), CHORE);
+    await writeFile(join(policies, "quick.yaml"), QUICK);
     const child = spawn(
       boardBinary(),
-      ["serve", "--db", join(dir, "board.sqlite"), "--policies", policies, "--addr", "127.0.0.1:0"],
+      [
+        "serve",
+        "--db",
+        join(dir, "board.sqlite"),
+        "--policies",
+        policies,
+        "--addr",
+        "127.0.0.1:0",
+        "--sweep-ms",
+        "100",
+      ],
       { env: { ...process.env, RUST_LOG: "warn" }, stdio: ["ignore", "ignore", "pipe"] },
     );
     const { url, admin } = await new Promise<{ url: string; admin: string }>((done, fail) => {
@@ -89,11 +107,11 @@ export class Board {
       });
     });
     const board = new Board(url, admin, child, dir);
-    board.humanToken = await board.register({ id: "gautier", kind: "human", capabilities: ["chore"] });
+    board.humanToken = await board.register({ id: "gautier", kind: "human", capabilities: ["chore", "quick"] });
     board.copilotToken = await board.register({
       id: "gautier-copilot",
       kind: "copilot",
-      capabilities: ["chore"],
+      capabilities: ["chore", "quick"],
     });
     board.agentToken = await board.register({
       id: "release-notes-agent",
@@ -111,10 +129,11 @@ export class Board {
     await rm(this.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 
-  async register(worker: { id: string; kind: string; capabilities: string[] }): Promise<string> {
+  /** Register a worker, owned by gautier unless `owner` says otherwise; its token. */
+  async register(worker: { id: string; kind: string; capabilities: string[]; owner?: string }): Promise<string> {
     const body = (await this.call(this.adminToken, "POST", "/workers", {
-      ...worker,
       owner: "gautier",
+      ...worker,
       version: "0.0.0",
     })) as { token: string };
     return body.token;

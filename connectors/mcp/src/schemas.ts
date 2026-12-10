@@ -68,6 +68,37 @@ export const PolicyInfo = z.looseObject({
 });
 export type PolicyInfo = z.infer<typeof PolicyInfo>;
 
+/** A live lease, as a claim or a heartbeat reports it. */
+export const Lease = z.looseObject({
+  id: z.string(),
+  task: z.string(),
+  worker: z.string(),
+  expires_at: z.string(),
+  last_heartbeat: z.string().nullable(),
+});
+export type Lease = z.infer<typeof Lease>;
+
+/** A claimed task's dep: its step in the run's plan, its type, and its applied result. */
+export const DepResult = z.looseObject({
+  task: z.string(),
+  step: z.string().optional(),
+  task_type: z.string(),
+  result: z.unknown(),
+});
+export type DepResult = z.infer<typeof DepResult>;
+
+/** What an accepted task command answers. */
+export const CommandBody = z.looseObject({
+  task: Task.nullable(),
+  events: z.array(Event),
+  lease: Lease.optional(),
+  /** After a person's claim: the claim's transcript upload token, shown once. */
+  upload: z.unknown().optional(),
+  dep_results: z.array(DepResult).default([]),
+  cascade: z.array(Event).default([]),
+});
+export type CommandBody = z.infer<typeof CommandBody>;
+
 /** Every error the board answers: `{"error": {"rule", "reason", "event"?}}`. */
 export const ErrorBody = z.object({
   error: z.object({

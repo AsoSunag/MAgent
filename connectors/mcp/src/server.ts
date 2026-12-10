@@ -1,13 +1,14 @@
-// The MCP server: one McpServer per connection, with the board's read
-// tools (week 5, day 1). Every tool goes through the board's HTTP API with
+// The MCP server: one McpServer per connection, with the board's read tools
+// (week 5, day 1) and its write tools (day 2). Every tool goes through the board's HTTP API with
 // the copilot token the server was started with, so the board's rules apply
 // unchanged: the server adds no permission of its own (design decision 12).
 
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
-import { BoardError, type BoardClient } from "./board.js";
-import { TaskState, type Task, type Worker } from "./schemas.js";
+import { BoardError, type BoardClient, type TaskPatch } from "./board.js";
+import { Leases, NotHeld, leaseMsOf } from "./leases.js";
+import { TaskState, type CommandBody, type Task, type Worker } from "./schemas.js";
 
 export const SERVER_NAME = "magent";
 export const SERVER_VERSION = "0.1.0";
@@ -25,7 +26,11 @@ const INSTRUCTIONS = `MAgent is a task board shared by AI agents and people. You
 user's copilot worker: what you may see and do is what the board allows that
 worker. Only people approve results, so there is no approve tool. Start with
 \`inbox\` to see the tasks the user may claim and the results waiting for
-review, \`get_task\` to read one, and \`task_types\` for what each type expects.`;
+review, \`get_task\` to read one, and \`task_types\` for what each type expects.
+To work a task: \`claim_task\`, do the work, then \`submit_result\` with a
+result that meets the type's output schema, or \`release_task\` to give it
+back. This server keeps the claim alive while you work; a person then reviews
+the result on the board.`;
 
 /** A tool's answer: the JSON as text, and as structured content. */
 interface ToolResult {
@@ -45,14 +50,15 @@ function ok(value: Record<string, unknown>): ToolResult {
  */
 export function toolError(error: unknown): ToolResult {
   if (error instanceof BoardError) {
-    const body: Record<string, unknown> = {
-      error: { status: error.status, rule: error.rule, reason: error.reason },
-    };
+    const detail: Record<string, unknown> = { status: error.status, rule: error.rule, reason: error.reason };
+    // The command_rejected event that records the refusal on the board.
+    if (error.event !== undefined) detail.event = error.event;
+    const body: Record<string, unknown> = { error: detail };
     const hint = hintFor(error);
     if (hint !== undefined) body.hint = hint;
     return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }], isError: true };
   }
-  if (error instanceof CopilotOnly) {
+  if (error instanceof CopilotOnly || error instanceof NotHeld) {
     return { content: [{ type: "text", text: error.message }], isError: true };
   }
   throw error;
@@ -68,7 +74,20 @@ function hintFor(error: BoardError): string | undefined {
       return "The board's policy refuses this for the user's copilot worker. Do not retry; tell the user.";
     case 404:
       return "No such task. Check the id with list_tasks or inbox.";
+    case 400:
+      if (error.rule === "invalid_id") return "That is not a task id. Check the id with list_tasks or inbox.";
+      return "The board refused the request as malformed or invalid. Check the inputs or result against the type's schema with task_types, fix them and try again.";
+    case 409:
+      if (error.rule === "version_conflict") {
+        return "The task changed since you read it. Read it again with get_task, then retry with its current version.";
+      }
+      return "The task's state does not allow this now. Read it with get_task to see where it stands.";
+    case 410:
+      return "The task was cancelled while you held it, so the claim is gone. Stop working on it and tell the user.";
     default:
+      if (error.rule === "unexpected_answer") {
+        return "The board answered in a shape this server does not read: the board and magent-mcp versions may differ. Tell the user.";
+      }
       return undefined;
   }
 }
@@ -137,11 +156,41 @@ export function buildTree(rootId: string, tasks: readonly Task[]): TreeNode | un
 }
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+/** Adds to the board, and changes nothing already there. */
+const ADDS = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+/** Changes or ends something already on the board. */
+const CHANGES = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
+
+/** What a command did: the task after it and the events it wrote, by type. */
+function outcome(body: CommandBody): Record<string, unknown> {
+  const result: Record<string, unknown> = {
+    task: body.task,
+    events: body.events.map((e) => e.kind.type),
+  };
+  if (body.cascade.length > 0) {
+    result.cascade = body.cascade.map((e) => ({ task: e.task_id, event: e.kind.type }));
+  }
+  return result;
+}
+
+/** A JSON value Claude may pass as an object or as JSON text. */
+const JsonObject = z
+  .union([z.record(z.string(), z.unknown()), z.string()])
+  .transform((value, ctx) => {
+    if (typeof value !== "string") return value;
+    try {
+      return JSON.parse(value) as unknown;
+    } catch {
+      ctx.addIssue({ code: "custom", message: "not valid JSON" });
+      return z.NEVER;
+    }
+  });
 
 /**
  * Checks once per server that the token is a copilot worker's, and keeps
- * the answer. A failure to reach the board is not kept, so the next call
- * tries again.
+ * the answer. Only a refusal is kept: any other failure (a board that did
+ * not answer, or answered in a shape this server does not read) is not, so
+ * the next call tries again.
  */
 class Identity {
   private worker: Promise<Worker> | undefined;
@@ -163,19 +212,29 @@ class Identity {
     try {
       return await this.worker;
     } catch (error) {
-      if (error instanceof BoardError) this.worker = undefined;
+      if (!(error instanceof CopilotOnly)) this.worker = undefined;
       throw error;
     }
   }
 }
 
-/** A new server with the read tools, for one connection. */
-export function createServer(board: BoardClient): McpServer {
+export interface ServerOptions {
+  /** Where the server logs, such as a lost claim. Stderr in main.ts. */
+  log?: (line: string) => void;
+}
+
+/** A new server with the board's tools, for one connection. */
+export function createServer(board: BoardClient, options: ServerOptions = {}): McpServer {
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
     { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
   );
   const identity = new Identity(board);
+  const leases = new Leases(board, options.log);
+  // A closed connection stops the heartbeats; the leases expire on the board.
+  server.server.onclose = () => {
+    void leases.stop();
+  };
   const guarded =
     <A>(handler: (args: A) => Promise<Record<string, unknown>>) =>
     async (args: A): Promise<ToolResult> => {
@@ -300,5 +359,193 @@ export function createServer(board: BoardClient): McpServer {
     }),
   );
 
+  registerWriteTools(server, board, leases, guarded);
   return server;
+}
+
+type Guard = <A>(handler: (args: A) => Promise<Record<string, unknown>>) => (args: A) => Promise<ToolResult>;
+
+function registerWriteTools(server: McpServer, board: BoardClient, leases: Leases, guarded: Guard): void {
+  const taskId = z.string().min(1).describe("The task id");
+
+  server.registerTool(
+    "create_task",
+    {
+      title: "Create a task",
+      description:
+        "Add a task to the board, created by the user through their copilot. Its inputs must meet the type's " +
+        "input schema (see task_types). Give an idempotency_key to make a retry safe: a second create with the " +
+        "same key returns the first task instead of a new one.",
+      inputSchema: z.object({
+        task_type: z.string().min(1).describe("The task type, such as chore"),
+        title: z.string().min(1).describe("A short title"),
+        inputs: JsonObject.optional().describe("The inputs, as the type's input schema asks; {} if left out"),
+        deps: z.array(z.string().min(1)).optional().describe("Tasks that must be done before this one can be claimed"),
+        parent: z.string().min(1).optional().describe("The task this one is part of"),
+        priority: z.number().int().optional().describe("Higher is claimed first; 0 by default"),
+        idempotency_key: z.string().min(1).optional().describe("A key that makes a repeated create return the same task"),
+      }),
+      annotations: ADDS,
+    },
+    guarded(async (task) => {
+      // No inputs is an empty object, as the CLI sends: the board reads a missing field as null.
+      const body = await board.createTask({ ...task, inputs: task.inputs ?? {} });
+      // A repeated create writes no event and returns the task it made first.
+      return { ...outcome(body), created: body.events.length > 0 };
+    }),
+  );
+
+  server.registerTool(
+    "update_task",
+    {
+      title: "Update a task",
+      description:
+        "Change a task's title, inputs or priority. Only tasks the user created can be changed, and only while " +
+        "no one holds them. expected_version is the task's version from get_task: if it changed since, the board " +
+        "refuses the update so nothing is overwritten.",
+      inputSchema: z.object({
+        id: taskId,
+        expected_version: z.number().int().min(0).describe("The task's version when you read it"),
+        title: z.string().min(1).optional(),
+        inputs: JsonObject.optional().describe("The new inputs, in full"),
+        priority: z.number().int().optional(),
+      }),
+      annotations: CHANGES,
+    },
+    guarded(async ({ id, expected_version, title, inputs, priority }) => {
+      const patch: TaskPatch = {};
+      if (title !== undefined) patch.title = title;
+      if (inputs !== undefined) patch.inputs = inputs;
+      if (priority !== undefined) patch.priority = priority;
+      return outcome(await board.updateTask(id, expected_version, patch));
+    }),
+  );
+
+  server.registerTool(
+    "cancel_task",
+    {
+      title: "Cancel a task",
+      description:
+        "Cancel a task the user created. A claim on it ends, and a run's open children are cancelled with it. " +
+        "Give expected_version to refuse the cancel if the task changed since you read it. Ask the user first.",
+      inputSchema: z.object({
+        id: taskId,
+        reason: z.string().min(1).optional().describe("Why, for the task's history"),
+        expected_version: z.number().int().min(0).optional().describe("The task's version when you read it"),
+      }),
+      annotations: CHANGES,
+    },
+    guarded(async ({ id, reason, expected_version }) => {
+      const options: { reason?: string; expectedVersion?: number } = {};
+      if (reason !== undefined) options.reason = reason;
+      if (expected_version !== undefined) options.expectedVersion = expected_version;
+      return outcome(await board.cancelTask(id, options));
+    }),
+  );
+
+  server.registerTool(
+    "comment",
+    {
+      title: "Comment on a task",
+      description: "Add a comment to a task's history, as the user's copilot. Anyone who reads the task sees it.",
+      inputSchema: z.object({ id: taskId, body: z.string().trim().min(1).describe("The comment, in Markdown") }),
+      annotations: ADDS,
+    },
+    guarded(async ({ id, body }) => outcome(await board.comment(id, body))),
+  );
+
+  server.registerTool(
+    "claim_task",
+    {
+      title: "Claim a task",
+      description:
+        "Claim a task to work on it: by id, or the next queued task of a type. The answer has the task's " +
+        "inputs and the results of the tasks it depends on (dep_results). This server keeps the claim alive " +
+        "until you call submit_result or release_task, or the session ends; then the board puts it back.",
+      inputSchema: z.object({
+        id: z.string().min(1).optional().describe("The task to claim"),
+        task_type: z.string().min(1).optional().describe("Or: claim the next queued task of this type"),
+      }),
+      annotations: ADDS,
+    },
+    guarded(async ({ id, task_type }) => {
+      if ((id === undefined) === (task_type === undefined)) {
+        throw new NotHeld("Give either id or task_type, not both and not neither.");
+      }
+      const body = id !== undefined ? await board.claimTask(id) : await board.claimNext(task_type ?? "");
+      if (body === null) return { claimed: false, reason: `No ${task_type ?? ""} task is queued that you may claim.` };
+      if (body.task === null || body.lease === undefined) {
+        throw new BoardError(200, "unexpected_answer", "the board answered a claim without the task or the lease");
+      }
+      const lost = await leases.hold({
+        task: body.task.id,
+        lease: body.lease.id,
+        leaseMs: leaseMsOf(body),
+        expiresAt: body.lease.expires_at,
+      });
+      if (lost !== undefined) {
+        return { claimed: false, reason: `The board took the claim back at once: ${lost}` };
+      }
+      // The upload token stays out of the answer: it is for transcripts (day 3).
+      return {
+        claimed: true,
+        task: body.task,
+        lease: { id: body.lease.id, expires_at: body.lease.expires_at },
+        dep_results: body.dep_results,
+      };
+    }),
+  );
+
+  server.registerTool(
+    "submit_result",
+    {
+      title: "Submit a result",
+      description:
+        "Submit the result of a task this session claimed. It must meet the type's output schema; if the board " +
+        "refuses it, the claim stays yours, so fix the result and submit again. Most types then wait for a " +
+        "person's approval: you cannot approve it, and you should not ask to.",
+      inputSchema: z.object({
+        id: taskId,
+        result: JsonObject.describe("The result, as the type's output schema asks"),
+      }),
+      annotations: CHANGES,
+    },
+    guarded(async ({ id, result }) =>
+      outcome(
+        await leases.end(id, (lease) => board.submit(lease, result)),
+      ),
+    ),
+  );
+
+  server.registerTool(
+    "release_task",
+    {
+      title: "Release a task",
+      description:
+        "Give back a task this session claimed, without a result, so someone else can claim it. Say why in a " +
+        "comment first if it helps the next one.",
+      inputSchema: z.object({ id: taskId }),
+      annotations: CHANGES,
+    },
+    guarded(async ({ id }) =>
+      outcome(
+        await leases.end(id, (lease) => board.release(lease)),
+      ),
+    ),
+  );
+
+  server.registerTool(
+    "my_claims",
+    {
+      title: "My claims",
+      description: "The tasks this session holds a claim on, with each lease's expiry. The server renews them.",
+      inputSchema: z.object({}),
+      annotations: READ_ONLY,
+    },
+    guarded(() =>
+      Promise.resolve({
+        claims: leases.list().map((h) => ({ task: h.task, lease: h.lease, expires_at: h.expiresAt })),
+      }),
+    ),
+  );
 }
