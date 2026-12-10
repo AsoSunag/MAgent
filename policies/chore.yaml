@@ -1,0 +1,22 @@
+# A small job a person hands out, done by a person or by their assistant
+# through a copilot worker (week 5): the type the "Use MAgent from Claude"
+# quickstart works. L0: every result waits for a person, never the one who
+# submitted it, so a chore done by your copilot is approved by someone else.
+type: chore
+autonomy: L0
+create:
+  kinds: [human]             # a person at the CLI, or through their copilot
+claim:
+  kinds: [human]             # a person claims through a human or copilot worker record
+approve:
+  kinds: [human]
+lease_seconds: 600
+input_schema:
+  type: object
+  properties:
+    description: { type: string }   # what to do; untrusted when someone else wrote it
+output_schema:
+  type: object
+  required: [summary]
+  properties:
+    summary: { type: string, minLength: 1 }   # what was done, and where

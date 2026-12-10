@@ -24,6 +24,7 @@ fn repo_policies_load() {
     assert_eq!(
         set.task_types().collect::<Vec<_>>(),
         [
+            "chore",
             "release-notes.draft",
             "release-notes.run",
             "sign-off",

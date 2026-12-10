@@ -35,6 +35,8 @@ docker compose run --rm demo       # one release-notes run; you approve each rev
 
 CI runs these steps from a clean checkout on every push and fails past 5 minutes. [docs/quickstart.md](docs/quickstart.md) covers real models, other ranges, the admin token and cleaning up.
 
+To have Claude Code work the board as your copilot, install the `magent` plugin from this repository and follow [Use MAgent from Claude](docs/claude-quickstart.md): from a clean clone to a chore Claude did and a person approves.
+
 ## Demo walkthrough
 
 The demo is a release-notes pipeline over a range of this repository's history. One run climbs every rung of the ladder:
@@ -106,7 +108,7 @@ flowchart LR
     GH -.->|status comment, label| Issues["GitHub issues"]
 ```
 
-Workers never write to the board directly: every command goes through the HTTP API and the policy layer, and the approval gate is the only thing that applies a result. Every change, refusals included, is an event in an append-only log; the tasks and workers tables are projections that `board replay` rebuilds exactly. The core is a Rust workspace (`crates/`): pure types and the state machine in `magent-core`, policies in `magent-policy`, the SQLite event store in `magent-store`, the HTTP server in `magent-server` and the `board` binary in `magent-cli`. The reference worker (`workers/release-notes-agent`), the GitHub intake (`connectors/github-intake`) and the MCP server for Claude (`connectors/mcp`, in progress for v1.1) are TypeScript, and reach the board only over HTTP.
+Workers never write to the board directly: every command goes through the HTTP API and the policy layer, and the approval gate is the only thing that applies a result. Every change, refusals included, is an event in an append-only log; the tasks and workers tables are projections that `board replay` rebuilds exactly. The core is a Rust workspace (`crates/`): pure types and the state machine in `magent-core`, policies in `magent-policy`, the SQLite event store in `magent-store`, the HTTP server in `magent-server` and the `board` binary in `magent-cli`. The reference worker (`workers/release-notes-agent`), the GitHub intake (`connectors/github-intake`) and the MCP server for Claude (`connectors/mcp`, with its Claude Code plugin in `plugins/magent`) are TypeScript, and reach the board only over HTTP.
 
 ## Design decisions
 
