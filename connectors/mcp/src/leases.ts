@@ -116,11 +116,21 @@ export class Leases {
    * Why the board took it back at once, if it did.
    */
   async hold(held: Held): Promise<string | undefined> {
+    // A keeper left over from an earlier claim on the task, whose lease the
+    // sweeper took back while its heartbeats failed: stop it before it beats
+    // the old lease and is told that lease is gone.
+    const old = this.keepers.get(held.task);
+    if (old !== undefined) {
+      this.keepers.delete(held.task);
+      await old.pause();
+    }
     this.lostClaims.delete(held.task);
     const keeper = new Keeper(
       this.board,
       held,
       (k) => {
+        // Only the current keeper speaks for the task.
+        if (this.keepers.get(k.held.task) !== k) return;
         this.keepers.delete(k.held.task);
         this.lostClaims.set(k.held.task, k.lost ?? "lost");
       },
