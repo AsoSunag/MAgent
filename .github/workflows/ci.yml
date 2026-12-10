@@ -22,7 +22,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
-  # The TypeScript packages: the reference worker and the GitHub intake.
+  # The TypeScript packages: the reference worker, the GitHub intake and the
+  # MCP server.
   # Their end-to-end tests drive a real `board serve`, so the job builds the
   # board first. No model or GitHub API is called: the live tests run only
   # with MAGENT_LIVE=1, never here.
@@ -31,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [workers/release-notes-agent, connectors/github-intake]
+        package: [workers/release-notes-agent, connectors/github-intake, connectors/mcp]
     defaults:
       run:
         working-directory: ${{ matrix.package }}

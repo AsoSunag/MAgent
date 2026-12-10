@@ -106,7 +106,7 @@ flowchart LR
     GH -.->|status comment, label| Issues["GitHub issues"]
 ```
 
-Workers never write to the board directly: every command goes through the HTTP API and the policy layer, and the approval gate is the only thing that applies a result. Every change, refusals included, is an event in an append-only log; the tasks and workers tables are projections that `board replay` rebuilds exactly. The core is a Rust workspace (`crates/`): pure types and the state machine in `magent-core`, policies in `magent-policy`, the SQLite event store in `magent-store`, the HTTP server in `magent-server` and the `board` binary in `magent-cli`. The reference worker (`workers/release-notes-agent`) and the GitHub intake (`connectors/github-intake`) are TypeScript, and reach the board only over HTTP.
+Workers never write to the board directly: every command goes through the HTTP API and the policy layer, and the approval gate is the only thing that applies a result. Every change, refusals included, is an event in an append-only log; the tasks and workers tables are projections that `board replay` rebuilds exactly. The core is a Rust workspace (`crates/`): pure types and the state machine in `magent-core`, policies in `magent-policy`, the SQLite event store in `magent-store`, the HTTP server in `magent-server` and the `board` binary in `magent-cli`. The reference worker (`workers/release-notes-agent`), the GitHub intake (`connectors/github-intake`) and the MCP server for Claude (`connectors/mcp`, in progress for v1.1) are TypeScript, and reach the board only over HTTP.
 
 ## Design decisions
 

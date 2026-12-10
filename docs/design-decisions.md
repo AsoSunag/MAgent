@@ -1,6 +1,6 @@
 # Design decisions
 
-The eleven decisions that shape MAgent. For each: what was decided, what it rules out, where the code enforces it, and the tests that prove it. Paths are from the repository root; Rust tests run with `cargo test --workspace`, TypeScript tests with `npx vitest run` in each package. [concepts.md](concepts.md) defines the terms.
+The twelve decisions that shape MAgent. For each: what was decided, what it rules out, where the code enforces it, and the tests that prove it. Paths are from the repository root; Rust tests run with `cargo test --workspace`, TypeScript tests with `npx vitest run` in each package. [concepts.md](concepts.md) defines the terms.
 
 1. [A shared task board, not agents talking to each other](#1-a-shared-task-board-not-agents-talking-to-each-other)
 2. [Policy in code, not in prompts](#2-policy-in-code-not-in-prompts)
@@ -13,6 +13,7 @@ The eleven decisions that shape MAgent. For each: what was decided, what it rule
 9. [A Rust core and a TypeScript worker](#9-a-rust-core-and-a-typescript-worker)
 10. [Personal agent sessions are part of the task record](#10-personal-agent-sessions-are-part-of-the-task-record)
 11. [One write path for tasks](#11-one-write-path-for-tasks)
+12. [Claude works the board as a person's copilot](#12-claude-works-the-board-as-a-persons-copilot)
 
 ## 1. A shared task board, not agents talking to each other
 
@@ -143,3 +144,20 @@ The controls the board gives (opt-in per session at submit, redaction on the per
 **Where the code enforces it.** The GitHub intake (`connectors/github-intake`) is a client of the task API with a connector token, which may create, update, cancel and comment, and never claim, submit or approve. The type comes only from a label that a policy's `intake` block lists, and the inputs only from keys the type's `input_schema` declares (`connectors/github-intake/src/mapping.ts`); the issue body travels as `inputs.description`, marked untrusted, and the planner ignores it. Webhooks are verified with `X-Hub-Signature-256` before the body is parsed. Each issue's create is keyed `github:<owner>/<repo>#<number>`, so a redelivery or a repeated poll creates nothing new. A cancel carries the version the intake read, so a claim that lands in between is kept.
 
 **Tests.** "ignores type, autonomy and any key the input schema does not declare", "keeps type and autonomy whatever a delivered body's YAML says" and "keeps a claim that lands between the intake's read and its cancel, and comments" (`connectors/github-intake/test/intake.test.ts`); "refuses a missing, wrong or stale signature with 401 and creates nothing" (`connectors/github-intake/test/webhook.test.ts`); `an_out_of_scope_call_is_403_and_recorded` and `repeated_idempotency_key_returns_existing` (`crates/magent-server/tests/http_api.rs`); `stale_cancel_is_refused` (`crates/magent-server/tests/task_commands.rs`); `an_intake_label_belongs_to_one_type` (`crates/magent-policy/tests/loader.rs`).
+
+## 12. Claude works the board as a person's copilot
+
+**Decision.** Claude Code and Claude Desktop reach the board through an MCP server (`connectors/mcp`) that holds the token of one `copilot` worker record per person, reused across sessions. Claude acts for that person, and the board already refuses a copilot's approve and anyone's approval of a result they submitted, so the rule that only people approve holds in the board, not in the MCP server. The server is a client of the HTTP API like any other (decision 8), and adds no permission of its own. Week 5 builds it day by day:
+
+1. **Claude works as a `copilot` worker.** The server refuses any other token.
+2. **No approve or reject tool.** Leaving them out keeps Claude from trying; the board's 403 for a copilot token stays the guarantee.
+3. **The server holds the lease.** A claim starts a heartbeat in the server process that stops on submit, release or exit. A crashed session lets the lease expire, and the sweeper puts the task back, as for agents.
+4. **Untrusted text is marked.** `inputs.description` from a GitHub issue and other people's comments come back fenced and labelled untrusted, so a task body cannot steer Claude.
+5. **Transcripts use the existing flow.** A claim writes `.magent/claim.json` in the session's directory, so `board transcript hook` and the confirm step on submit work unchanged (decision 10).
+6. **The same code for both transports.** stdio by default; `--http` serves Streamable HTTP with the token in a request header.
+
+**What it rules out.** An approve tool, a server-side rule that could drift from the board's, Claude acting with an admin, agent or human token, and a session that keeps a claim after it is gone.
+
+**Where the code enforces it.** `Identity.check` in `connectors/mcp/src/server.ts` reads `GET /inbox` on the first tool call and refuses every tool unless the token's worker is a `copilot`. Every tool goes through `BoardClient` (`connectors/mcp/src/board.ts`) with that token, and a board refusal comes back as a tool error carrying the board's `rule` and `reason`. The approval gate for copilots is `authorize.rs` in `crates/magent-policy` (decision 4). As of day 1 the server has only the read tools, each annotated read-only; points 3 to 6 land on days 2 to 4 with their tests.
+
+**Tests.** "offers the five read tools, all read-only, and no approve or reject", "inbox lists what the copilot may claim, and never a result to review" and "refuses every tool with a human worker's, an agent's or the admin token" (`connectors/mcp/test/tools.test.ts`); "lists the inbox and explains a task to an MCP client" (`connectors/mcp/test/stdio.test.ts`).
