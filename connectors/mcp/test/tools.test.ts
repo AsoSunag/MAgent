@@ -4,7 +4,7 @@ import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { BoardClient } from "../src/board.js";
-import { createServer } from "../src/server.js";
+import { MAX_DEPTH, createServer } from "../src/server.js";
 import { Board } from "./board.js";
 
 let board: Board;
@@ -156,6 +156,24 @@ describe("the read tools", () => {
     expect(tree.id).toBe(run);
     expect(tree.children.map((c) => c.id)).toEqual([a, b]);
     expect(tree.children[0]?.children.map((c) => c.id)).toEqual([a1]);
+    expect(json.truncated).toBeUndefined();
+    await client.close();
+  });
+
+  it("run_tree says when the run is more parents up than it climbs", async () => {
+    let parent = await board.create(board.humanToken, { task_type: "chore", title: "Level 0" });
+    const chain = [parent];
+    for (let level = 1; level <= MAX_DEPTH + 1; level++) {
+      parent = await board.create(board.humanToken, { task_type: "chore", title: `Level ${level}`, parent });
+      chain.push(parent);
+    }
+
+    const client = await connect(board.copilotToken);
+    const { isError, json } = await call(client, "run_tree", { id: chain[MAX_DEPTH + 1] });
+    expect(isError).toBe(false);
+    expect((json.run as { id: string }).id).toBe(chain[1]);
+    expect(json.truncated).toBe(true);
+    expect(json.parent).toBe(chain[0]);
     await client.close();
   });
 });

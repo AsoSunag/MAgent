@@ -19,7 +19,7 @@ export const DEFAULT_PAGE = 50;
 export const MAX_EVENTS = 500;
 export const DEFAULT_EVENTS = 50;
 /** `run_tree` follows parents up at most this far. */
-const MAX_DEPTH = 32;
+export const MAX_DEPTH = 32;
 
 const INSTRUCTIONS = `MAgent is a task board shared by AI agents and people. You act as the
 user's copilot worker: what you may see and do is what the board allows that
@@ -278,7 +278,9 @@ export function createServer(board: BoardClient): McpServer {
       title: "Run tree",
       description:
         "The pipeline run a task belongs to, as a tree: the run at the top and every child under it, " +
-        "with each one's type, title, state and deps. Give any task of the run, the run itself or a child.",
+        "with each one's type, title, state and deps. Give any task of the run, the run itself or a child. " +
+        `It climbs at most ${MAX_DEPTH} parents: if the run is higher, the answer has truncated: true and the ` +
+        "parent to call run_tree with next.",
       inputSchema: z.object({ id: z.string().min(1).describe("A task id in the run") }),
       annotations: READ_ONLY,
     },
@@ -288,7 +290,13 @@ export function createServer(board: BoardClient): McpServer {
         root = await board.task(root.parent);
       }
       const tree = buildTree(root.id, await board.tasks());
-      return { run: tree ?? { ...summary(root), deps: root.deps ?? [], children: [] } };
+      const result: Record<string, unknown> = { run: tree ?? { ...summary(root), deps: root.deps ?? [], children: [] } };
+      // Stopped climbing with a parent left: the top is not the run, so say so.
+      if (root.parent !== null) {
+        result.truncated = true;
+        result.parent = root.parent;
+      }
+      return result;
     }),
   );
 
