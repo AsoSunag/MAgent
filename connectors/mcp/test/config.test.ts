@@ -24,6 +24,14 @@ describe("loadConfig", () => {
     expect(() => loadConfig(bad, [])).toThrow(ConfigError);
   });
 
+  it.each(["ftp://me:secret@127.0.0.1", "me:secret@127.0.0.1:7700", "http://me:secret@[bad"])(
+    "does not echo a refused BOARD_URL, which may carry a password: %s",
+    (url) => {
+      expect(() => loadConfig({ ...env, BOARD_URL: url }, [])).toThrow(ConfigError);
+      expect(() => loadConfig({ ...env, BOARD_URL: url }, [])).not.toThrow(/secret/);
+    },
+  );
+
   it("refuses an unknown argument", () => {
     expect(() => loadConfig(env, ["--http"])).toThrow(/unknown argument --http/);
   });

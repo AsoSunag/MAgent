@@ -43,10 +43,12 @@ export function loadConfig(
   try {
     parsed = new URL(boardUrl);
   } catch {
-    throw new ConfigError(`BOARD_URL is not a URL: ${boardUrl}`);
+    throw new ConfigError("BOARD_URL is not a URL");
   }
+  // Neither message echoes the value, nor its scheme: in `user:pw@host`
+  // the scheme is the user name, and the rest may be a password.
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new ConfigError(`BOARD_URL must be http or https, got ${boardUrl}`);
+    throw new ConfigError("BOARD_URL must be an http or https URL");
   }
   if (parsed.username !== "" || parsed.password !== "") {
     throw new ConfigError("BOARD_URL must not carry a user name or password: the token goes in BOARD_TOKEN");
