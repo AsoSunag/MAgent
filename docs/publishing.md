@@ -72,16 +72,16 @@ From a fresh clone of the public repository, in a new folder, follow the README'
 
 The repository is already public, so a release is a tag and a check:
 
-1. Merge a pull request that sets every image tag default in `compose.yaml` to the new version (`scripts/check-compose-tag.sh 1.2.0` passes), with the release's docs.
+1. Merge a pull request that sets every image tag default in `compose.yaml` to the new version (`scripts/check-compose-tag.sh 1.2.1` passes), with the release's docs.
 2. Tag `main` and push the tag:
 
    ```powershell
    git checkout main; git pull
-   git tag -a v1.2.0 -m "MAgent v1.2.0"
-   git push origin v1.2.0
+   git tag -a v1.2.1 -m "MAgent v1.2.1"
+   git push origin v1.2.1
    ```
 
-   `images.yml` publishes `magent-board`, `magent-demo` and `magent-mcp`, each tagged with the version (`1.2.0`), its major.minor (`1.2`) and `latest`. The board image holds the web UI's build, so the UI needs no image of its own.
+   `images.yml` publishes `magent-board`, `magent-demo` and `magent-mcp`, each tagged with the version (`1.2.1`), its major.minor (`1.2`) and `latest`. The board image holds the web UI's build, so the UI needs no image of its own.
 3. A package that is new in this release (in v1.1.0, `magent-mcp`; in v1.2.0, none) starts private: make it public as in section 4, then check the pull from a signed-out client:
 
    ```sh
