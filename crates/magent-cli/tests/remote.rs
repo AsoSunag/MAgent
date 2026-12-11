@@ -415,3 +415,28 @@ fn a_worker_on_another_machine_joins_over_https_then_claims_and_submits() {
         .failure();
     assert!(output(&unpinned).1.contains("could not reach the board"));
 }
+
+/// Compose sets `BOARD_INSECURE: "1"`, so the flag takes the same truthy
+/// words as the TypeScript clients, and a falsey word keeps the refusal.
+#[test]
+fn board_insecure_takes_truthy_and_falsey_words() {
+    let home = tempfile::tempdir().unwrap();
+    let url = "http://board.invalid:7700";
+    for word in ["1", "true", "yes", "on"] {
+        let out = board(home.path(), &["inbox", "--url", url, "--token", "x"])
+            .env("BOARD_INSECURE", word)
+            .assert()
+            .failure();
+        let (_, err) = output(&out);
+        assert!(!err.contains("invalid value"), "{word}: {err}");
+        assert!(!err.contains("refusing plain http"), "{word}: {err}");
+    }
+    for word in ["0", "false", "no", "off"] {
+        let out = board(home.path(), &["inbox", "--url", url, "--token", "x"])
+            .env("BOARD_INSECURE", word)
+            .assert()
+            .failure();
+        let (_, err) = output(&out);
+        assert!(err.contains("refusing plain http"), "{word}: {err}");
+    }
+}

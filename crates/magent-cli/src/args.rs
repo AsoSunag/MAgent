@@ -77,7 +77,7 @@ pub struct Remote {
     /// Allow a plain http:// board URL that is not this machine. Tokens
     /// then cross the network in the clear: only for a network private to
     /// you, such as Docker Compose's.
-    #[arg(long, env = "BOARD_INSECURE", global = true)]
+    #[arg(long, env = "BOARD_INSECURE", global = true, action = clap::ArgAction::SetTrue, value_parser = clap::builder::BoolishValueParser::new())]
     pub insecure: bool,
     /// Also trust this certificate authority (PEM) for the board's TLS, as
     /// `board worker join` pinned it.
@@ -599,7 +599,7 @@ pub struct HealthArgs {
     #[arg(long, env = "BOARD_URL", default_value = "http://127.0.0.1:7700")]
     pub url: String,
     /// Allow a plain http:// URL that is not this machine.
-    #[arg(long, env = "BOARD_INSECURE")]
+    #[arg(long, env = "BOARD_INSECURE", action = clap::ArgAction::SetTrue, value_parser = clap::builder::BoolishValueParser::new())]
     pub insecure: bool,
     /// Also trust this certificate authority (PEM) for the board's TLS.
     #[arg(long, env = "BOARD_CA_CERT", value_name = "PATH")]
