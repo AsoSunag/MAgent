@@ -23,7 +23,8 @@ opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
 regex.workspace = true
-reqwest.workspace = true
+# `blocking`: the OTLP exporter's client, built in src/otel.rs.
+reqwest = { workspace = true, features = ["blocking"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 sha2.workspace = true
