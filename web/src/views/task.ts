@@ -38,6 +38,17 @@ export function isPerson(actor: Actor | undefined, person: string): boolean {
   return actor?.kind === "human" && actor.id === person;
 }
 
+/**
+ * The trace viewer's page for a run's trace: Jaeger's `<viewer>/trace/<id>`.
+ * Null without a viewer or a well-formed W3C trace id, so nothing else
+ * ever lands in the link.
+ */
+export function traceHref(viewer: string | null | undefined, traceId: string | null | undefined): string | null {
+  if (!viewer || !traceId || !/^[0-9a-f]{32}$/.test(traceId)) return null;
+  if (!/^https?:\/\/[^/\s]/.test(viewer)) return null;
+  return `${viewer.replace(/\/+$/, "")}/trace/${traceId}`;
+}
+
 type Tab = "result" | "changes";
 
 export function taskView(ctx: Ctx, main: HTMLElement, id: string): View {
@@ -57,9 +68,22 @@ export function taskView(ctx: Ctx, main: HTMLElement, id: string): View {
   // The decision panel is redrawn only when the task changes, so feedback
   // being typed survives the refresh timer.
   let decidedFor = "";
+  // A run's trace id never changes once it has one, so it is asked for
+  // only until it comes, and only when the board names a trace viewer.
+  let traceLink: string | null = null;
+
+  async function findTrace(): Promise<void> {
+    if (traceLink || !ctx.session.trace_ui) return;
+    try {
+      const trace = await ctx.api.trace(id);
+      traceLink = traceHref(ctx.session.trace_ui, trace.trace_id);
+    } catch {
+      // No link is better than a broken page: the trace is optional.
+    }
+  }
 
   async function refresh(): Promise<void> {
-    const [task, events] = await Promise.all([ctx.api.task(id), ctx.api.events(id)]);
+    const [task, events] = await Promise.all([ctx.api.task(id), ctx.api.events(id), findTrace()]);
     drawHeader(task);
     drawLeft(task, events);
     const key = `${task.id}@${task.version}`;
@@ -85,6 +109,13 @@ export function taskView(ctx: Ctx, main: HTMLElement, id: string): View {
         createdAgo(task),
         task.holder ? h("span", null, "held by ", h("a", { attrs: { href: href({ view: "workers", id: task.holder }) } }, task.holder)) : null,
         task.parent ? h("a", { attrs: { href: href({ view: "task", id: task.parent }) } }, "part of a run") : null,
+        traceLink
+          ? h(
+              "a",
+              { attrs: { href: traceLink, target: "_blank", rel: "noopener noreferrer", "data-testid": "trace-link" } },
+              "Trace ↗",
+            )
+          : null,
         h("code", { class: "muted small" }, task.id),
       ),
     );

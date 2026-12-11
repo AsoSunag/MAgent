@@ -8,7 +8,7 @@ import { percent, resultText } from "../src/format";
 import { href, parseRoute } from "../src/router";
 import { changes, schemaFromFields, validTypeName } from "../src/views/ladder";
 import { progress, runTrees } from "../src/views/runs";
-import { isPerson, submissions } from "../src/views/task";
+import { isPerson, submissions, traceHref } from "../src/views/task";
 import { holders, joinCommand, lastSeen, location, workerState } from "../src/views/workers";
 
 function task(id: string, parent: string | null, state: Task["state"] = "queued"): Task {
@@ -131,5 +131,19 @@ describe("holders", () => {
       { state: "queued", holder: null },
     ]);
     expect([...held]).toEqual([["a", 2]]);
+  });
+});
+
+describe("traceHref", () => {
+  const id = "4bf92f3577b34da6a3ce929d0e0e4736";
+  it("links the run's trace in the viewer", () => {
+    expect(traceHref("http://127.0.0.1:16686", id)).toBe(`http://127.0.0.1:16686/trace/${id}`);
+    expect(traceHref("https://jaeger.example.com/", id)).toBe(`https://jaeger.example.com/trace/${id}`);
+  });
+  it("shows no link without a viewer, a trace or a sound one of each", () => {
+    expect(traceHref(null, id)).toBeNull();
+    expect(traceHref("http://127.0.0.1:16686", null)).toBeNull();
+    expect(traceHref("http://127.0.0.1:16686", "../../evil")).toBeNull();
+    expect(traceHref("javascript:alert(1)", id)).toBeNull();
   });
 });

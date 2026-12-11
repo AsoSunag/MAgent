@@ -90,8 +90,16 @@ export interface Session {
   worker: Worker;
   /** An admin person (`board serve --admin`): the page offers type, rung and worker changes. */
   admin: boolean;
+  /** Where the task page links a run's trace (`board serve --trace-ui`), or null for no link. */
+  trace_ui?: string | null;
   csrf_token: string;
   expires_at: string;
+}
+
+/** `GET /tasks/{id}/trace`: the task's run, and its trace id once tracing has one. */
+export interface TaskTrace {
+  run: string;
+  trace_id: string | null;
 }
 
 /** When a worker last reached the board, since the board started. */
@@ -275,6 +283,10 @@ export class Api {
 
   events(id: string): Promise<BoardEvent[]> {
     return this.call("GET", `/tasks/${encodeURIComponent(id)}/events`);
+  }
+
+  trace(id: string): Promise<TaskTrace> {
+    return this.call("GET", `/tasks/${encodeURIComponent(id)}/trace`);
   }
 
   policies(): Promise<Policy[]> {

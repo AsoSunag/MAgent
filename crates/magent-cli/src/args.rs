@@ -140,6 +140,25 @@ pub struct ServeArgs {
     /// create it after the board starts.
     #[arg(long, value_name = "PATH", env = "BOARD_TLS_ROOT")]
     pub tls_root: Option<PathBuf>,
+    /// Where people view traces, such as Jaeger's UI at
+    /// http://127.0.0.1:16686: the web UI's task page links a traced run
+    /// to <URL>/trace/<trace id>. An http:// or https:// URL.
+    #[arg(long, value_name = "URL", env = "BOARD_TRACE_UI", value_parser = trace_ui_url)]
+    pub trace_ui: Option<String>,
+}
+
+/// `--trace-ui`: an absolute http or https URL, so the page never links
+/// to a `javascript:` or other scheme.
+fn trace_ui_url(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    let rest = value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))
+        .ok_or("the trace UI must be an http:// or https:// URL")?;
+    if rest.is_empty() || rest.starts_with('/') || value.chars().any(char::is_whitespace) {
+        return Err("the trace UI must be an http:// or https:// URL with a host".into());
+    }
+    Ok(value.trim_end_matches('/').to_owned())
 }
 
 #[derive(Debug, Args)]
@@ -636,6 +655,28 @@ mod tests {
     #[test]
     fn the_command_line_is_well_formed() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn the_trace_ui_is_an_http_url_with_a_host() {
+        assert_eq!(
+            trace_ui_url("http://127.0.0.1:16686/").unwrap(),
+            "http://127.0.0.1:16686"
+        );
+        assert_eq!(
+            trace_ui_url("https://jaeger.example.com/jaeger").unwrap(),
+            "https://jaeger.example.com/jaeger"
+        );
+        for bad in [
+            "javascript:alert(1)",
+            "ftp://host",
+            "127.0.0.1:16686",
+            "http://",
+            "https:///x",
+            "http://a b",
+        ] {
+            assert!(trace_ui_url(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

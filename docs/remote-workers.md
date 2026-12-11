@@ -28,7 +28,7 @@ PowerShell:
 $env:MAGENT_SITE = '192.168.1.20'; docker compose --profile remote up -d
 ```
 
-This adds the `caddy` service (`docker/Caddyfile`), which publishes ports 443 and 80 on every interface of the machine and proxies to the board. The board's own port is never published. `MAGENT_HTTPS_PORT` and `MAGENT_HTTP_PORT` move them if 443 or 80 is taken; the workers then add the port to the URL.
+This adds the `caddy` service (`docker/Caddyfile`), which publishes ports 443 and 80 on every interface of the machine and proxies to the board. The board's own port is published on this machine's loopback only, for the web UI at `http://127.0.0.1:7700/ui`. `MAGENT_HTTPS_PORT` and `MAGENT_HTTP_PORT` move them if 443 or 80 is taken; the workers then add the port to the URL.
 
 With `MAGENT_TLS=internal` (the default), Caddy creates its own certificate authority on first start. The board serves its public root at `GET /tls/root.pem` and shows its fingerprint with every invite, so each worker can pin it.
 
