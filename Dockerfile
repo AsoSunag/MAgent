@@ -47,6 +47,12 @@ FROM debian:bookworm-slim AS board
 LABEL org.opencontainers.image.source="https://github.com/AsoSunag/MAgent" \
       org.opencontainers.image.description="MAgent's board: the task API and the lease sweeper over one SQLite file" \
       org.opencontainers.image.licenses="MIT"
+# The OTLP exporter's HTTP client loads the system's root certificates when
+# it is built, and refuses to start without any, even for a plain-http
+# collector such as Compose's Jaeger.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 RUN useradd --uid 1000 --user-group --home-dir /var/lib/magent --create-home --shell /usr/sbin/nologin magent
 COPY --from=rust-build /usr/local/bin/board /usr/local/bin/board
 COPY policies /etc/magent/policies
