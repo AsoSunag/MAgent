@@ -759,3 +759,37 @@ async fn worker_tasks_lists_its_claims_now_and_before_with_their_outcome() {
         .await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
 }
+
+/// A joining worker hands the pinned PEM to Node, which trusts every
+/// certificate in it, so a fingerprint must cover the whole file: a CA
+/// appended behind the real root must not pass the pin.
+#[tokio::test]
+async fn a_pem_with_more_than_the_root_is_neither_fingerprinted_nor_served() {
+    let two = format!("{TEST_ROOT}{TEST_ROOT}");
+    let with_key = format!(
+        "{TEST_ROOT}-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----\n"
+    );
+    assert!(magent_server::pem_fingerprint(TEST_ROOT.as_bytes()).is_some());
+    assert_eq!(magent_server::pem_fingerprint(two.as_bytes()), None);
+    assert_eq!(magent_server::pem_fingerprint(with_key.as_bytes()), None);
+    assert_eq!(magent_server::pem_fingerprint(b""), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root.crt");
+    std::fs::write(&root, &two).unwrap();
+    let path = root.clone();
+    let api = api_with(move |app| app.with_tls_root(Some(path))).await;
+    assert_eq!(
+        api.call(Method::GET, "/tls/root.pem", None, None, NOWHERE)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        api.invite(AGENT, None)
+            .await
+            .body
+            .get("ca_fingerprint")
+            .is_none()
+    );
+}
