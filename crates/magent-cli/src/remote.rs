@@ -136,27 +136,45 @@ pub async fn join(remote: &Remote, args: JoinArgs) -> anyhow::Result<ExitCode> {
     let https = url.scheme() == "https";
 
     // Which TLS to trust: a CA file given, a fingerprint to pin, or the
-    // system's roots.
-    let (http, pinned) = if let Some(ca) = &remote.ca_cert {
-        (net::client(&base, Some(ca))?, None)
-    } else if let Some(fp) = &args.fingerprint {
-        if !https {
-            bail!("--fingerprint pins the board's TLS certificate; {base} is not https://");
+    // system's roots. With both a CA file and a fingerprint, the file must
+    // have that fingerprint, and then it alone is trusted.
+    let want = args.fingerprint.as_deref().map(net::normalise_fingerprint);
+    if want.is_some() && !https {
+        bail!("--fingerprint pins the board's TLS certificate; {base} is not https://");
+    }
+    let (http, pinned) = match (&remote.ca_cert, &want) {
+        (Some(ca), Some(want)) => {
+            let pem = std::fs::read(ca).with_context(|| {
+                format!("could not read the certificate authority {}", ca.display())
+            })?;
+            let got = magent_server::pem_fingerprint(&pem)
+                .ok_or_else(|| anyhow!("{}: not a PEM certificate", ca.display()))?;
+            if got != *want {
+                bail!(
+                    "the certificate authority {} has the fingerprint\n  {got}\nnot the one you \
+                     were given. Check --ca-cert (or BOARD_CA_CERT) with the admin. The code was \
+                     not used.",
+                    ca.display()
+                );
+            }
+            (net::pinned_client(&pem)?, None)
         }
-        let want = net::normalise_fingerprint(fp);
-        let pem = net::fetch_root(&url).await?;
-        let got = magent_server::pem_fingerprint(&pem)
-            .ok_or_else(|| anyhow!("the board's certificate authority is not a PEM certificate"))?;
-        if got != want {
-            bail!(
-                "the board's certificate authority has the fingerprint\n  {got}\nnot the one you \
-                 were given. Someone may be in the way: do not join, and check with the admin. \
-                 The code was not used."
-            );
+        (Some(ca), None) => (net::client(&base, Some(ca))?, None),
+        (None, Some(want)) => {
+            let pem = net::fetch_root(&url).await?;
+            let got = magent_server::pem_fingerprint(&pem).ok_or_else(|| {
+                anyhow!("the board's certificate authority is not a PEM certificate")
+            })?;
+            if got != *want {
+                bail!(
+                    "the board's certificate authority has the fingerprint\n  {got}\nnot the one \
+                     you were given. Someone may be in the way: do not join, and check with the \
+                     admin. The code was not used."
+                );
+            }
+            (net::pinned_client(&pem)?, Some(pem))
         }
-        (net::pinned_client(&pem)?, Some(pem))
-    } else {
-        (net::client(&base, None)?, None)
+        (None, None) => (net::client(&base, None)?, None),
     };
 
     let sent = http

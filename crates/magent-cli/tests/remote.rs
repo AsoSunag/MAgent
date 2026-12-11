@@ -302,7 +302,31 @@ fn a_worker_on_another_machine_joins_over_https_then_claims_and_submits() {
     .failure();
     assert!(output(&mismatch).1.contains("Someone may be in the way"));
 
-    // The right one: the authority is pinned and the token is saved, unseen.
+    // A --ca-cert does not skip the fingerprint: the file must match it.
+    let other_ca = home.join("other-ca.pem");
+    std::fs::write(&other_ca, self::pki().ca_pem).unwrap();
+    let wrong_file = board(
+        home,
+        &[
+            "worker",
+            "join",
+            "--url",
+            &https,
+            "--code",
+            &code,
+            "--fingerprint",
+            &fingerprint,
+            "--ca-cert",
+            other_ca.to_str().unwrap(),
+        ],
+    )
+    .assert()
+    .failure();
+    let (_, err) = output(&wrong_file);
+    assert!(err.contains("not the one you were given"), "{err}");
+    assert!(err.contains("The code was not used"), "{err}");
+
+    // The right one:the authority is pinned and the token is saved, unseen.
     let joined = board(
         home,
         &[
