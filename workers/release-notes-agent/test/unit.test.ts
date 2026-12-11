@@ -341,6 +341,13 @@ describe("the package", () => {
     };
     expect(VERSION).toBe(pkg.version);
     // No direct board access: the worker talks HTTP only.
-    expect(Object.keys(pkg.dependencies).sort()).toEqual(["@anthropic-ai/claude-agent-sdk", "zod"]);
+    expect(Object.keys(pkg.dependencies).sort()).toEqual([
+      "@anthropic-ai/claude-agent-sdk",
+      "@opentelemetry/api",
+      "@opentelemetry/exporter-trace-otlp-proto",
+      "@opentelemetry/resources",
+      "@opentelemetry/sdk-trace",
+      "zod",
+    ]);
   });
 });

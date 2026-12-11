@@ -82,7 +82,7 @@ Set one of the two, never both. On github.com every request asks for REST API ve
    board worker register --id github --kind connector --owner gautier
    ```
 
-3. Build and run it (Node 22.12 or later):
+3. Build and run it (Node 22.15 or later):
 
    ```sh
    cd connectors/github-intake

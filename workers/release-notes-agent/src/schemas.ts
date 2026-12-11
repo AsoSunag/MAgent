@@ -98,6 +98,8 @@ export const CommandBody = z.object({
   lease: Lease.optional(),
   /** After a claim of a task with deps. */
   dep_results: z.array(DepResult).default([]),
+  /** After a claim, when the board traces: the run's trace and the claim's `traceparent`. */
+  trace: z.object({ trace_id: z.string(), traceparent: z.string() }).optional(),
 });
 export type CommandBody = z.infer<typeof CommandBody>;
 

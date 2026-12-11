@@ -3,6 +3,7 @@
 
 import { BoardClient } from "./client.js";
 import { ConfigError, USAGE, loadConfig } from "./config.js";
+import { Tracing } from "./otel.js";
 import { roleFor } from "./role-for.js";
 import { describe, run } from "./worker.js";
 
@@ -46,11 +47,28 @@ async function main(): Promise<number> {
     `${config.role} (${role.taskType}) v${role.version}, ` +
       `model ${config.fakeModels ? "fake" : (config.model ?? "none")}, repo ${config.repo}, board ${config.boardUrl}`,
   );
+  // Spans join each claim's run trace when OTEL_EXPORTER_OTLP_ENDPOINT is set.
+  const tracing = Tracing.fromEnv(process.env, "magent-release-notes-agent");
+  if (tracing.on) log("exporting traces over OTLP");
   try {
-    await run({ client, role, log, pollMs: config.pollMs, once: config.once }, stop.signal);
+    await run(
+      {
+        client,
+        role,
+        log,
+        tracing,
+        agent: `release-notes-agent/${config.role}`,
+        ...(config.fakeModels || config.model === undefined ? {} : { model: config.model }),
+        pollMs: config.pollMs,
+        once: config.once,
+      },
+      stop.signal,
+    );
   } catch (error) {
     log(describe(error));
     return 1;
+  } finally {
+    await tracing.shutdown();
   }
   return 0;
 }

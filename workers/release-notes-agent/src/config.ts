@@ -54,6 +54,8 @@ Environment:
                        chore (default ${DEFAULT_THRESHOLD})
   RELEASE_NOTES_REPO   the git repository to read (default: the current directory)
   MAGENT_FAKE_MODELS   1: answer with fakes instead of Claude, as version <version>+fake
+  OTEL_EXPORTER_OTLP_ENDPOINT  an OTLP collector, such as http://127.0.0.1:4318: each
+                       claim's work is a span in its run's trace (off when unset)
 
 Options:
   --role ROLE   drafter, planner, summariser, translator or classifier (default drafter)
