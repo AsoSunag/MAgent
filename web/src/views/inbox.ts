@@ -1,7 +1,7 @@
 // The inbox: what GET /inbox returns for this person, the same lists
 // `board inbox` prints. Results they may review, then queued tasks they may
-// claim. Approve and reject come on day 5; claiming stays with the CLI and
-// Claude, which do the work.
+// claim. A row opens the task, where a person approves or rejects; claiming
+// stays with the CLI and Claude, which do the work.
 
 import { h, replace } from "../dom";
 import type { Ctx, View } from "./context";

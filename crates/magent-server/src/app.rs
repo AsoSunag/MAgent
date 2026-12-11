@@ -17,6 +17,7 @@ use ulid::Ulid;
 
 use crate::clock::Clock;
 use crate::limits::{Cidr, Limits};
+use crate::presence::Presence;
 use crate::tokens::{NewToken, hash_token};
 
 /// How many times [`App::handle`] runs a command that keeps losing races to
@@ -197,6 +198,9 @@ pub struct App {
     /// own (`board serve --tls-root`): served at `GET /tls/root.pem` and
     /// named in invites, so a join can pin it.
     tls_root: Option<Arc<PathBuf>>,
+    /// When each worker last reached the board, and from where: for the
+    /// Workers tab, kept in memory only (week 6, day 5).
+    presence: Arc<Presence>,
 }
 
 impl std::fmt::Debug for App {
@@ -347,6 +351,7 @@ impl App {
             notes: Arc::new(Vec::new()),
             limits: Arc::new(Limits::default()),
             tls_root: None,
+            presence: Arc::new(Presence::default()),
         }
     }
 
@@ -372,6 +377,16 @@ impl App {
     /// The rate limits and the trusted proxies.
     pub fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    /// When each worker last reached the board, since it started.
+    pub fn presence(&self) -> &Presence {
+        &self.presence
+    }
+
+    /// Whether `person` is an admin person (`board serve --admin`).
+    pub fn is_admin_person(&self, person: &str) -> bool {
+        self.admins.iter().any(|admin| admin == person)
     }
 
     pub(crate) fn tls_root_path(&self) -> Option<&Path> {

@@ -44,7 +44,7 @@ docker compose exec board sh -c 'BOARD_TOKEN="$(cat /var/lib/magent/admin.token)
   --join-url https://192.168.1.20'
 ```
 
-Outside Compose, run `board worker invite` with the admin token as for any registry command.
+Outside Compose, run `board worker invite` with the admin token as for any registry command. An admin person can also invite from the web UI: *Invite a worker* in the Workers tab shows the same `board worker join` command with the code.
 
 Leave out `--kind` and `--owner` to invite a worker that is already registered, such as one moving to a new machine: its current token keeps working until the join replaces it.
 
@@ -87,7 +87,7 @@ With a public certificate, only the first two are needed.
 - **Plain HTTP beyond this machine.** The board CLI, the release-notes worker, the GitHub intake and the MCP server refuse an `http://` board URL whose host is not `localhost` or a loopback address, unless `--insecure` or `BOARD_INSECURE=1` is set. Compose sets it for the demo and the MCP server, whose `http://board:7700` never leaves the machine.
 - **Guessing join codes.** `POST /join` takes 5 tries a minute per address, whatever their outcome; the sixth gets 429 with `Retry-After`. A used, replaced, expired or made-up code gets the same 401 `join.invalid_code`.
 - **Guessing tokens.** An address that sends 5 unknown tokens in a minute, to any route or to the web UI's sign-in, gets 429 on every request that carries a token until the minute is up. Requests from loopback are not counted, so a misconfigured worker on the board's machine does not lock out the others.
-- **A lost machine.** `board worker disable <id>` revokes its token, ends its web UI sessions and puts its claims back in the queue. A code still waiting for it no longer works.
+- **A lost machine.** `board worker disable <id>`, or *Disable* in the web UI's Workers tab for an admin person, revokes its token, ends its web UI sessions and puts its claims back in the queue. A code still waiting for it no longer works.
 
 The limits are per client address and kept in memory, so a restart forgets them. Behind a proxy the board can only tell clients apart if the proxy names them: on Docker Desktop, connections that come through a published port may all appear to come from one address, so the limits then apply to all remote clients together.
 

@@ -27,6 +27,15 @@ Week 6 adds sign-in for the web UI (design decision 13). `POST /session` with `{
 
 Week 6 day 4 (design decision 13). `board serve` serves a web UI at `/ui` from the same port: sign in with your human worker's token, then the inbox, the task list (filter by state and type, search the titles), a task's inputs, result and history, and New task, a form built from the type's input schema for the types you may create. It is a client of the API above, signed in with a session, and adds no rule of its own.
 
+Day 5 adds the rest:
+
+- **Review.** A result awaiting approval has Approve and Reject on its task page; Reject needs feedback. They call `POST /tasks/{id}/approve` and `/reject`, so the board's rules hold: a result you submitted, yourself or through your copilot, shows no buttons, and the board refuses it anyway. A resubmitted result opens on *Changes since submission N*: a line diff against the submission before it, rebuilt from the task's `result_submitted` events. A result's text fields are shown with their newlines, as plain text.
+- **Runs.** Every task with children, as a tree built from each task's `parent`, with each child's state and how many are done.
+- **Ladder.** Each task type's rung beside its approval and rework rates from `GET /metrics/ladder`. An admin person (`board serve --admin`) picks a rung to move a type, with a reason, through `POST /policies/{type}/rung` with the `expected_revision` the page read, and creates a type from the chore template with *New type* (`POST /policies`; L0 to L2 from the form, since a type above L2 needs an output schema). *Recent changes* lists the policy events of every type, without the seeds from `policies/`.
+- **Workers.** Every worker with its kind, where it runs, its status and when it was last seen; a worker's detail adds its capabilities and its claims, current and past, from `GET /workers/{id}/tasks`. An admin person invites a worker (registering it if new), rotates its token and disables or enables it. *Last seen* and *where* come from the `seen` field of `GET /workers`: the time, address and TLS of the worker's last request since the board started, kept in memory only; a loopback address shows as *this machine*.
+
+The registry routes take an admin person's web UI session as well as the admin token: `POST /workers/{id}/disable`, `/enable`, `/rotate-token` and `/invite`. Not their bearer token: a copilot's token acts as its owner, and a task body steering Claude must not reach the registry. The event records the person. From a session, `rotate-token` answers with a join code like an invite, never the token: the old token stops working at once and the worker's machine runs `board worker join` again. `GET /session` says whether the signed-in person is an `admin`, so the page offers these changes only then.
+
 The UI is a TypeScript package in `web/`, built by Vite into `web/dist`, with no framework and no runtime dependencies. `crates/magent-server/build.rs` embeds `web/dist` in the binary (or the directory `MAGENT_WEB_DIST` names), so build the UI before the board:
 
 ```sh

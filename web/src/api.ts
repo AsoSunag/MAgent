@@ -88,8 +88,109 @@ export interface Policy {
 
 export interface Session {
   worker: Worker;
+  /** An admin person (`board serve --admin`): the page offers type, rung and worker changes. */
+  admin: boolean;
   csrf_token: string;
   expires_at: string;
+}
+
+/** When a worker last reached the board, since the board started. */
+export interface Seen {
+  at: string;
+  address?: string;
+  /** The address is the board's own machine. */
+  local: boolean;
+  /** The request came through TLS at the board's proxy. */
+  tls: boolean;
+}
+
+export interface WorkerItem extends Worker {
+  seen?: Seen;
+}
+
+export type ClaimOutcome =
+  | "claimed"
+  | "in_progress"
+  | "awaiting_approval"
+  | "approved"
+  | "rejected"
+  | "applied"
+  | "released"
+  | "expired"
+  | "cancelled";
+
+export interface WorkerClaim {
+  task: string;
+  task_type: string;
+  title: string;
+  lease: string;
+  worker_version?: string;
+  claimed_at: string;
+  ended_at?: string;
+  decided_at?: string;
+  outcome: ClaimOutcome;
+  reason?: string;
+}
+
+export interface WorkerHistory {
+  worker: string;
+  current: WorkerClaim[];
+  past: WorkerClaim[];
+}
+
+export interface WorkerDetail {
+  worker: Worker;
+  events: BoardEvent[];
+  seen?: Seen;
+}
+
+/** A join code, shown once: the worker's machine trades it for a token of its own. */
+export interface InviteAnswer {
+  worker: Worker;
+  code: string;
+  expires_at: string;
+  events?: BoardEvent[];
+  ca_fingerprint?: string;
+}
+
+export interface NewWorker {
+  kind: Worker["kind"];
+  owner: string;
+  capabilities: string[];
+}
+
+export interface Counts {
+  submitted: number;
+  approved: number;
+  rejected: number;
+  applied: number;
+  resubmitted: number;
+}
+
+/** One row of the ladder: the counts sit beside the type, flat, as `board metrics --json` prints them. */
+export interface MetricsRow extends Counts {
+  task_type: string;
+  worker_version: string | null;
+  approval_rate: number | null;
+  rework_rate: number | null;
+}
+
+export interface Metrics {
+  by_type: MetricsRow[];
+  by_version: MetricsRow[];
+}
+
+export interface PolicyDetail {
+  policy: { task_type: string; revision: number } & Record<string, unknown>;
+  events: BoardEvent[];
+}
+
+export interface NewType {
+  type: string;
+  description?: string;
+  autonomy: Rung;
+  input_schema?: unknown;
+  reason: string;
 }
 
 export interface NewTask {
@@ -178,6 +279,68 @@ export class Api {
 
   policies(): Promise<Policy[]> {
     return this.call("GET", "/policies");
+  }
+
+  /** Accept a result awaiting approval: the approval gate, as `board approve`. */
+  approve(id: string): Promise<unknown> {
+    return this.call("POST", `/tasks/${encodeURIComponent(id)}/approve`);
+  }
+
+  /** Send a result back to the queue with feedback, as `board reject`. */
+  reject(id: string, feedback: string): Promise<unknown> {
+    return this.call("POST", `/tasks/${encodeURIComponent(id)}/reject`, { feedback });
+  }
+
+  ladder(): Promise<Metrics> {
+    return this.call("GET", "/metrics/ladder");
+  }
+
+  policy(type: string): Promise<PolicyDetail> {
+    return this.call("GET", `/policies/${encodeURIComponent(type)}`);
+  }
+
+  /** Move a type to another rung, only if nobody changed its policy since `expectedRevision`. */
+  setRung(type: string, to: Rung, reason: string, expectedRevision: number): Promise<unknown> {
+    return this.call("POST", `/policies/${encodeURIComponent(type)}/rung`, {
+      to,
+      reason,
+      expected_revision: expectedRevision,
+    });
+  }
+
+  createType(type: NewType): Promise<unknown> {
+    return this.call("POST", "/policies", type);
+  }
+
+  workers(): Promise<WorkerItem[]> {
+    return this.call("GET", "/workers");
+  }
+
+  worker(id: string): Promise<WorkerDetail> {
+    return this.call("GET", `/workers/${encodeURIComponent(id)}`);
+  }
+
+  workerTasks(id: string): Promise<WorkerHistory> {
+    return this.call("GET", `/workers/${encodeURIComponent(id)}/tasks`);
+  }
+
+  /** Disable a worker: its tokens stop working and its claims go back to the queue. */
+  disableWorker(id: string, reason?: string): Promise<unknown> {
+    return this.call("POST", `/workers/${encodeURIComponent(id)}/disable`, reason ? { reason } : {});
+  }
+
+  enableWorker(id: string): Promise<unknown> {
+    return this.call("POST", `/workers/${encodeURIComponent(id)}/enable`);
+  }
+
+  /** Revoke the worker's token now; from the UI the board answers with a join code, never a token. */
+  rotateWorker(id: string): Promise<InviteAnswer> {
+    return this.call("POST", `/workers/${encodeURIComponent(id)}/rotate-token`);
+  }
+
+  /** A join code for a worker, registering it first when `register` describes a new one. */
+  inviteWorker(id: string, register?: NewWorker): Promise<InviteAnswer> {
+    return this.call("POST", `/workers/${encodeURIComponent(id)}/invite`, register);
   }
 
   /** Create a task through the CLI's route. A repeated key answers with the task the first call made. */
