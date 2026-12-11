@@ -35,9 +35,12 @@ docker compose --profile otel up -d --wait || {
   docker compose --profile otel logs board >&2 || true
   exit 1
 }
-docker compose logs board 2>&1 | grep -q 'exporting traces over OTLP' || {
+# Read the logs whole first: under pipefail, `logs | grep -q` fails with
+# SIGPIPE when grep stops at the match while logs is still writing.
+board_logs="$(docker compose logs board 2>&1)"
+grep -q 'exporting traces over OTLP' <<<"$board_logs" || {
   echo "otel-ci: the board did not turn tracing on under --profile otel" >&2
-  docker compose logs board >&2
+  printf '%s\n' "$board_logs" >&2
   exit 1
 }
 docker compose run --rm -T -e MAGENT_FAKE_MODELS=1 demo --range v0.0.1..v0.0.2 --yes
