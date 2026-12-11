@@ -2,6 +2,8 @@
 
 `board serve` serves a web UI at `/ui`, from the same port as the API (week 6, design decision 13). People sign in with their own worker's token, then work their inbox, create tasks, approve or reject results, follow runs, manage task types and their rungs on the autonomy ladder, and see the workers. The UI is only a client of the board's HTTP API: the approval gate and the policy checks stay in the board, so the UI can do nothing the CLI could not.
 
+![The web UI: the inbox, a draft rejected with feedback, its resubmission approved from the diff, the run reaching done and its trace in Jaeger](web-ui.gif)
+
 ## Open it with Docker Compose
 
 The commands are the same in Windows PowerShell 5.1 and in sh.
@@ -20,7 +22,7 @@ The commands are the same in Windows PowerShell 5.1 and in sh.
    docker compose exec board sh -c 'board worker register --token $(cat /var/lib/magent/admin.token) --id me --kind human --owner me --can chore'
    ```
 
-   It prints your token once, on the line `token (shown once, keep it safe): mgt_...`.
+   It prints your token once, on the line `token (shown once, keep it safe): mgt_...`. Don't use the id `gautier` next to the demo: the demo signs off as that person and rotates its token at every start, which ends any web UI session opened with it.
 
 3. Open <http://127.0.0.1:7700/ui> and paste the token. The board swaps it for a session cookie that page script cannot read, and the page does not keep the token. The session lasts 12 hours, or until you sign out.
 
@@ -79,7 +81,7 @@ When the board records traces ([tracing.md](tracing.md)) and knows where to view
 
 ## Security
 
-- Only people sign in, and only with a live token of an active `human` worker. Unknown tokens count against the rate limit for guessed tokens.
+- Only people sign in, and only with a live token of an active `human` worker. Unknown tokens count against the rate limit for guessed tokens: after five in a minute from one address, that address gets 429 until the oldest leaves the minute. Loopback is exempt, but under Compose the board sees the browser and CLI on this machine as Docker's gateway address, not loopback, so five mistyped tokens lock them all out for up to a minute.
 - The session is an `HttpOnly`, `SameSite=Strict` cookie, marked `Secure` behind a TLS proxy. Every write also sends a CSRF token.
 - The page runs under a strict Content Security Policy: no inline script or style, and nothing loaded from another origin.
 - Rotating your token or disabling your worker ends your sessions.

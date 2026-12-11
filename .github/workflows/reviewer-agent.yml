@@ -68,7 +68,7 @@ jobs:
             echo "::error::#$PR comes from ${head:-a deleted fork}; the reviewer agent runs only on this repository's branches."
             exit 1
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           # The agent fetches/pushes with its own token passed per command; nothing is stored in .git/config.
@@ -82,7 +82,7 @@ jobs:
 
       # Optional: a GitHub App token so the agent's pushes re-trigger CI and the Claude review.
       # - id: app-token
-      #   uses: actions/create-github-app-token@v1
+      #   uses: actions/create-github-app-token@v3
       #   with:
       #     app-id: ${{ vars.REVIEWER_AGENT_APP_ID }}
       #     private-key: ${{ secrets.REVIEWER_AGENT_APP_KEY }}
