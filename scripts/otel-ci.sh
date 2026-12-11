@@ -97,7 +97,9 @@ PY
 
 # Day 8: the web UI's task page links to <trace UI>/trace/<trace id>. The
 # board, at its loopback port, must name that same trace for the run, and
-# Jaeger's UI must serve the page the link opens.
+# Jaeger must find it by that id. Jaeger's UI is a single-page app that
+# answers 200 for any /trace/... path, so ask its API, which answers 404
+# for an id it does not hold.
 board="${BOARD_PORT_URL:-http://127.0.0.1:${MAGENT_BOARD_PORT:-7700}}"
 admin="$(docker compose exec -T board cat /var/lib/magent/admin.token | tr -d '\r\n')"
 run="$(curl -fsS -H "Authorization: Bearer $admin" "$board/tasks?type=release-notes.run" |
@@ -117,8 +119,8 @@ if not want or ids != {want}:
     sys.exit(f"otel-ci: the board names trace {want!r} for the run, Jaeger holds {sorted(ids)}")
 print(f"otel-ci: the board names the run's trace {want}")
 PY
-curl -fsS -o /dev/null "$jaeger/trace/$trace_id" || {
-  echo "otel-ci: Jaeger's UI does not serve $jaeger/trace/$trace_id, the task page's link" >&2
+curl -fsS -o /dev/null "$jaeger/api/v3/traces/$trace_id" || {
+  echo "otel-ci: Jaeger has no trace $trace_id, which the task page links to at $jaeger/trace/$trace_id" >&2
   exit 1
 }
-echo "otel-ci: the task page's trace link opens $jaeger/trace/$trace_id"
+echo "otel-ci: Jaeger holds trace $trace_id, the task page's link $jaeger/trace/$trace_id"
