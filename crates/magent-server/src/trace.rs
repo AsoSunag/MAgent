@@ -36,6 +36,7 @@ use opentelemetry::trace::{
 };
 use opentelemetry::{Context, KeyValue};
 use serde::Serialize;
+use tokio::sync::OwnedMutexGuard;
 
 use crate::app::{App, Outcome};
 
@@ -137,10 +138,11 @@ impl App {
         actor: &Actor,
         start: SystemTime,
         incoming: Option<SpanContext>,
+        root: Option<OwnedMutexGuard<()>>,
     ) -> Option<ClaimTrace> {
         self.tracer.as_ref()?;
         match self
-            .record_span(command, outcome, actor, start, incoming)
+            .record_span(command, outcome, actor, start, incoming, root)
             .await
         {
             Ok(trace) => trace,
@@ -158,6 +160,7 @@ impl App {
         actor: &Actor,
         start: SystemTime,
         incoming: Option<SpanContext>,
+        mut root: Option<OwnedMutexGuard<()>>,
     ) -> Result<Option<ClaimTrace>, magent_store::StoreError> {
         let Some(tracer) = self.tracer.as_ref() else {
             return Ok(None);
@@ -200,12 +203,15 @@ impl App {
         let lease = claimed.or_else(|| command.lease());
 
         let run = self.run_of(&task).await?;
-        let run_context = self
-            .store()
-            .trace_context(run, None)
-            .await?
-            .as_deref()
-            .and_then(parse_traceparent);
+        let mut run_context = self.run_context(run).await?;
+        // This span may start the run's trace: hold `trace_roots` until it
+        // is kept, so two commands on a new run (a create and a claim that
+        // lands just after its commit) cannot each start one. A kept
+        // context never changes, so a run that has one needs no lock.
+        if run_context.is_none() && root.is_none() {
+            root = Some(self.trace_roots.clone().lock_owned().await);
+            run_context = self.run_context(run).await?;
+        }
         // A heartbeat, a release or a submit continues its claim's span.
         let claim_context = match (command.lease(), lease) {
             (Some(_), Some(lease)) => self
@@ -290,6 +296,7 @@ impl App {
         if run_context.is_none() {
             self.store().keep_trace_context(run, None, &mine).await?;
         }
+        drop(root);
         let Some(lease) = claimed else {
             return Ok(None);
         };
@@ -301,6 +308,19 @@ impl App {
             trace_id: format!("{:032x}", context.trace_id()),
             traceparent: kept,
         }))
+    }
+
+    /// The `traceparent` kept for a run, if its trace has started.
+    async fn run_context(
+        &self,
+        run: TaskId,
+    ) -> Result<Option<SpanContext>, magent_store::StoreError> {
+        Ok(self
+            .store()
+            .trace_context(run, None)
+            .await?
+            .as_deref()
+            .and_then(parse_traceparent))
     }
 
     /// The root task of a task's run: up its parents to one with none.
