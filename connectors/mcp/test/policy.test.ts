@@ -123,6 +123,25 @@ describe("policy tools", () => {
     expect(await rungOf("triage")).toBe("L2");
   });
 
+  it("sends nothing when the type moved between the form and the tick", async () => {
+    const { client } = await session(board.copilotToken, accept);
+    const created = await call(client, "create_task_type", { name: "raced", reason: "for the race" });
+    expect(created.json.created).toBe(true);
+    // Another admin moves the type while the user reads the form, then the user ticks the box.
+    const asked: string[] = [];
+    client.setRequestHandler("elicitation/create", async (request) => {
+      asked.push((request.params as unknown as { message: string }).message);
+      await board.call(board.adminToken, "POST", "/policies/raced/rung", { to: "L2", reason: "meanwhile" });
+      return accept();
+    });
+    const moved = await call(client, "set_rung", { task_type: "raced", to: "L1", reason: "the user saw L0" });
+    expect(asked).toEqual([expect.stringMatching(/from L0 to L1/)]);
+    expect(moved.isError, JSON.stringify(moved.json)).toBe(false);
+    expect(moved.json.changed).toBe(false);
+    expect(moved.json.reason).toMatch(/changed after the user was asked \(they saw L0, it is now at L2\)/);
+    expect(await rungOf("raced")).toBe("L2");
+  });
+
   it("is refused 403 for a copilot whose owner is not an admin, even when they confirm", async () => {
     const { client } = await session(dana, accept);
     const created = await call(client, "create_task_type", { name: "dana-type", reason: "mine" });

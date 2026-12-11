@@ -8,6 +8,7 @@
 import {
   CLIENT_CAPABILITIES_META_KEY,
   McpServer,
+  createRequestStateCodec,
   inputRequired,
   inputResponse,
   isInputRequiredResult,
@@ -15,6 +16,7 @@ import {
   type InputRequiredResult,
   type ServerContext,
 } from "@modelcontextprotocol/server";
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
 
 import { BoardError, type BoardClient, type NewTaskType, type TaskPatch } from "./board.js";
@@ -383,7 +385,11 @@ export function createServer(board: BoardClient, options: ServerOptions = {}): M
 export function serverFor(session: Session, options: ServerOptions = {}): McpServer {
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
-    { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
+    {
+      capabilities: { tools: {} },
+      instructions: INSTRUCTIONS,
+      requestState: { verify: (state, ctx) => SEEN.verify(state, ctx) },
+    },
   );
   const { board, identity, leases } = session;
   const log = options.log ?? (() => undefined);
@@ -864,9 +870,28 @@ function registerWriteTools(
 /** The elicitation key for a policy change's confirm form. */
 const CONFIRM = "confirm_policy_change";
 
+/**
+ * What `set_rung`'s confirm form showed the user, carried to the confirm round
+ * in the request state, so the change sent is the one they saw.
+ */
+interface Seen {
+  task_type: string;
+  to: string;
+  from: string;
+  revision: number | null;
+}
+
+/**
+ * Signs the request state: it comes back through the client. The key is this
+ * process's own, as one process serves both rounds of a call (stdio, or the
+ * HTTP server's sessions).
+ */
+const SEEN = createRequestStateCodec<Seen>({ key: randomBytes(32) });
+
 /** The form asking the user to confirm one policy change; nothing is ticked. */
-function confirmForm(message: string): InputRequiredResult {
+function confirmForm(message: string, requestState?: string): InputRequiredResult {
   return inputRequired({
+    ...(requestState === undefined ? {} : { requestState }),
     inputRequests: {
       [CONFIRM]: inputRequired.elicit({
         message,
@@ -901,6 +926,8 @@ const NOT_SENT_NO_FORM =
   "Nothing was sent: changing a task type needs the user to confirm it in a form, and this client cannot " +
   "show one. They can make the change with `board policy` at the CLI, or on the board's web UI.";
 const NOT_SENT_DECLINED = "The user did not confirm the change, so nothing was sent to the board.";
+const NOT_SENT_UNMATCHED =
+  "Nothing was sent: the confirm did not come back with the form it answers. Ask the user again.";
 
 /** A rate as a percentage, or a dash when nothing was counted. */
 function percent(rate: number | null | undefined): string {
@@ -999,12 +1026,26 @@ function registerPolicyTools(server: McpServer, board: BoardClient, guarded: Gua
           evidence,
           `Reason recorded: ${reason}`,
         ].join("\n");
-        return confirmForm(message);
+        const seen: Seen = { task_type, to, from: current.autonomy, revision: current.revision ?? null };
+        return confirmForm(message, await SEEN.mint(seen));
       }
       if (!answer) return { changed: false, reason: NOT_SENT_DECLINED };
-      // The revision the user saw: if someone changed the type since, the board refuses.
+      // Send the change the user saw, or nothing. The check here names what
+      // moved; expected_revision makes the board refuse a move after it (409).
+      const seen = ctx.mcpReq.requestState<Seen>();
+      if (seen === undefined || seen.task_type !== task_type || seen.to !== to) {
+        return { changed: false, reason: NOT_SENT_UNMATCHED };
+      }
+      if (seen.from !== current.autonomy || seen.revision !== (current.revision ?? null)) {
+        return {
+          changed: false,
+          reason:
+            `Nothing was sent: ${task_type} changed after the user was asked (they saw ${seen.from}, it is ` +
+            `now at ${current.autonomy}). Ask them again, with the type as it is now.`,
+        };
+      }
       const body: { to: string; reason: string; expected_revision?: number } = { to, reason };
-      if (current.revision !== undefined) body.expected_revision = current.revision;
+      if (seen.revision !== null) body.expected_revision = seen.revision;
       const done = await board.setRung(task_type, body);
       return {
         changed: true,
