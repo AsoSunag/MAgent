@@ -9,10 +9,23 @@ import { h, replace } from "./dom";
 import { href, parseRoute, type Route } from "./router";
 import type { Ctx, View } from "./views/context";
 import { inboxView } from "./views/inbox";
+import { ladderView } from "./views/ladder";
 import { openNewTask } from "./views/new-task";
+import { runsView } from "./views/runs";
 import { logo, signInView } from "./views/signin";
 import { taskView } from "./views/task";
 import { tasksView } from "./views/tasks";
+import { workersView } from "./views/workers";
+
+/** Each view's name, for the tab's title until the view sets its own. */
+const TITLES: Record<Route["view"], string> = {
+  inbox: "Inbox",
+  tasks: "Tasks",
+  task: "Task",
+  runs: "Runs",
+  ladder: "Ladder",
+  workers: "Workers",
+};
 
 /** How often an open view reloads while the tab is visible. */
 const REFRESH_MS = 10_000;
@@ -60,6 +73,9 @@ async function shell(session: Session): Promise<void> {
     ),
     navLink({ view: "inbox" }, "Inbox", reviewCount),
     navLink({ view: "tasks" }, "Tasks"),
+    navLink({ view: "runs" }, "Runs"),
+    navLink({ view: "ladder" }, "Ladder"),
+    navLink({ view: "workers" }, "Workers"),
     h("div", { class: "spacer" }),
     h(
       "div",
@@ -98,9 +114,14 @@ async function shell(session: Session): Promise<void> {
     }, 4000);
   };
 
+  const reloadPolicies = async (): Promise<void> => {
+    policies = await api.policies();
+  };
+
   const ctx: Ctx = {
     api,
     session,
+    say,
     get policies() {
       return policies;
     },
@@ -142,7 +163,7 @@ async function shell(session: Session): Promise<void> {
       if (link.dataset.view === view) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     }
-    document.title = route.view === "tasks" ? "Tasks · MAgent" : "Inbox · MAgent";
+    document.title = `${TITLES[route.view]} · MAgent`;
     switch (route.view) {
       case "inbox":
         current = inboxView(ctx, main, setCount);
@@ -152,6 +173,15 @@ async function shell(session: Session): Promise<void> {
         break;
       case "task":
         current = taskView(ctx, main, route.id);
+        break;
+      case "runs":
+        current = runsView(ctx, main);
+        break;
+      case "ladder":
+        current = ladderView(ctx, main, reloadPolicies);
+        break;
+      case "workers":
+        current = workersView(ctx, main, route.id);
         break;
     }
     refresh();

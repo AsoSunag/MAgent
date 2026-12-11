@@ -1,0 +1,135 @@
+// The day 5 views' pure parts: the run tree, the ladder's helpers, the
+// workers' labels and the routes.
+
+import { describe, expect, it } from "vitest";
+
+import type { BoardEvent, Task } from "../src/api";
+import { percent, resultText } from "../src/format";
+import { href, parseRoute } from "../src/router";
+import { changes, schemaFromFields, validTypeName } from "../src/views/ladder";
+import { progress, runTrees } from "../src/views/runs";
+import { isPerson, submissions } from "../src/views/task";
+import { holders, joinCommand, lastSeen, location, workerState } from "../src/views/workers";
+
+function task(id: string, parent: string | null, state: Task["state"] = "queued"): Task {
+  return {
+    id,
+    task_type: parent ? "summarise-pr" : "release-notes.run",
+    title: id,
+    inputs: {},
+    deps: [],
+    parent,
+    state,
+    priority: 0,
+    source: { system: "cli" },
+    idempotency_key: null,
+    created_by: { kind: "human", id: "gautier" },
+    holder: null,
+    version: 1,
+  };
+}
+
+function event(type: string, extra: Record<string, unknown> = {}, at = "2026-12-11T10:00:00Z"): BoardEvent {
+  return { seq: 1, id: `e-${type}-${at}`, task_id: null, version: 1, at, actor: { kind: "human", id: "gautier" }, kind: { type, ...extra } };
+}
+
+describe("runTrees", () => {
+  it("builds each run with its children in plan order, newest run first", () => {
+    const tasks = [task("01A", null), task("01C", "01A", "done"), task("01B", "01A"), task("01D", null), task("01E", "01D"), task("01F", null)];
+    const trees = runTrees(tasks);
+    expect(trees.map((t) => t.task.id)).toEqual(["01D", "01A"]);
+    expect(trees[1]?.children.map((c) => c.task.id)).toEqual(["01B", "01C"]);
+    expect(trees[1] && progress(trees[1])).toEqual({ done: 1, total: 2 });
+  });
+
+  it("does not loop on a parent cycle", () => {
+    const a = task("01A", "01B");
+    const b = task("01B", "01A");
+    expect(runTrees([a, b])).toEqual([]);
+  });
+});
+
+describe("ladder helpers", () => {
+  it("lists rung changes and people's new types, not the seeds", () => {
+    const seed = { ...event("policy_created", { policy: { autonomy: "L0" } }), actor: { kind: "system" as const } };
+    const list = changes(
+      [seed, event("autonomy_changed", { from: "L0", to: "L1", reason: "steady", channel: "ui" }), event("policy_created", { policy: { autonomy: "L2" }, reason: "new", channel: "mcp" })],
+      "chore",
+    );
+    expect(list.map((c) => c.what)).toEqual(["chore moved from L0 to L1 · ui", "chore created at L2 · mcp"]);
+    expect(list[0]?.why).toBe("steady");
+  });
+
+  it("checks type names as the board does", () => {
+    expect(validTypeName("translate.de")).toBe(true);
+    expect(validTypeName("Translate")).toBe(false);
+    expect(validTypeName("a..b")).toBe(false);
+    expect(validTypeName("-x")).toBe(false);
+  });
+
+  it("makes an input schema from field names", () => {
+    expect(schemaFromFields("  \n")).toBeUndefined();
+    expect(schemaFromFields("url\nnote")).toEqual({ type: "object", properties: { url: { type: "string" }, note: { type: "string" } } });
+    expect(() => schemaFromFields("bad name")).toThrow(/not a field name/);
+  });
+
+  it("shows rates as percentages, a dash for none", () => {
+    expect(percent(0.857)).toBe("86%");
+    expect(percent(null)).toBe("–");
+  });
+});
+
+describe("task review helpers", () => {
+  it("finds every submission and the signed-in person", () => {
+    const events = [event("task_created"), event("result_submitted", { result: { markdown: "a" } }), event("result_rejected"), event("result_submitted", { result: { markdown: "b" } })];
+    expect(submissions(events).map((s) => s.result)).toEqual([{ markdown: "a" }, { markdown: "b" }]);
+    expect(isPerson({ kind: "human", id: "gautier", worker: "gautier-copilot" }, "gautier")).toBe(true);
+    expect(isPerson({ kind: "agent", worker: "gautier", version: "1" }, "gautier")).toBe(false);
+  });
+
+  it("shows a result's text fields with their newlines", () => {
+    expect(resultText({ markdown: "# Notes\n- one" })).toBe("# Notes\n- one");
+    expect(resultText({ decision: "ship", note: "ok" })).toBe("decision:\nship\n\nnote:\nok");
+    expect(resultText({ n: 1 })).toBe('{\n  "n": 1\n}');
+  });
+});
+
+describe("workers helpers", () => {
+  it("says where a worker runs", () => {
+    expect(location(undefined)).toBe("not seen since the board started");
+    expect(location({ at: "2026-12-11T10:00:00Z", local: true, tls: false })).toBe("this machine");
+    expect(location({ at: "2026-12-11T10:00:00Z", address: "192.168.1.20", local: false, tls: true })).toBe("192.168.1.20 · over TLS");
+    expect(lastSeen({ at: "2026-12-11T10:00:00Z", local: true, tls: false }, new Date("2026-12-11T10:05:00Z"))).toBe("seen 5 min ago");
+  });
+
+  it("says what a worker is doing", () => {
+    expect(workerState({ status: "disabled" }, 2)).toBe("disabled");
+    expect(workerState({ status: "active" }, 1)).toBe("working");
+    expect(workerState({ status: "active" }, 0)).toBe("idle");
+  });
+
+  it("writes the join command", () => {
+    expect(joinCommand({ code: "mgj_x" }, "https://board.lan/")).toBe("board worker join \\\n  --url https://board.lan \\\n  --code mgj_x");
+    expect(joinCommand({ code: "mgj_x", ca_fingerprint: "ab:cd" }, "https://b")).toContain("--fingerprint ab:cd");
+  });
+});
+
+describe("routes", () => {
+  it("round-trips the day 5 views", () => {
+    for (const route of [{ view: "runs" }, { view: "ladder" }, { view: "workers" }, { view: "workers", id: "a b" }] as const) {
+      expect(parseRoute(href(route))).toEqual(route);
+    }
+  });
+});
+
+describe("holders", () => {
+  it("counts the tasks each worker holds now", () => {
+    const held = holders([
+      { state: "claimed", holder: "a" },
+      { state: "in_progress", holder: "a" },
+      { state: "awaiting_approval", holder: "b" },
+      { state: "queued", holder: null },
+    ]);
+    expect([...held]).toEqual([["a", 2]]);
+  });
+});

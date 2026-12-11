@@ -31,15 +31,15 @@
 //! | `POST /policies/{type}/rung` | move the type to another rung, with a `reason`; admin people only |
 //! | `GET /metrics/ladder`        | the ladder's counts and rates, as `board metrics --json`; `?type=` keeps one type |
 //! | `POST /session`              | sign a person in with their human worker's token; 201 with a session cookie |
-//! | `GET /session`               | the signed-in person and the session's CSRF token |
+//! | `GET /session`               | the signed-in person, whether they are an `admin` person, and the session's CSRF token |
 //! | `DELETE /session`            | sign out; 204 |
 //! | `POST /workers`              | register a worker; 201 with its token     |
-//! | `GET /workers`               | every worker                              |
-//! | `GET /workers/{id}`          | one worker, with its events               |
+//! | `GET /workers`               | every worker, with when and from where it was last `seen` |
+//! | `GET /workers/{id}`          | one worker, with its events and when it was last `seen` |
 //! | `POST /workers/{id}/disable` | disable; revokes its tokens, releases its leases |
 //! | `POST /workers/{id}/enable`  | enable a disabled worker                  |
 //! | `POST /workers/{id}/capabilities` | replace its capabilities             |
-//! | `POST /workers/{id}/rotate-token` | issue a new token, revoking the old  |
+//! | `POST /workers/{id}/rotate-token` | issue a new token, revoking the old; from the web UI, a join code instead of the token |
 //! | `POST /workers/{id}/invite`  | a one-time join code for the worker, registering it if the body describes a new one; 201 |
 //! | `GET /workers/{id}/tasks`    | the worker's claims: `current` ones and `past` ones with their outcome, from the event log |
 //! | `POST /join`                 | trade a join code for the worker's new token; no token needed, 5 tries a minute per address; 201 |
@@ -74,8 +74,17 @@
 //! [`crate::JOIN_TRIES_PER_MINUTE`] tries a minute per address, whatever
 //! their outcome.
 //!
-//! The registry routes need the admin token. Register and rotate-token answer
-//! with the new `token` once: the board keeps only its hash.
+//! The registry routes need the admin token. Disable, enable, rotate-token
+//! and invite also take an admin person's web UI session (week 6, day 5);
+//! never their bearer token, so a copilot acting as its owner cannot. Register
+//! and rotate-token answer with the new `token` once: the board keeps only
+//! its hash. Rotate-token from a session answers with a join `code` instead,
+//! so the token never reaches the page.
+//!
+//! `seen` is when a worker's token or session last reached the board, from
+//! which `address`, whether that is this machine (`local`), and whether it
+//! came through TLS at the proxy. It is kept in memory: empty after a
+//! restart, and never an event.
 //!
 //! Errors are `{"error": {"rule", "reason", "event"?}}`: 400 for a malformed
 //! request or invalid inputs, 401 for a missing, unknown or revoked token,
@@ -99,9 +108,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use magent_core::{
-    Autonomy, ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask, NewTaskType,
-    NewWorker, PolicyRecord, Rejection, Task, TaskId, TaskPatch, TaskState, TranscriptId, Worker,
-    WorkerId,
+    Actor, Autonomy, ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask,
+    NewTaskType, NewWorker, PolicyRecord, Rejection, Task, TaskId, TaskPatch, TaskState,
+    TranscriptId, Worker, WorkerId, WorkerKind,
 };
 use magent_policy::{IntakeRule, Policy, check_type_name};
 use magent_store::{StoreError, StoredTranscript};
@@ -115,6 +124,7 @@ use crate::app::{App, DepResult, HandleError, Outcome, Principal, Refusal};
 use crate::inbox::Inbox;
 use crate::join::{InviteRefusal, JOIN_CODE_PREFIX, JoinRefusal};
 use crate::limits::{client_address, counts_failures};
+use crate::presence::Seen;
 use crate::sessions::{CSRF_HEADER, SESSION_COOKIE, SESSION_HOURS, SignInRefusal};
 use crate::transcripts::{MAX_TRANSCRIPT_BYTES, UploadRefusal, UploadToken};
 
@@ -246,12 +256,88 @@ impl FromRequestParts<ApiState> for Caller {
             },
         };
         match principal {
-            Some(principal) => Ok(Caller(principal)),
+            Some(principal) => {
+                let address = client_address(parts, &state.app.limits().trusted_proxies);
+                state.app.presence().note(
+                    &principal.actor,
+                    state.app.now(),
+                    address,
+                    behind_tls(&parts.headers),
+                );
+                Ok(Caller(principal))
+            }
             None => Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
                 "a valid bearer token or a signed-in session is required",
             )),
+        }
+    }
+}
+
+/// The caller of a registry route: disable, enable, rotate-token, invite.
+///
+/// The registry is the admin token's (design decision 17), and also, from
+/// week 6 day 5, an admin person's (`board serve --admin`) signed in to the
+/// web UI: the Workers tab invites, rotates and disables. Only through a
+/// session, so neither a copilot, whose token acts as its owner, nor a
+/// task body steering one, ever reaches the registry. The event records
+/// the person, not the admin token.
+struct Registrar {
+    principal: Principal,
+    /// Whether an admin person's session carried the request.
+    person: bool,
+}
+
+impl FromRequestParts<ApiState> for Registrar {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ApiState,
+    ) -> Result<Self, Self::Rejection> {
+        let Caller(mut principal) = Caller::from_request_parts(parts, state).await?;
+        let via_session = parts.headers.get(header::AUTHORIZATION).is_none();
+        let person = via_session
+            && principal.scope != magent_policy::Scope::Admin
+            && matches!(&principal.actor, Actor::Human { id, .. } if state.app.is_admin_person(id));
+        if person {
+            principal.scope = magent_policy::Scope::Admin;
+        }
+        Ok(Registrar { principal, person })
+    }
+}
+
+impl Registrar {
+    /// From a session, rotate-token and invite never reach a worker that acts
+    /// as another person (a `human` or `copilot` someone else owns): its join
+    /// code would give the admin person that person's token, and so a way
+    /// round the rule that another person approves a result. The admin token
+    /// still may.
+    fn check_target(&self, id: &WorkerId, kind: WorkerKind, owner: &str) -> Result<(), ApiError> {
+        let acts_as_person = matches!(kind, WorkerKind::Human | WorkerKind::Copilot);
+        let own = matches!(&self.principal.actor, Actor::Human { id, .. } if id == owner);
+        if self.person && acts_as_person && !own {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "registry.another_person",
+                format!(
+                    "worker {id} acts as {owner}; only the admin token rotates or invites another person's worker"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`Registrar::check_target`] for a worker in the registry; one that
+    /// is not there is left to the command, which refuses it.
+    async fn check_existing(&self, state: &ApiState, id: &WorkerId) -> Result<(), ApiError> {
+        if !self.person {
+            return Ok(());
+        }
+        match state.app.store().worker(id).await? {
+            Some(worker) => self.check_target(id, worker.kind, &worker.owner),
+            None => Ok(()),
         }
     }
 }
@@ -496,11 +582,23 @@ struct WorkerCommandBody {
     token: Option<String>,
 }
 
-/// One worker and its stream.
+/// One worker and its stream, and when it last reached the board.
 #[derive(Serialize)]
 struct WorkerBody {
     worker: Worker,
     events: Vec<Event>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seen: Option<Seen>,
+}
+
+/// A worker in `GET /workers`: the registry's record, and when it last
+/// reached the board since the board started (week 6, day 5).
+#[derive(Serialize)]
+struct WorkerItem {
+    #[serde(flatten)]
+    worker: Worker,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seen: Option<Seen>,
 }
 
 #[derive(Serialize)]
@@ -1369,6 +1467,10 @@ struct SignInBody {
 #[derive(Serialize)]
 struct SessionBody {
     worker: Worker,
+    /// Whether the person is an admin person (`board serve --admin`): the
+    /// page offers type, rung and worker changes only then. The board
+    /// checks again on each one.
+    admin: bool,
     csrf_token: String,
     #[serde(with = "time::serde::rfc3339")]
     expires_at: OffsetDateTime,
@@ -1453,6 +1555,7 @@ async fn sign_in(
         SESSION_HOURS * 3600,
     );
     let body = SessionBody {
+        admin: state.app.is_admin_person(&signed_in.worker.owner),
         worker: signed_in.worker,
         csrf_token: signed_in.csrf,
         expires_at: signed_in.expires_at,
@@ -1494,6 +1597,7 @@ async fn show_session(
     let (parts, _) = request.into_parts();
     let (_, session) = session_of(&state, &parts).await?;
     let body = SessionBody {
+        admin: state.app.is_admin_person(&session.worker.owner),
         worker: session.worker,
         csrf_token: session.csrf,
         expires_at: session.expires_at,
@@ -1533,8 +1637,18 @@ async fn register_worker(
 async fn list_workers(
     State(state): State<ApiState>,
     Caller(_): Caller,
-) -> Result<Json<Vec<Worker>>, ApiError> {
-    Ok(Json(state.app.store().workers().await?))
+) -> Result<Json<Vec<WorkerItem>>, ApiError> {
+    let workers = state.app.store().workers().await?;
+    let presence = state.app.presence();
+    Ok(Json(
+        workers
+            .into_iter()
+            .map(|worker| WorkerItem {
+                seen: presence.get(&worker.id),
+                worker,
+            })
+            .collect(),
+    ))
 }
 
 async fn show_worker(
@@ -1551,12 +1665,17 @@ async fn show_worker(
         ));
     };
     let events = state.app.store().worker_events(&id).await?;
-    Ok(Json(WorkerBody { worker, events }))
+    let seen = state.app.presence().get(&id);
+    Ok(Json(WorkerBody {
+        worker,
+        events,
+        seen,
+    }))
 }
 
 async fn disable_worker(
     State(state): State<ApiState>,
-    Caller(principal): Caller,
+    Registrar { principal, .. }: Registrar,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -1570,7 +1689,7 @@ async fn disable_worker(
 
 async fn enable_worker(
     State(state): State<ApiState>,
-    Caller(principal): Caller,
+    Registrar { principal, .. }: Registrar,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -1597,15 +1716,30 @@ async fn change_capabilities(
 
 async fn rotate_token(
     State(state): State<ApiState>,
-    Caller(principal): Caller,
+    registrar: Registrar,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     empty_body(&body)?;
-    let command = Command::RotateToken {
-        worker: worker_id(&id),
+    let id = worker_id(&id);
+    registrar.check_existing(&state, &id).await?;
+    let Registrar { principal, person } = registrar;
+    let command = Command::RotateToken { worker: id.clone() };
+    if !person {
+        return run(&state, principal, command, StatusCode::OK).await;
+    }
+    // From the web UI, a new token is never shown (design decision 17):
+    // the old one stops working now, the new one is dropped unseen, and
+    // the answer is a join code that the worker's machine trades for a
+    // token of its own, as for an invite.
+    let rotated = match state.app.handle_as(principal.clone(), command).await? {
+        Outcome::WorkerAccepted { events, .. } => events,
+        Outcome::Refused { refusal, event } => return Err(ApiError::refused(&refusal, &event)),
+        other => unreachable!("a rotate answers {other:?}"),
     };
-    run(&state, principal, command, StatusCode::OK).await
+    let mut response = invite_answer(&state, principal, &id, None).await?;
+    response.events.splice(0..0, rotated);
+    Ok((StatusCode::OK, [no_store()], Json(response)).into_response())
 }
 
 // ---- remote workers (week 6, design decision 17) ---------------------------
@@ -1645,12 +1779,13 @@ struct InviteAnswer {
 
 async fn invite_worker(
     State(state): State<ApiState>,
-    Caller(principal): Caller,
+    registrar: Registrar,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let id = worker_id(&id);
     let register = if body.is_empty() {
+        registrar.check_existing(&state, &id).await?;
         None
     } else {
         let InviteBody {
@@ -1659,6 +1794,7 @@ async fn invite_worker(
             capabilities,
             version,
         } = parse(&body)?;
+        registrar.check_target(&id, kind, &owner)?;
         Some(NewWorker {
             id: id.clone(),
             kind,
@@ -1667,13 +1803,25 @@ async fn invite_worker(
             version,
         })
     };
-    let invite = match state.app.invite(principal, &id, register).await? {
+    let body = invite_answer(&state, registrar.principal, &id, register).await?;
+    Ok((StatusCode::CREATED, [no_store()], Json(body)).into_response())
+}
+
+/// Issue a join code for the worker, registering it first if `register`
+/// describes a new one.
+async fn invite_answer(
+    state: &ApiState,
+    principal: Principal,
+    id: &WorkerId,
+    register: Option<NewWorker>,
+) -> Result<InviteAnswer, ApiError> {
+    let invite = match state.app.invite(principal, id, register).await? {
         Ok(invite) => invite,
         Err(InviteRefusal::NotAdmin) => {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "scope",
-                "only the admin token invites a worker",
+                "only the admin token, or an admin person signed in to the web UI, invites a worker",
             ));
         }
         Err(InviteRefusal::UnknownWorker) => {
@@ -1701,14 +1849,13 @@ async fn invite_worker(
             return Err(ApiError::refused(&refusal, &event));
         }
     };
-    let body = InviteAnswer {
+    Ok(InviteAnswer {
         worker: invite.worker,
         code: invite.code,
         expires_at: invite.expires_at,
         events: invite.events,
         ca_fingerprint: invite.ca_fingerprint,
-    };
-    Ok((StatusCode::CREATED, [no_store()], Json(body)).into_response())
+    })
 }
 
 #[derive(Deserialize)]

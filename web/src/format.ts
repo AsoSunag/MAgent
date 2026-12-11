@@ -105,3 +105,26 @@ export function pretty(value: unknown): string {
   if (typeof value === "string") return value;
   return JSON.stringify(value, null, 2);
 }
+
+/**
+ * A result as text a person reads and a diff compares line by line: a
+ * string as it is; an object of strings (a release-notes draft's
+ * `markdown`) as each field under its name, its newlines kept; anything
+ * else as indented JSON.
+ */
+export function resultText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length > 0 && entries.every(([, v]) => typeof v === "string")) {
+      if (entries.length === 1) return String(entries[0]?.[1]);
+      return entries.map(([k, v]) => `${k}:\n${String(v)}`).join("\n\n");
+    }
+  }
+  return pretty(value);
+}
+
+/** A rate as a whole percentage, or a dash when nothing was reviewed. */
+export function percent(rate: number | null | undefined): string {
+  return rate === null || rate === undefined ? "–" : `${Math.round(rate * 100)}%`;
+}

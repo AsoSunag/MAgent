@@ -10,6 +10,8 @@ export interface Ctx {
   navigate: (route: Route) => void;
   /** Open the New task form, on a type if one is given. */
   newTask: (type?: string) => void;
+  /** A short note in the corner, read out by screen readers. */
+  say: (text: string) => void;
   /** Report a failed call: a lost session goes back to sign-in. */
   fail: (error: unknown) => void;
 }

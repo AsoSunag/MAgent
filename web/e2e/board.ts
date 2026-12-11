@@ -1,6 +1,7 @@
 // A real `board serve` for the browser tests: a temp database, the repo's
 // policies, and three workers owned by gautier: a person (human), their
-// copilot and an agent. The board binary must embed the UI: build `web/`
+// copilot and an agent. gautier is an admin person (`--admin`), so the
+// ladder and the Workers tab offer their changes. The board binary must embed the UI: build `web/`
 // first, then `cargo build -p magent-cli`.
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -39,7 +40,7 @@ export class Board {
     const dir = await mkdtemp(join(tmpdir(), "magent-web-"));
     const child = spawn(
       boardBinary(),
-      ["serve", "--db", join(dir, "board.sqlite"), "--policies", join(REPO, "policies"), "--addr", "127.0.0.1:0"],
+      ["serve", "--db", join(dir, "board.sqlite"), "--policies", join(REPO, "policies"), "--addr", "127.0.0.1:0", "--admin", "gautier"],
       { env: { ...process.env, RUST_LOG: "warn" }, stdio: ["ignore", "ignore", "pipe"] },
     );
     const { url, admin } = await new Promise<{ url: string; admin: string }>((done, fail) => {
@@ -74,8 +75,8 @@ export class Board {
     await rm(this.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 
-  /** Register a worker owned by gautier; its token. */
-  async register(worker: { id: string; kind: string; capabilities: string[] }): Promise<string> {
+  /** Register a worker, owned by gautier unless it says; its token. */
+  async register(worker: { id: string; kind: string; capabilities: string[]; owner?: string }): Promise<string> {
     const body = (await this.call(this.adminToken, "POST", "/workers", {
       owner: "gautier",
       ...worker,
@@ -92,6 +93,33 @@ export class Board {
       state: string;
       source: { system: string };
     }[];
+  }
+
+  /** One task, as the admin token sees it. */
+  async task(id: string): Promise<{ id: string; title: string; state: string; holder: string | null; parent: string | null }> {
+    return (await this.call(this.adminToken, "GET", `/tasks/${id}`)) as {
+      id: string;
+      title: string;
+      state: string;
+      holder: string | null;
+      parent: string | null;
+    };
+  }
+
+  /** Create a task with a worker's token; its id. */
+  async create(token: string, task: { task_type: string; title: string; inputs: unknown }): Promise<string> {
+    const body = (await this.call(token, "POST", "/tasks", { ...task, source: { system: "cli" } })) as { task: { id: string } };
+    return body.task.id;
+  }
+
+  /** Claim a task with a worker's token; the lease id. */
+  async claim(token: string, id: string): Promise<string> {
+    const body = (await this.call(token, "POST", `/tasks/${id}/claim`)) as { lease: { id: string } };
+    return body.lease.id;
+  }
+
+  async submit(token: string, lease: string, result: unknown): Promise<void> {
+    await this.call(token, "POST", `/leases/${lease}/submit`, { result });
   }
 
   async call(token: string, method: string, path: string, body?: unknown): Promise<unknown> {
