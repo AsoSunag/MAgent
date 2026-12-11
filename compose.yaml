@@ -90,6 +90,9 @@ services:
       # The Compose network never leaves this machine, so plain HTTP to
       # `board` is allowed; anywhere else, clients refuse it.
       BOARD_INSECURE: "1"
+      # Under --profile otel, the workers' spans go to Jaeger with the
+      # board's (docker/demo-entrypoint.sh); without it, tracing stays off.
+      MAGENT_OTEL_COLLECTOR: jaeger
     volumes:
       - board-data:/var/lib/magent
       # This clone's git history, read-only: the range's tags and merged PRs

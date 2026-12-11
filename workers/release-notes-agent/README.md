@@ -12,7 +12,8 @@ A `release-notes.run` is a pipeline: the board turns its result, a plan, into ch
 | `summariser` | `summarise-pr` | L4 | Reads the PR's merge message, commit subjects and diffstat from git itself, and asks the model, which has no tools, for one or two sentences. Returns `{summary, pr, title}` | `SUMMARY_MODEL`, default `claude-haiku-5-5` | package version `+` model `.` prompt hash |
 | `drafter` (default) | `release-notes.draft` | L2 | In a run, builds the notes from the summaries the claim's `dep_results` carry, in the task's `language` (French in the demo). On its own, with no deps, reads the range's history itself as in week 2. Same read-only tools either way | `RELEASE_NOTES_MODEL`, default `claude-opus-5-5` | same form |
 | `translator` | `translate` | L3 | Translates the draft from its dep's result into the task's `language`; the model has no tools. Most results apply on submit; the type's first result, then one in every `review.sample_every`, waits for a person | `TRANSLATION_MODEL`, default the drafter's | same form |
-| `classifier` | `classify-task` | L2 | Asks the model, which has no tools, which of the task's `candidates` a plan step (`title`, `description`) is, with a confidence from 0 to 1. Returns `{type, suggested, confidence, threshold, reason}`: `type` is the suggestion, or `chore` when the confidence is below the threshold or the suggestion names no candidate. Not part of a release-notes run: `create_plan` uses it from day 7 | `CLASSIFY_MODEL`, default `claude-haiku-5-5` | same form |
+| `classifier` | `classify-task` | L2 | Asks the model, which has no tools, which of the task's `candidates` a plan step (`title`, `description`) is, with a confidence from 0 to 1. Returns `{type, suggested, confidence, threshold, reason}`: `type` is the suggestion, or `chore` when the confidence is below the threshold or the suggestion names no candidate. Not part of a release-notes run: the MCP server's `create_plan` asks it about each step of a plan | `CLASSIFY_MODEL`, default `claude-haiku-5-5` | same form |
+| `plan` | `plan` | L4 | Returns a plan made with Claude, as the user confirmed it in `create_plan`, as the run's plan: one `plan.step` per step, with its deps, its description, the plan's goal and the type `classify-task` suggested. Reads none of the text | none: code | the package version |
 
 The `sign-off` (L0) is a person's: they claim it with their `human` worker record and submit `{"decision": "ship"}`; since nobody approves their own result, the admin token approves it (an admin may approve their own work).
 
@@ -84,6 +85,10 @@ node dist/main.js --repo /path/to/repo      # or run it from the repo, or set RE
 | `--once` | off | work one task (or find none) and exit |
 
 The model needs Claude credentials the Agent SDK can use: `ANTHROPIC_API_KEY`, or a signed-in Claude Code. With `MAGENT_FAKE_MODELS=1` no model is called and none is needed.
+
+## Tracing
+
+With `OTEL_EXPORTER_OTLP_ENDPOINT` set, each claim's work is an `invoke_agent release-notes-agent/<role>` span in the run's trace, below the board's claim span, and the submit carries it, so the board's submit span is its child. It holds the task's id and type, the lease, the worker's version, the model and how the work ended, never a prompt, a title or a result. Unset, nothing is recorded. See [Tracing](../../docs/tracing.md).
 
 ## What it does
 

@@ -4,7 +4,7 @@
 # release-notes run with fake models on the last two merged PRs of this
 # checkout (as quickstart-ci.sh does), then Jaeger must hold exactly one
 # trace from the board, rooted in one span, that covers every task type of
-# the run. The images must be there already. Ends with `docker compose
+# the run, with the workers' invoke_agent spans in it (day 7). The images must be there already. Ends with `docker compose
 # down -v`, which deletes the board's data and Jaeger's traces.
 set -euo pipefail
 
@@ -51,13 +51,19 @@ start_max=$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)
 query="$jaeger/api/v3/traces?query.service_name=magent-board&query.start_time_min=$start_min&query.start_time_max=$start_max&query.num_traces=20"
 traces="$(mktemp)"
 for _ in $(seq 1 30); do
-  if curl -fsS "$query" -o "$traces" 2>/dev/null && grep -q '"sign-off"' "$traces"; then break; fi
+  if curl -fsS "$query" -o "$traces" 2>/dev/null && grep -q '"sign-off"' "$traces" &&
+    grep -q '"invoke_agent release-notes-agent/translator"' "$traces"; then break; fi
   sleep 2
 done
 python3 -I - "$traces" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
-spans = [s for rs in data["result"]["resourceSpans"] for ss in rs["scopeSpans"] for s in ss["spans"]]
+def service(rs):
+    for a in rs.get("resource", {}).get("attributes", []):
+        if a["key"] == "service.name":
+            return a["value"]["stringValue"]
+spans = [dict(s, service=service(rs)) for rs in data["result"]["resourceSpans"]
+         for ss in rs["scopeSpans"] for s in ss["spans"]]
 traces = {s["traceId"] for s in spans}
 types = {a["value"]["stringValue"] for s in spans for a in s.get("attributes", [])
          if a["key"] == "magent.task.type"}
@@ -65,12 +71,26 @@ ids = {s["spanId"] for s in spans}
 roots = [s["name"] for s in spans if not s.get("parentSpanId")]
 orphans = [s["name"] for s in spans if s.get("parentSpanId") and s["parentSpanId"] not in ids]
 want = {"release-notes.run", "summarise-pr", "release-notes.draft", "translate", "sign-off"}
-print(f"otel-ci: {len(traces)} trace(s), {len(spans)} spans, roots {roots}, types {sorted(types)}")
+# The workers' spans: one invoke_agent per claim an agent worked, each the
+# child of the board's claim span, and the parent of the board's submit.
+agents = {a["value"]["stringValue"] for s in spans if s["name"].startswith("invoke_agent ")
+          for a in s.get("attributes", []) if a["key"] == "magent.task.type"}
+by_id = {s["spanId"]: s for s in spans}
+submits = [s for s in spans if s["name"] == "submit" and s["service"] == "magent-board"]
+agent_submits = [s for s in submits if by_id.get(s.get("parentSpanId"), {}).get("name", "").startswith("invoke_agent ")]
+services = sorted({s["service"] for s in spans})
+print(f"otel-ci: {len(traces)} trace(s), {len(spans)} spans from {services}, roots {roots}, types {sorted(types)}")
+print(f"otel-ci: invoke_agent spans for {sorted(agents)}; {len(agent_submits)} of {len(submits)} submits below one")
 problems = []
 if len(traces) != 1: problems.append("the run is not one trace")
 if roots != ["task.create"] or orphans: problems.append("the trace is not one tree rooted at the run's create")
 if not want <= types: problems.append(f"the trace misses {sorted(want - types)}")
+agent_types = want - {"sign-off"}   # a person signs off
+if not agent_types <= agents: problems.append(f"no invoke_agent span for {sorted(agent_types - agents)}")
+if any(by_id.get(s.get("parentSpanId"), {}).get("name") != "claim" for s in spans if s["name"].startswith("invoke_agent ")):
+    problems.append("an invoke_agent span is not the child of a claim")
+if not agent_submits: problems.append("no submit is the child of a worker's span")
 if problems:
     sys.exit("otel-ci: " + "; ".join(problems))
-print("otel-ci: the run is one trace in Jaeger")
+print("otel-ci: the run is one trace in Jaeger, the workers' spans included")
 PY

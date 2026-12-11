@@ -784,6 +784,8 @@ async fn policies_route_lists_intake_and_inputs() {
         [
             "chore",
             "classify-task",
+            "plan",
+            "plan.step",
             "release-notes.draft",
             "release-notes.run",
             "sign-off",
@@ -791,7 +793,7 @@ async fn policies_route_lists_intake_and_inputs() {
             "translate"
         ]
     );
-    let run = &body[3];
+    let run = &body[5];
     assert_eq!(run["autonomy"], "L4");
     assert_eq!(
         run["intake"],

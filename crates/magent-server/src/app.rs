@@ -208,6 +208,10 @@ pub struct App {
     /// The tracer of `board serve`, when `OTEL_EXPORTER_OTLP_ENDPOINT` is
     /// set (week 6, design decision 14); `None`, tracing is off.
     pub(crate) tracer: Option<SdkTracer>,
+    /// Held while a span may start a run's trace, so a run gets one
+    /// ([`crate::trace`]): a create that starts a run holds it from before
+    /// its commit until its context is kept.
+    pub(crate) trace_roots: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for App {
@@ -360,6 +364,7 @@ impl App {
             tls_root: None,
             presence: Arc::new(Presence::default()),
             tracer: None,
+            trace_roots: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -507,11 +512,20 @@ impl App {
         if self.tracer.is_none() {
             return Ok((self.handle_untraced(principal, command).await?, None));
         }
+        // A create that starts a run keeps its trace before any other
+        // command on the run can: once it commits, a worker may claim the
+        // task, and that claim's span must not start a second trace.
+        let root = match &command {
+            Command::Create(new) if new.parent.is_none() => {
+                Some(self.trace_roots.clone().lock_owned().await)
+            }
+            _ => None,
+        };
         let start = SystemTime::now();
         let actor = principal.actor.clone();
         let outcome = self.handle_untraced(principal, command.clone()).await?;
         let trace = self
-            .trace_command(&command, &outcome, &actor, start, incoming)
+            .trace_command(&command, &outcome, &actor, start, incoming, root)
             .await;
         Ok((outcome, trace))
     }

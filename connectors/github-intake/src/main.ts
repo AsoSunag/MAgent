@@ -6,6 +6,7 @@ import { BoardClient } from "./board.js";
 import { ConfigError, USAGE, loadConfig, loadGitHubConfig } from "./config.js";
 import { GitHubRepo, missingPermissions } from "./github.js";
 import { Intake } from "./intake.js";
+import { Tracing } from "./otel.js";
 import { FileCursor, Poller } from "./poller.js";
 import { Serial } from "./serial.js";
 import { FileDeliveries, WEBHOOK_PATH, Webhook, listen } from "./webhook.js";
@@ -39,7 +40,11 @@ async function main(): Promise<number> {
   });
   const botLogin = config.botLogin ?? (await github.botLogin());
   const board = new BoardClient({ url: config.boardUrl, token: config.boardToken });
-  const intake = new Intake({ board, repo: config.repo, botLogin, log });
+  // Each run the intake starts is one trace, from the issue on, when
+  // OTEL_EXPORTER_OTLP_ENDPOINT is set (week 6, design decision 14).
+  const tracing = Tracing.fromEnv(process.env, "magent-github-intake");
+  if (tracing.on) log("exporting traces over OTLP");
+  const intake = new Intake({ board, repo: config.repo, botLogin, log, tracing });
   const poller = new Poller(github, intake, new FileCursor(config.statePath));
   const writeBack = new WriteBack({
     board,
@@ -108,6 +113,7 @@ async function main(): Promise<number> {
   const loops = [poller.run(config.pollSeconds * 1000, stop.signal, log, serial)];
   if (writeBackOn) loops.push(every(config.writeBackSeconds * 1000, stop.signal, syncNow));
   await Promise.all(loops);
+  await tracing.shutdown();
   return 0;
 }
 

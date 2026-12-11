@@ -155,6 +155,7 @@ describe("no approval through the copilot", () => {
       release_task: [false, true],
       create_task_type: [false, false],
       set_rung: [false, true],
+      create_plan: [false, false],
     });
     for (const tool of tools) expect(tool.annotations?.openWorldHint, tool.name).toBe(false);
   });

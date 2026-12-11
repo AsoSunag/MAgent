@@ -6,7 +6,7 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22.15"
   },
   "bin": {
     "release-notes-agent": "dist/main.js"
@@ -21,6 +21,10 @@
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.337",
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/exporter-trace-otlp-proto": "0.302.0",
+    "@opentelemetry/resources": "3.1.2",
+    "@opentelemetry/sdk-trace": "3.1.2",
     "zod": "4.6.7"
   },
   "devDependencies": {

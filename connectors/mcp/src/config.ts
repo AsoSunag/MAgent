@@ -52,6 +52,9 @@ Environment:
   NODE_EXTRA_CA_CERTS  the board's certificate authority, as board worker join pinned it
   MAGENT_CLAIM_DIR  where a claim leaves .magent/claim.json for board transcript
                hook, over stdio (default: the directory Claude starts the server in)
+  OTEL_EXPORTER_OTLP_ENDPOINT  an OTLP collector, such as http://127.0.0.1:4318: tools
+               that create, claim, submit or release a task are spans in the
+               run's trace (off when unset)
 
 Options:
   --http                serve Streamable HTTP instead of stdio

@@ -3,6 +3,7 @@
 
 import type { z } from "zod";
 
+import { TRACEPARENT } from "./otel.js";
 import { CommandBody, type DepResult, ErrorBody, Lease, Task } from "./schemas.js";
 
 /** A refusal or failure the board answered with its error body. */
@@ -41,6 +42,8 @@ export interface Claim {
   leaseMs: number;
   /** What the task's deps produced, in the task's dep order. */
   depResults: DepResult[];
+  /** The claim's `traceparent`, when the board traces (design decision 14). */
+  traceparent?: string;
 }
 
 export interface BoardClientOptions {
@@ -90,10 +93,14 @@ export class BoardClient {
     return this.required(await this.command("POST", `/leases/${encodeURIComponent(lease)}/release`));
   }
 
-  /** Submit the result, checked by the board against the type's output_schema. */
-  async submit(lease: string, result: unknown): Promise<CommandBody> {
+  /**
+   * Submit the result, checked by the board against the type's
+   * output_schema. `traceparent`, the worker's span, makes the board's
+   * submit span its child.
+   */
+  async submit(lease: string, result: unknown, traceparent?: string): Promise<CommandBody> {
     return this.required(
-      await this.command("POST", `/leases/${encodeURIComponent(lease)}/submit`, { result }),
+      await this.command("POST", `/leases/${encodeURIComponent(lease)}/submit`, { result }, traceparent),
     );
   }
 
@@ -110,8 +117,13 @@ export class BoardClient {
   }
 
   /** A command route: its answer, or `null` for 204 No Content. */
-  private async command(method: string, path: string, body?: unknown): Promise<CommandBody | null> {
-    return this.request(method, path, body, CommandBody);
+  private async command(
+    method: string,
+    path: string,
+    body?: unknown,
+    traceparent?: string,
+  ): Promise<CommandBody | null> {
+    return this.request(method, path, body, CommandBody, traceparent);
   }
 
   private async request<S extends z.ZodType>(
@@ -119,8 +131,10 @@ export class BoardClient {
     path: string,
     body: unknown,
     schema: S,
+    traceparent?: string,
   ): Promise<z.infer<S> | null> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
+    if (traceparent !== undefined) headers[TRACEPARENT] = traceparent;
     const init: RequestInit = { method, headers };
     if (body !== undefined) {
       headers["content-type"] = "application/json";
@@ -158,5 +172,11 @@ function claimOf(body: CommandBody): Claim {
   const claimed = body.events.find((e) => e.kind.type === "task_claimed");
   const from = claimed === undefined ? Date.now() : Date.parse(claimed.at);
   const leaseMs = Math.max(0, Date.parse(lease.expires_at) - from);
-  return { task, lease, leaseMs, depResults: body.dep_results };
+  return {
+    task,
+    lease,
+    leaseMs,
+    depResults: body.dep_results,
+    ...(body.trace === undefined ? {} : { traceparent: body.trace.traceparent }),
+  };
 }

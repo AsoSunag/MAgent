@@ -5,6 +5,7 @@
 
 import { z } from "zod";
 
+import { TRACEPARENT } from "./otel.js";
 import { CommandBody, ErrorBody, Event, PolicyInfo, Task } from "./schemas.js";
 import { turnFetch } from "./turn.js";
 
@@ -82,9 +83,12 @@ export class BoardClient {
     return this.request("GET", `/tasks/${encodeURIComponent(id)}/events`, undefined, z.array(Event));
   }
 
-  /** Create a task. A repeated idempotency key answers with the existing task. */
-  async create(task: NewTask): Promise<CommandBody> {
-    return this.request("POST", "/tasks", task, CommandBody);
+  /**
+   * Create a task. A repeated idempotency key answers with the existing task.
+   * `traceparent`, the intake's span, is the trace the new run continues.
+   */
+  async create(task: NewTask, traceparent?: string): Promise<CommandBody> {
+    return this.request("POST", "/tasks", task, CommandBody, traceparent);
   }
 
   async update(id: string, expectedVersion: number, patch: TaskPatch): Promise<CommandBody> {
@@ -118,8 +122,10 @@ export class BoardClient {
     path: string,
     body: unknown,
     schema: S,
+    traceparent?: string,
   ): Promise<z.infer<S>> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
+    if (traceparent !== undefined) headers[TRACEPARENT] = traceparent;
     const init: RequestInit = { method, headers };
     if (body !== undefined) {
       headers["content-type"] = "application/json";

@@ -27,6 +27,7 @@ const WRITE_TOOLS = [
   "cancel_task",
   "claim_task",
   "comment",
+  "create_plan",
   "create_task",
   "create_task_type",
   "release_task",

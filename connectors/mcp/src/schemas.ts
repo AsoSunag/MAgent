@@ -67,6 +67,10 @@ export const PolicyInfo = z.looseObject({
   input_schema: z.unknown(),
   /** Since week 6: the policy stream's revision, for `set_rung`'s expected_revision. */
   revision: z.number().int().optional(),
+  /** Since week 6: what the type is for, when its policy says. */
+  description: z.string().optional(),
+  /** Since week 6: whether the caller may create a task of the type. */
+  can_create: z.boolean().optional(),
 });
 export type PolicyInfo = z.infer<typeof PolicyInfo>;
 
@@ -140,6 +144,8 @@ export const CommandBody = z.looseObject({
   upload: UploadToken.optional(),
   dep_results: z.array(DepResult).default([]),
   cascade: z.array(Event).default([]),
+  /** After a claim, when the board traces: the run's trace and the claim's `traceparent` (week 6). */
+  trace: z.looseObject({ trace_id: z.string(), traceparent: z.string() }).optional(),
 });
 export type CommandBody = z.infer<typeof CommandBody>;
 

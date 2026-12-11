@@ -38,6 +38,16 @@ case "$(printf '%s' "$MAGENT_FAKE_MODELS" | tr '[:upper:]' '[:lower:]')" in
   *) say "real models with the ANTHROPIC_API_KEY from .env: this run costs money" ;;
 esac
 
+# Tracing, as on the board (docker/board-entrypoint.sh): under Compose's
+# --profile otel, MAGENT_OTEL_COLLECTOR names Jaeger, and the workers' spans
+# join each run's trace there. Without the profile the name does not
+# resolve, and tracing stays off.
+if [ -z "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ] && [ -n "${MAGENT_OTEL_COLLECTOR:-}" ] &&
+  getent hosts "$MAGENT_OTEL_COLLECTOR" >/dev/null 2>&1; then
+  export OTEL_EXPORTER_OTLP_ENDPOINT="http://$MAGENT_OTEL_COLLECTOR:4318"
+  say "tracing to $OTEL_EXPORTER_OTLP_ENDPOINT"
+fi
+
 exec /magent/scripts/demo.sh \
   --board-url "${BOARD_URL:-http://board:7700}" \
   --db /var/lib/magent/board.sqlite \

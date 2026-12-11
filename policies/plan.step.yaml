@@ -1,0 +1,28 @@
+# One step of a plan made with Claude (week 6, design decision 15): a chore
+# that a `plan` run creates. Like a chore, a person does it, by hand or
+# through their copilot, and every result waits for another person (L0).
+# It is its own type, not `chore`, because a board started before week 6
+# keeps chore's policy as its log recorded it, where only people create
+# one; and so its approval rate on the ladder shows how plan steps go.
+type: plan.step
+autonomy: L0
+create:
+  kinds: [pipeline]          # only a plan run creates one
+claim:
+  kinds: [human]             # a person claims through a human or copilot worker record
+approve:
+  kinds: [human]
+lease_seconds: 600
+input_schema:
+  type: object
+  properties:
+    description: { type: string }       # what to do; untrusted: whoever wrote the plan wrote it
+    goal: { type: string }              # the plan's goal
+    suggested_type: { type: string }    # what classify-task answered, after its threshold
+    confidence: { type: number, minimum: 0, maximum: 1 }
+    classify_task: { type: string }     # the classify-task that answered
+output_schema:
+  type: object
+  required: [summary]
+  properties:
+    summary: { type: string, minLength: 1 }   # what was done, and where

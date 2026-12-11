@@ -6,6 +6,7 @@
 import { CLASSIFY_TYPE, type Classifier, decide, DEFAULT_THRESHOLD } from "./classifier.js";
 import type { Drafter, PrSummary } from "./drafter.js";
 import { mergedPrs, type MergedPr } from "./git.js";
+import { PLAN_TYPE, PlanInputs, planSteps } from "./plan.js";
 import { planFor, RUN_TYPE, RunInputs } from "./planner.js";
 import {
   ClassifyInputs,
@@ -40,7 +41,7 @@ export interface Role {
   perform(job: Job): Promise<unknown>;
 }
 
-export const ROLE_NAMES = ["planner", "summariser", "drafter", "translator", "classifier"] as const;
+export const ROLE_NAMES = ["planner", "summariser", "drafter", "translator", "classifier", "plan"] as const;
 export type RoleName = (typeof ROLE_NAMES)[number];
 
 /** T3.1: plans a release-notes.run from the PRs merged in its range. Code, so L4. */
@@ -55,6 +56,18 @@ export function plannerRole(
     async perform({ task, signal }) {
       const inputs = RunInputs.parse(task.inputs);
       return planFor(inputs, await listMerged(repo, inputs.range, signal));
+    },
+  };
+}
+
+/** Week 6: a plan made with Claude, as a run of plan.step tasks. Code, so L4. */
+export function planRole(version: string = VERSION): Role {
+  return {
+    taskType: PLAN_TYPE,
+    version,
+    perform({ task }) {
+      // Parsed inside the promise, so bad inputs fail the work, not the call.
+      return Promise.resolve().then(() => planSteps(PlanInputs.parse(task.inputs)));
     },
   };
 }

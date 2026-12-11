@@ -4,10 +4,12 @@
 // someone works it, and the write-back keeps one status comment and a
 // magent:<state> label on the issue.
 
+import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { BoardClient } from "../src/board.js";
 import { Intake } from "../src/intake.js";
+import { parseTraceparent, Tracing } from "../src/otel.js";
 import { MemoryCursor, Poller } from "../src/poller.js";
 import { WriteBack } from "../src/writeback.js";
 import { Board } from "./board.js";
@@ -673,3 +675,38 @@ function newWriteBack(selfLogin: string, linkBase: string | null = PUBLIC): Writ
     selfLogin,
   });
 }
+
+describe("an_intake_create_roots_its_runs_trace", () => {
+  it("sends its span as the create's traceparent, with no issue text in the span", async () => {
+    const exporter = new InMemorySpanExporter();
+    const tracing = Tracing.with(new SimpleSpanProcessor({ exporter }), "test-intake");
+    const sent: (string | null)[] = [];
+    const fetch: typeof globalThis.fetch = (input, init) => {
+      if (init?.method === "POST") sent.push(new Headers(init.headers).get("traceparent"));
+      return globalThis.fetch(input, init);
+    };
+    const intake = new Intake({
+      board: new BoardClient({ url: board.url, token: board.connectorToken, fetch }),
+      repo: github.repo,
+      botLogin: BOT,
+      tracing,
+    });
+    const traced = new Poller(github, intake, new MemoryCursor());
+    github.open({ title: "Release notes SECRET-TITLE", body: `${FORM_BODY}\nSECRET-BODY`, labels: [LABEL] });
+    await traced.pollOnce();
+
+    const [span] = exporter.getFinishedSpans();
+    const [task] = await intakeTasks();
+    expect(span?.name).toBe("intake.issue");
+    expect(span?.parentSpanContext).toBeUndefined();
+    expect(span?.attributes).toMatchObject({
+      "magent.task.type": RUN,
+      "magent.task.id": task?.id,
+      "magent.outcome": "created",
+    });
+    expect(sent).toHaveLength(1);
+    expect(parseTraceparent(sent[0] ?? undefined)?.spanId).toBe(span?.spanContext().spanId);
+    expect(JSON.stringify([span?.attributes, span?.status])).not.toContain("SECRET");
+    await tracing.shutdown();
+  });
+});

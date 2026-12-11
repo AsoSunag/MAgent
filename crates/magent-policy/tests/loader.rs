@@ -26,6 +26,8 @@ fn repo_policies_load() {
         [
             "chore",
             "classify-task",
+            "plan",
+            "plan.step",
             "release-notes.draft",
             "release-notes.run",
             "sign-off",

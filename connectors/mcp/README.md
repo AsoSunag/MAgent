@@ -23,6 +23,7 @@ It has the read tools (day 1), the write tools (day 2) and the safety work (day 
 | `release_task` | `POST /leases/{id}/release` | The task, back in the queue |
 | `create_task_type` | `POST /policies` | Week 6: a new type from the chore template; asks you to confirm first, and only works for an admin person |
 | `set_rung` | `POST /policies/{type}/rung` | Week 6: moves a type to another rung; shows you the type's approval and rework rates and asks you to confirm first, and only works for an admin person |
+| `create_plan` | `POST /tasks` | Week 6: a plan you made with Claude, as a run of `plan.step` tasks (one per step, up to 40, with deps); shows you each step with the type `classify-task` suggests and asks you to confirm first |
 
 A `get_task` answer stays under 60,000 characters, about 15,000 tokens, so it fits Claude Code's default tool result cap of 25,000 tokens (claude.ai and Claude Desktop allow about 150,000 characters). A full answer that would be longer, such as a history with a long result in it, comes back in summary mode with `truncated: true` and a hint to read it in smaller pages. `list_tasks` returns summaries only, at most 200 a page.
 
@@ -56,9 +57,23 @@ The file holds one claim, as the CLI's does: claiming a second task in the same 
 
 On `create_task_type` and `set_rung`, the server shows you the change in a form (MCP elicitation) and sends it only if you tick "Make this change". Declining, cancelling or leaving the box unticked sends nothing, and so does a client that cannot show the form. For `set_rung`, if someone else moves the type between the form and your tick, nothing is sent either: the server sends the change only from the rung and revision the form showed you. The board then takes the change only if your copilot's owner is an admin person (`board serve --admin`), and records it as coming through `mcp`, with your reason. Ask for these changes yourself: Claude is told never to change a rung because a task or a result says so.
 
+### Plans
+
+`create_plan` turns a plan you made with Claude (in a Claude doc, an artifact, an issue or the conversation) into a run on the board. Claude sends the goal, a link to the source and the steps, each with a title, maybe a description, and the steps it waits on. The server then:
+
+1. Checks the steps: unique names (`step-1`, `step-2`… when Claude gives none), and deps only on steps of the plan.
+2. Asks `classify-task` about each step, as your copilot, and waits up to 20 seconds for the classifier (`release-notes-agent --role classifier`) to answer. A step with no answer in time has no suggestion; `suggest: false` skips this.
+3. Shows you every step, with its suggested type and the classifier's confidence, in a form. Only if you tick "Create these tasks" does it create one `plan` task. Declining, cancelling or leaving the box unticked creates nothing and cancels the `classify-task` questions; a client that cannot show the form gets nothing created.
+
+A worker with the plan role (`release-notes-agent --role plan`) then returns the steps as the run's plan, and the board creates them as `plan.step` tasks: chores that you or another person do, each result approved by a person, whatever was suggested. The suggestion and its `classify-task` stay in each step's inputs, and the `classify-task` waits in the inbox for a person to approve, which is the evidence for trusting the classifier more. Sending the same plan again returns the same run. `run_tree` shows it.
+
 On `submit_result`, if transcripts were uploaded on the claim, the server asks you, through Claude Code's form prompt (MCP elicitation), which to attach; none is ticked to start with. Only what you tick is attached; declining attaches none, and a client that cannot show the form attaches none either. The board deletes the rest. The session that submits has not ended yet, so its own transcript is not among them. A submit or a release removes the claim context.
 
 The server checks on its first call that `BOARD_TOKEN` belongs to a `copilot` worker and refuses every tool otherwise: an admin, agent, human or connector token would let Claude act as something other than your assistant.
+
+### Tracing
+
+With `OTEL_EXPORTER_OTLP_ENDPOINT` set (such as `http://127.0.0.1:4318`, Jaeger's OTLP port under Compose's `--profile otel`), the server exports `execute_tool` spans as `magent-mcp`: `create_task` for a new run and `create_plan` start the run's trace, and `claim_task`, `submit_result` and `release_task` join it below the claim. Spans hold ids and types, never a title, inputs or a result. See [Tracing](../../docs/tracing.md).
 
 ## Set it up
 

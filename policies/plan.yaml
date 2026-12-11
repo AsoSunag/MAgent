@@ -1,0 +1,59 @@
+# A plan made with Claude, as a run (week 6, design decision 15). The MCP
+# server's create_plan shows the user the plan's steps, each with the type
+# classify-task suggests, and creates this task only once they confirm.
+# The planner (release-notes-agent --role plan) is code: it returns the
+# steps as the plan, so the type runs at L4 like release-notes.run, and the
+# board checks the plan against `spawn` and creates every child in one
+# transaction, keyed <run id>:<step>. Spawn allows only plan.step, a chore
+# that a run may create, so every step waits for a person whatever was
+# suggested.
+type: plan
+autonomy: L4
+create:
+  kinds: [human]             # a person, through their copilot
+claim:
+  kinds: [agent]
+lease_seconds: 120
+spawn:
+  types: [plan.step]
+  max_children: 40
+  max_depth: 1              # children only: a step spawns nothing
+input_schema:
+  type: object
+  required: [goal, steps]
+  additionalProperties: false
+  properties:
+    goal: { type: string, minLength: 1, maxLength: 500 }
+    source: { type: string, maxLength: 2000 }   # a link to where the plan was made
+    steps:
+      type: array
+      minItems: 1
+      maxItems: 40
+      items:
+        type: object
+        required: [step, title]
+        additionalProperties: false
+        properties:
+          step: { type: string, pattern: '^[A-Za-z0-9._-]{1,64}$' }
+          title: { type: string, minLength: 1, maxLength: 200 }
+          description: { type: string }          # untrusted: whoever wrote the plan wrote it
+          deps: { type: array, items: { type: string } }
+          suggested_type: { type: string }       # what classify-task answered, after its threshold
+          confidence: { type: number, minimum: 0, maximum: 1 }
+          classify_task: { type: string }        # the classify-task that answered
+output_schema:              # the plan, checked on submit
+  type: object
+  required: [children]
+  properties:
+    children:
+      type: array
+      items:
+        type: object
+        required: [step, type, title]
+        additionalProperties: false
+        properties:
+          step: { type: string, pattern: '^[A-Za-z0-9._-]{1,64}$' }
+          type: { type: string }
+          title: { type: string, minLength: 1 }
+          inputs: { type: object }
+          deps: { type: array, items: { type: string } }

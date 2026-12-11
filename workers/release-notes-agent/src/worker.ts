@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 import { BoardError, type BoardClient, type Claim } from "./client.js";
 import type { Drafter } from "./drafter.js";
+import { attr, invokeAgent, type OpenSpan, Tracing } from "./otel.js";
 import { drafterRole, DRAFT_TYPE, type Role } from "./roles.js";
 import type { TaskState } from "./schemas.js";
 
@@ -32,6 +33,12 @@ export type Outcome =
 export type WorkerOptions = {
   client: BoardClient;
   log?: (line: string) => void;
+  /** This process's spans (design decision 14); off when left out. */
+  tracing?: Tracing;
+  /** The agent's name in its spans; `release-notes-agent` when left out. */
+  agent?: string;
+  /** The model the role asks, for its spans; none for code. */
+  model?: string;
 } & ({ role: Role } | { drafter: Drafter });
 
 function roleOf(options: WorkerOptions): Role {
@@ -52,6 +59,38 @@ export async function workOne(
   const { task, lease } = claim;
   log(`claimed ${task.id} (lease ${lease.id}, ${claim.leaseMs} ms)`);
 
+  // The agent's work on the claim is one span below the board's claim
+  // span; the submit carries it, so the board's submit span is its child.
+  const span = invokeAgent(options.tracing ?? Tracing.off, options.agent ?? "release-notes-agent", {
+    parent: claim.traceparent,
+    model: options.model,
+    attributes: {
+      [attr.TASK_ID]: task.id,
+      [attr.TASK_TYPE]: task.task_type,
+      [attr.LEASE_ID]: lease.id,
+      [attr.WORKER_VERSION]: role.version,
+    },
+  });
+  const outcome = await workClaim(client, role, claim, span, stop, log);
+  span.end(
+    outcome.kind,
+    outcome.kind === "failed"
+      ? { ...(outcome.error instanceof BoardError ? { rule: outcome.error.rule } : {}) }
+      : undefined,
+  );
+  return outcome;
+}
+
+async function workClaim(
+  client: BoardClient,
+  role: Role,
+  claim: Claim,
+  span: OpenSpan,
+  stop: AbortSignal,
+  log: (line: string) => void,
+): Promise<Outcome> {
+  const { task, lease } = claim;
+
   const keeper = new LeaseKeeper(client, claim, log);
   await keeper.beat(); // the first heartbeat starts the task
   const lostAtStart = keeper.lostReason();
@@ -69,7 +108,7 @@ export async function workOne(
     if (lostBeforeSubmit !== undefined) {
       return { kind: "lost", taskId: task.id, reason: lostBeforeSubmit };
     }
-    const submitted = await client.submit(lease.id, result);
+    const submitted = await client.submit(lease.id, result, span.traceparent);
     const state = submitted.task?.state ?? "awaiting_approval";
     log(`submitted ${task.id}: ${state}`);
     return { kind: "submitted", taskId: task.id, state };

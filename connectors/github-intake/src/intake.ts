@@ -7,6 +7,7 @@
 // times.
 
 import { BoardError, type BoardClient } from "./board.js";
+import { attr, Tracing } from "./otel.js";
 import type { Issue } from "./github.js";
 import {
   SOURCE_SYSTEM,
@@ -37,6 +38,11 @@ export interface IntakeOptions {
   /** The App's own account, whose issues are skipped; null with a token. */
   botLogin: string | null;
   log?: (line: string) => void;
+  /**
+   * The intake's spans (week 6, design decision 14): a create is the root
+   * of its run's trace, and the board's create continues it. Off when left out.
+   */
+  tracing?: Tracing;
 }
 
 /** Tasks a create or update may sit in; the board refuses an update elsewhere. */
@@ -64,6 +70,7 @@ export class Intake {
   private readonly repo: string;
   private readonly botLogin: string | null;
   private readonly log: (line: string) => void;
+  private readonly tracing: Tracing;
   private labels = new Map<string, PolicyInfo>();
   /** Every task on the board, by id, as of the last refresh and the intake's own commands. */
   private tasks = new Map<string, Task>();
@@ -75,6 +82,7 @@ export class Intake {
     this.repo = options.repo;
     this.botLogin = options.botLogin;
     this.log = options.log ?? (() => undefined);
+    this.tracing = options.tracing ?? Tracing.off;
   }
 
   /** Read the label mapping and the board's tasks; once per poll. */
@@ -143,19 +151,34 @@ export class Intake {
       return this.edit(issue, live, want.title, want.inputs);
     }
 
-    const created = await this.board.create({
-      task_type: want.policy.task_type,
-      title: want.title,
-      inputs: want.inputs,
-      source: {
-        system: SOURCE_SYSTEM,
-        external_id: externalId(this.repo, issue.number),
-        url: issue.url,
-      },
-      idempotency_key: idempotencyKey(this.repo, issue.number, earlier.length),
+    const span = this.tracing.start("intake.issue", {
+      attributes: { [attr.TASK_TYPE]: want.policy.task_type, [attr.ISSUE]: issue.number },
     });
+    let created;
+    try {
+      created = await this.board.create(
+        {
+          task_type: want.policy.task_type,
+          title: want.title,
+          inputs: want.inputs,
+          source: {
+            system: SOURCE_SYSTEM,
+            external_id: externalId(this.repo, issue.number),
+            url: issue.url,
+          },
+          idempotency_key: idempotencyKey(this.repo, issue.number, earlier.length),
+        },
+        span.traceparent,
+      );
+    } catch (error) {
+      span.end("refused", error instanceof BoardError ? { rule: error.rule } : {});
+      throw error;
+    }
     const task = this.remember(created.task);
-    return { kind: "created", task: task.id, existing: created.events.length === 0 };
+    const existing = created.events.length === 0;
+    span.set({ [attr.TASK_ID]: task.id });
+    span.end(existing ? "existing" : "created");
+    return { kind: "created", task: task.id, existing };
   }
 
   /** The issue was edited: update the task while it waits, or note it once. */

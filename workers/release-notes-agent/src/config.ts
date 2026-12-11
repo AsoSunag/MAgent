@@ -36,6 +36,7 @@ Stop it with Ctrl-C: a task in hand is released. Roles:
   translator  translate: the draft in one language, with Claude
   classifier  classify-task: the type a plan step should be, with Claude; a chore
               when it is unsure
+  plan        plan: returns a plan made with Claude as its steps (no model)
 
 Run each role as its own registered worker, with its own token.
 
@@ -54,9 +55,11 @@ Environment:
                        chore (default ${DEFAULT_THRESHOLD})
   RELEASE_NOTES_REPO   the git repository to read (default: the current directory)
   MAGENT_FAKE_MODELS   1: answer with fakes instead of Claude, as version <version>+fake
+  OTEL_EXPORTER_OTLP_ENDPOINT  an OTLP collector, such as http://127.0.0.1:4318: each
+                       claim's work is a span in its run's trace (off when unset)
 
 Options:
-  --role ROLE   drafter, planner, summariser, translator or classifier (default drafter)
+  --role ROLE   drafter, planner, summariser, translator, classifier or plan (default drafter)
   --once        work one task (or find none) and exit
   --insecure    same as BOARD_INSECURE=1
   --poll-ms N   wait N ms between claims when nothing is queued (default 5000)
@@ -142,6 +145,7 @@ function modelFor(role: RoleName, env: Record<string, string | undefined>): stri
   const drafter = env.RELEASE_NOTES_MODEL?.trim() || DEFAULT_MODEL;
   switch (role) {
     case "planner":
+    case "plan":
       return undefined;
     case "drafter":
       return drafter;
