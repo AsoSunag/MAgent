@@ -12,6 +12,10 @@
 //!   left out: whoever is on the board's machine is past the network, and a
 //!   misconfigured local worker must not lock out the others.
 //!
+//! An IPv6 client is counted by its /64, the smallest network a host is
+//! usually given, so it cannot reset its window by moving to another
+//! address in its own network.
+//!
 //! The address is the TCP peer's, unless the peer is a proxy named with
 //! `board serve --trusted-proxy`: then it is the last address in the
 //! proxy's `X-Forwarded-For`, which the proxy must overwrite rather than
@@ -102,6 +106,15 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The key a limiter counts `ip` under: an IPv4 address as itself, an
+/// IPv6 address by its /64.
+fn bucket(ip: IpAddr) -> IpAddr {
+    match canonical(ip) {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+        v4 => v4,
+    }
+}
+
 /// Who sent a request, for the limits: the client's address as far as the
 /// board can tell, or `None` for a request with no peer address (one handed
 /// to the router in-process, as the tests do).
@@ -161,6 +174,7 @@ impl Limiter {
     /// Count one try from `ip` at `now`, if the window has room. Returns
     /// how long to wait, in whole seconds, if it has not.
     pub fn try_hit(&self, ip: IpAddr, now: OffsetDateTime) -> Result<(), u64> {
+        let ip = bucket(ip);
         let mut hits = self.hits.lock().unwrap_or_else(PoisonError::into_inner);
         let wait = Self::wait(&mut hits, self.max, ip, now);
         if wait.is_none() {
@@ -172,12 +186,14 @@ impl Limiter {
 
     /// How long `ip` must wait, in whole seconds, if its window is full.
     pub fn blocked(&self, ip: IpAddr, now: OffsetDateTime) -> Option<u64> {
+        let ip = bucket(ip);
         let mut hits = self.hits.lock().unwrap_or_else(PoisonError::into_inner);
         Self::wait(&mut hits, self.max, ip, now)
     }
 
     /// Count one failure from `ip` at `now`, full window or not.
     pub fn record(&self, ip: IpAddr, now: OffsetDateTime) {
+        let ip = bucket(ip);
         let mut hits = self.hits.lock().unwrap_or_else(PoisonError::into_inner);
         Self::make_room(&mut hits, ip, now);
         let entry = hits.entry(ip).or_default();
@@ -295,5 +311,21 @@ mod tests {
         // Only the newest three are kept: 2, 3 and 4.
         assert_eq!(limiter.blocked(ip, at(5)), Some(57));
         assert_eq!(limiter.blocked(ip, at(62)), None);
+    }
+
+    #[test]
+    fn an_ipv6_network_shares_one_window() {
+        let limiter = Limiter::new(2);
+        let one: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let same_net: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let next_net: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(limiter.try_hit(one, at(0)), Ok(()));
+        assert_eq!(limiter.try_hit(same_net, at(1)), Ok(()));
+        assert_eq!(limiter.try_hit(same_net, at(2)), Err(58));
+        assert_eq!(limiter.blocked(one, at(2)), Some(58));
+        assert_eq!(limiter.try_hit(next_net, at(2)), Ok(()));
+        // An IPv4 client is still counted by its own address.
+        limiter.record("192.0.2.1".parse().unwrap(), at(3));
+        assert_eq!(limiter.blocked("192.0.2.2".parse().unwrap(), at(3)), None);
     }
 }
