@@ -2,6 +2,8 @@
 // `invoke_agent` span below the board's claim span, its submit carries that
 // span's `traceparent`, and no span holds the task's content.
 
+import { readFileSync } from "node:fs";
+
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
 import { describe, expect, it } from "vitest";
 
@@ -148,5 +150,14 @@ describe("traceparent", () => {
   it("is off unless an OTLP endpoint is set", () => {
     expect(Tracing.fromEnv({}, "x").on).toBe(false);
     expect(Tracing.fromEnv({ OTEL_EXPORTER_OTLP_ENDPOINT: " " }, "x").on).toBe(false);
+  });
+});
+
+describe("otel.ts", () => {
+  it("is the same file in the worker, the MCP server and the GitHub intake", () => {
+    const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+    const mine = read("../src/otel.ts");
+    expect(read("../../../connectors/mcp/src/otel.ts")).toBe(mine);
+    expect(read("../../../connectors/github-intake/src/otel.ts")).toBe(mine);
   });
 });

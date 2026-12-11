@@ -75,6 +75,8 @@ Environment:
   WEBHOOK_HOST                 the address to listen on (default ${DEFAULT_WEBHOOK_HOST})
   WEBHOOK_SECRET               the webhook's secret (or WEBHOOK_SECRET_FILE); required with a port
   WEBHOOK_DELIVERIES           the delivery ids' file (default ${DEFAULT_DELIVERIES})
+  OTEL_EXPORTER_OTLP_ENDPOINT  an OTLP collector, such as http://127.0.0.1:4318: each run the
+                               intake creates is one trace, rooted in its span (off when unset)
 
 Options:
   --check                 sign in to GitHub, print the account and what it may do,

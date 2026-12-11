@@ -52,6 +52,8 @@ export const attr = {
   RULE: "magent.rule",
   /** How many steps or children a plan holds. */
   STEPS: "magent.plan.steps",
+  /** The GitHub issue an intake span is about: its number, never its text. */
+  ISSUE: "magent.github.issue",
 } as const;
 
 export const INVOKE_AGENT = "invoke_agent";
