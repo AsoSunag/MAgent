@@ -1543,6 +1543,9 @@ struct SessionBody {
     /// page offers type, rung and worker changes only then. The board
     /// checks again on each one.
     admin: bool,
+    /// The trace viewer the task page links a run's trace to
+    /// (`board serve --trace-ui`), or `null` for no link.
+    trace_ui: Option<String>,
     csrf_token: String,
     #[serde(with = "time::serde::rfc3339")]
     expires_at: OffsetDateTime,
@@ -1628,6 +1631,7 @@ async fn sign_in(
     );
     let body = SessionBody {
         admin: state.app.is_admin_person(&signed_in.worker.owner),
+        trace_ui: state.app.trace_ui().map(str::to_owned),
         worker: signed_in.worker,
         csrf_token: signed_in.csrf,
         expires_at: signed_in.expires_at,
@@ -1670,6 +1674,7 @@ async fn show_session(
     let (_, session) = session_of(&state, &parts).await?;
     let body = SessionBody {
         admin: state.app.is_admin_person(&session.worker.owner),
+        trace_ui: state.app.trace_ui().map(str::to_owned),
         worker: session.worker,
         csrf_token: session.csrf,
         expires_at: session.expires_at,

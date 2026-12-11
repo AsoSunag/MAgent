@@ -9,7 +9,7 @@ Windows PowerShell 5.1:
 ```powershell
 git clone https://github.com/AsoSunag/MAgent.git
 cd MAgent
-docker compose up -d --wait          # the board, with its database in a volume
+docker compose up -d --wait          # the board, with its database in a volume, and the web UI
 docker compose run --rm demo         # one release-notes run; answer each question
 ```
 
@@ -50,6 +50,18 @@ docker compose run --rm demo --help
 ```
 
 The range's tags must exist in the clone (`git tag` lists them). The demo reads the clone's git history read-only (only `.git`, mounted at `/clone/.git` outside the drafter's working directory, so neither your `.env` nor `.git/config` is visible to it), so a tag you add with `git tag v0.4 <commit>` is seen at once.
+
+## Watch it in the web UI
+
+The board serves a web UI at <http://127.0.0.1:7700/ui>, on this machine's loopback only. To review the demo's results there instead of in the terminal, register yourself as a person and sign in with the token it prints (the same command in PowerShell 5.1 and sh):
+
+```sh
+docker compose exec board sh -c 'board worker register --token $(cat /var/lib/magent/admin.token) --id me --kind human --owner me --can chore'
+```
+
+Then run the demo without answering in the terminal (`s` skips a review for now) and approve or reject on the task's page. [web-ui.md](web-ui.md) covers the views, admin people (`MAGENT_ADMINS` in `.env`) and task types. With `docker compose --profile otel up -d`, each task page also links to its run's trace in Jaeger ([tracing.md](tracing.md)).
+
+## Workers on other machines
 
 To let a worker on another machine join this board over HTTPS, start Caddy with it: `docker compose --profile remote up -d`, then follow [remote-workers.md](remote-workers.md).
 

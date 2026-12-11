@@ -94,3 +94,31 @@ if problems:
     sys.exit("otel-ci: " + "; ".join(problems))
 print("otel-ci: the run is one trace in Jaeger, the workers' spans included")
 PY
+
+# Day 8: the web UI's task page links to <trace UI>/trace/<trace id>. The
+# board, at its loopback port, must name that same trace for the run, and
+# Jaeger's UI must serve the page the link opens.
+board="${BOARD_PORT_URL:-http://127.0.0.1:${MAGENT_BOARD_PORT:-7700}}"
+admin="$(docker compose exec -T board cat /var/lib/magent/admin.token | tr -d '\r\n')"
+run="$(curl -fsS -H "Authorization: Bearer $admin" "$board/tasks?type=release-notes.run" |
+  python3 -I -c 'import json, sys; print(json.load(sys.stdin)[0]["id"])')"
+trace_id="$(curl -fsS -H "Authorization: Bearer $admin" "$board/tasks/$run/trace" |
+  python3 -I -c 'import json, sys; print(json.load(sys.stdin)["trace_id"] or "")')"
+python3 -I - "$traces" "$trace_id" <<'PY'
+import base64, json, sys
+data = json.load(open(sys.argv[1]))
+want = sys.argv[2]
+def hexid(v):
+    # Jaeger's v3 API writes OTLP JSON: hex ids, or base64 in some builds.
+    if len(v) == 32: return v.lower()
+    return base64.b64decode(v).hex()
+ids = {hexid(s["traceId"]) for rs in data["result"]["resourceSpans"] for ss in rs["scopeSpans"] for s in ss["spans"]}
+if not want or ids != {want}:
+    sys.exit(f"otel-ci: the board names trace {want!r} for the run, Jaeger holds {sorted(ids)}")
+print(f"otel-ci: the board names the run's trace {want}")
+PY
+curl -fsS -o /dev/null "$jaeger/trace/$trace_id" || {
+  echo "otel-ci: Jaeger's UI does not serve $jaeger/trace/$trace_id, the task page's link" >&2
+  exit 1
+}
+echo "otel-ci: the task page's trace link opens $jaeger/trace/$trace_id"

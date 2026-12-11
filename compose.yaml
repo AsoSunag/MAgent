@@ -1,7 +1,8 @@
 # The Quickstart (week 4, T4.3): a board and the release-notes demo on it,
 # with fake models unless .env holds an ANTHROPIC_API_KEY.
 #
-#   docker compose up -d              # the board, with its database in a volume
+#   docker compose up -d              # the board, with its database in a volume,
+#                                     # and the web UI at http://127.0.0.1:7700/ui
 #   docker compose run --rm demo      # one release-notes run; you approve each review
 #   docker compose --profile mcp up -d  # also the MCP server, for Claude Code
 #                                       # at http://127.0.0.1:7800/mcp
@@ -27,7 +28,7 @@ name: magent
 
 services:
   board:
-    image: ghcr.io/asosunag/magent-board:${MAGENT_TAG:-1.1.0}
+    image: ghcr.io/asosunag/magent-board:${MAGENT_TAG:-1.2.0}
     # Pulled if missing; built from the Dockerfile if the pull fails.
     pull_policy: missing
     build:
@@ -40,7 +41,19 @@ services:
       # Caddy's local certificate authority, once --profile remote has run:
       # served at /tls/root.pem, and its fingerprint shown with each invite.
       - caddy-root:/caddy-root:ro
+    # The web UI and the API, on this machine's loopback only (week 6):
+    # open http://127.0.0.1:7700/ui and sign in with a human worker's
+    # token. Workers on other machines come through Caddy instead.
+    ports:
+      - "127.0.0.1:${MAGENT_BOARD_PORT:-7700}:7700"
     environment:
+      # The people who may create task types and change rungs, by the
+      # owner their human worker acts as, comma-separated: such as
+      # MAGENT_ADMINS=gautier in .env.
+      BOARD_ADMINS: ${MAGENT_ADMINS:-}
+      # The task page links a traced run to Jaeger here. The link shows
+      # only once a run has a trace, so only under --profile otel.
+      BOARD_TRACE_UI: http://127.0.0.1:16686
       BOARD_TLS_ROOT: /caddy-root/root.crt
       # Only Caddy, at its fixed address on the edge network, may name the
       # client in X-Forwarded-For (for the rate limits on joins and tokens).
@@ -67,7 +80,7 @@ services:
     restart: unless-stopped
 
   demo:
-    image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.1.0}
+    image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.2.0}
     pull_policy: missing
     build:
       context: .
@@ -114,7 +127,7 @@ services:
   # Only `--profile mcp` starts it. It holds no token: each client sends its
   # own copilot worker's token, so the board's rules apply to each person.
   mcp:
-    image: ghcr.io/asosunag/magent-mcp:${MAGENT_TAG:-1.1.0}
+    image: ghcr.io/asosunag/magent-mcp:${MAGENT_TAG:-1.2.0}
     pull_policy: missing
     build:
       context: .
@@ -138,7 +151,7 @@ services:
   # HTTPS for workers on other machines (week 6, design decision 17). Only
   # `--profile remote` starts it. It publishes ports 443 and 80 on every
   # interface of this machine and proxies to the board, which itself is
-  # never published. docker/Caddyfile says what MAGENT_SITE and MAGENT_TLS
+  # published on this machine's loopback only. docker/Caddyfile says what MAGENT_SITE and MAGENT_TLS
   # mean; docs/remote-workers.md has the steps.
   caddy:
     image: caddy:2

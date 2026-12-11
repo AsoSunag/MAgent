@@ -268,6 +268,8 @@ async fn a_session_acts_as_its_person_and_writes_need_the_csrf_token() {
         .await;
     assert_eq!(me.status, StatusCode::OK);
     assert_eq!(me.body["csrf_token"], csrf);
+    // No `board serve --trace-ui`: the task page shows no trace link.
+    assert_eq!(me.body["trace_ui"], Value::Null);
 
     // A write without the CSRF token, or with another one, runs nothing.
     let chore = json!({
@@ -478,4 +480,18 @@ async fn the_board_keeps_only_a_hash_of_each_session() {
             .iter()
             .all(|e| !e.kind.name().contains("session"))
     );
+}
+
+#[tokio::test]
+async fn the_session_names_the_trace_viewer_the_task_page_links_to() {
+    let mut ui = ui().await;
+    ui.router = router(
+        ui.app
+            .clone()
+            .with_trace_ui(Some("http://127.0.0.1:16686/".to_owned())),
+    );
+    let answer = ui.sign_in_with(&ui.tokens.human, &[]).await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.body);
+    // Without the trailing slash, so the page appends /trace/<id>.
+    assert_eq!(answer.body["trace_ui"], "http://127.0.0.1:16686");
 }

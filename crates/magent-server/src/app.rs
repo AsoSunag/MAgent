@@ -202,6 +202,9 @@ pub struct App {
     /// own (`board serve --tls-root`): served at `GET /tls/root.pem` and
     /// named in invites, so a join can pin it.
     tls_root: Option<Arc<PathBuf>>,
+    /// Where people view a run's trace, such as Jaeger's UI
+    /// (`board serve --trace-ui`): the web UI's task page links there.
+    trace_ui: Option<Arc<str>>,
     /// When each worker last reached the board, and from where: for the
     /// Workers tab, kept in memory only (week 6, day 5).
     presence: Arc<Presence>,
@@ -362,6 +365,7 @@ impl App {
             notes: Arc::new(Vec::new()),
             limits: Arc::new(Limits::default()),
             tls_root: None,
+            trace_ui: None,
             presence: Arc::new(Presence::default()),
             tracer: None,
             trace_roots: Arc::new(tokio::sync::Mutex::new(())),
@@ -385,6 +389,20 @@ impl App {
     pub fn with_tls_root(mut self, path: Option<PathBuf>) -> App {
         self.tls_root = path.map(Arc::new);
         self
+    }
+
+    /// Link the web UI's task page to the run's trace at this trace
+    /// viewer (`board serve --trace-ui`), such as Jaeger's UI at
+    /// `http://127.0.0.1:16686`. The page opens `<url>/trace/<trace id>`.
+    #[must_use]
+    pub fn with_trace_ui(mut self, url: Option<String>) -> App {
+        self.trace_ui = url.map(|u| Arc::from(u.trim_end_matches('/')));
+        self
+    }
+
+    /// The trace viewer the web UI links to, if any.
+    pub fn trace_ui(&self) -> Option<&str> {
+        self.trace_ui.as_deref()
     }
 
     /// Record a span for each task command with this tracer (design

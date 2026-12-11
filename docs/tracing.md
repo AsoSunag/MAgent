@@ -37,7 +37,7 @@ The board says `exporting traces over OTLP` at start. It appends `/v1/traces` to
 - **One trace per run.** A run's root task (a task with no parent) starts the trace, usually with its `task.create` span. Every later command on the run's tasks, its children included, is a span below that one. Another root task is another trace.
 - **Claims.** A claim's span is kept with its lease, and the claim answers with `trace`: the run's `trace_id` and the claim's `traceparent`. That lease's heartbeat, release, submit and expiry are children of the claim's span, and a worker that sends the `traceparent` on in its own spans joins the same trace. A heartbeat that only extends the lease gets no span.
 - **Callers' traces.** A create or a submit may send a W3C `traceparent` header. A create that starts a run then continues the caller's trace, as the GitHub intake and the MCP server do. A submit in the run's trace is a child of the caller's span. A header from another trace than the run's is ignored.
-- **Task detail.** `GET /tasks/{id}/trace` answers the task's run and its `trace_id`, or `null` while tracing is off. Search for that id in Jaeger.
+- **Task detail.** `GET /tasks/{id}/trace` answers the task's run and its `trace_id`, or `null` while tracing is off. The web UI's task page links to it as *Trace ↗* when the board knows where traces are viewed: `board serve --trace-ui http://127.0.0.1:16686` (or `BOARD_TRACE_UI`), which Compose sets. The link opens `<trace UI>/trace/<trace id>`, Jaeger's page for one trace. Without it, search for the id in Jaeger.
 
 A trace of a release-notes run, with the workers running, looks like this:
 

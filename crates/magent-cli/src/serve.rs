@@ -43,7 +43,8 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
         .await
         .context("could not start the board")?
         .with_trusted_proxies(args.trusted_proxies.clone())
-        .with_tls_root(args.tls_root.clone());
+        .with_tls_root(args.tls_root.clone())
+        .with_trace_ui(args.trace_ui.clone());
     // Traces only when OTEL_EXPORTER_OTLP_ENDPOINT is set (week 6, design
     // decision 14); otherwise no span is ever recorded.
     let otel = match crate::otel::start().await? {
