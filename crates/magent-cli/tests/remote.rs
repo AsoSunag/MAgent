@@ -63,8 +63,7 @@ fn pki() -> Pki {
 /// Terminate TLS on a free loopback port and pass the bytes to `board`.
 /// Returns the proxy's address; it runs until the test process ends.
 fn tls_proxy(pki: &Pki, board: SocketAddr) -> SocketAddr {
-    #[allow(deprecated)]
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

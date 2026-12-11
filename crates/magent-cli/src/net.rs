@@ -17,17 +17,11 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use reqwest::Url;
 
-/// Install the TLS crypto provider (ring) for the whole process. Called
-/// once, before any client is built; a second call changes nothing.
+/// Install the TLS crypto provider (aws-lc-rs, with post-quantum key
+/// exchange) for the whole process. Called once, before any client is
+/// built; a second call changes nothing.
 pub fn install_crypto() {
-    // rustls marks ring deprecated because it lacks post-quantum key
-    // exchange. It is kept for now because it builds with a plain C
-    // compiler on every CI runner, where aws-lc needs more; classical
-    // X25519 is fine for a team's board. Revisit with aws-lc or a
-    // pure-Rust provider.
-    #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
-    let _ = provider.install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Whether a URL's host is this machine: `localhost`, a `*.localhost`
