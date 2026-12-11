@@ -5,6 +5,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+import { boardUrlProblem, tokenFrom, truthy } from "./board-url.js";
 import { splitRepo, type GitHubAuth } from "./github.js";
 
 export interface Config {
@@ -50,7 +51,10 @@ set. Stop it with Ctrl-C.
 
 Environment:
   BOARD_URL                    the board's base URL (required)
-  BOARD_TOKEN                  a connector token, from board worker register --kind connector (required)
+  BOARD_TOKEN                  a connector token, from board worker register --kind connector (required,
+                               unless BOARD_TOKEN_FILE is set)
+  BOARD_TOKEN_FILE             a file holding the token, as board worker join writes it
+  BOARD_INSECURE               1: allow a plain http:// BOARD_URL that is not this machine
   BOARD_PUBLIC_URL             the base of task links in status comments (default: no link;
                                a loopback address such as 127.0.0.1 gives no link either)
   GITHUB_REPO                  owner/repo to read issues from (required)
@@ -76,6 +80,7 @@ Options:
   --check                 sign in to GitHub, print the account and what it may do,
                           read one page of issues and exit; writes nothing, needs no board
   --once                  poll once, write back once and exit
+  --insecure              same as BOARD_INSECURE=1
   --poll-seconds N        seconds between polls (default ${DEFAULT_POLL_SECONDS})
   --webhook-port N        as WEBHOOK_PORT
   --write-back-seconds N  seconds between write-back passes (default ${DEFAULT_WRITE_BACK_SECONDS}; 0: off)`;
@@ -95,12 +100,16 @@ export function loadConfig(
     return value;
   };
   const boardUrl = required("BOARD_URL");
+  const insecure = truthy(env.BOARD_INSECURE) || argv.includes("--insecure");
+  const problem = boardUrlProblem(boardUrl, insecure);
+  if (problem) throw new ConfigError(problem);
+  let boardToken: string | undefined;
   try {
-    new URL(boardUrl);
-  } catch {
-    throw new ConfigError(`BOARD_URL is not a URL: ${boardUrl}`);
+    boardToken = tokenFrom(env);
+  } catch (err) {
+    throw new ConfigError((err as Error).message);
   }
-  const boardToken = required("BOARD_TOKEN");
+  if (!boardToken) throw new ConfigError("BOARD_TOKEN is not set (nor BOARD_TOKEN_FILE)");
   const github = loadGitHubConfig(env, cwd);
   const secret = secretFrom(env, cwd, "WEBHOOK_SECRET");
 
@@ -142,6 +151,8 @@ export function loadConfig(
     const arg = argv[i];
     if (arg === "--once") {
       config.once = true;
+    } else if (arg === "--insecure") {
+      // Read above, with BOARD_INSECURE.
     } else if (arg === "--poll-seconds") {
       const n = Number(argv[++i]);
       if (!Number.isInteger(n) || n < 10) {

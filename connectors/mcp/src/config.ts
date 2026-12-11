@@ -4,6 +4,8 @@
 // Streamable HTTP, and each client sends its own copilot token in the
 // Authorization header, so the server holds no token of its own.
 
+import { boardUrlProblem, tokenFrom, truthy } from "./board-url.js";
+
 export interface StdioConfig {
   transport: "stdio";
   boardUrl: string;
@@ -44,8 +46,10 @@ network; each client sends its copilot token as "Authorization: Bearer <token>".
 Environment:
   BOARD_URL    the board's base URL, such as http://127.0.0.1:7700 (required)
   BOARD_TOKEN  a copilot worker's token (required over stdio, refused with
-               --http), from
+               --http; or BOARD_TOKEN_FILE, a file holding it), from
                board worker register --id <you>-copilot --kind copilot --owner <you> --can <type>
+  BOARD_INSECURE  1: allow a plain http:// BOARD_URL that is not this machine
+  NODE_EXTRA_CA_CERTS  the board's certificate authority, as board worker join pinned it
   MAGENT_CLAIM_DIR  where a claim leaves .magent/claim.json for board transcript
                hook, over stdio (default: the directory Claude starts the server in)
 
@@ -56,6 +60,7 @@ Options:
   --allow-origin <o>    a browser origin allowed to call the server, such as
                         http://localhost:6274 for MCP Inspector; repeat for more.
                         Requests without an Origin header are always allowed.
+  --insecure            same as BOARD_INSECURE=1
   --idle-minutes <n>    let the claims go after n minutes without a tool call:
                         over stdio the session's, over HTTP each token's
                         (default ${DEFAULT_IDLE_MINUTES}). Their heartbeats stop,
@@ -72,6 +77,7 @@ export function loadConfig(env: Record<string, string | undefined>, argv: readon
   let host: string | undefined;
   let port: number | undefined;
   let idleMinutes: number | undefined;
+  let insecure = truthy(env.BOARD_INSECURE);
   const allowedOrigins: string[] = [];
   const httpOnly: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -101,6 +107,9 @@ export function loadConfig(env: Record<string, string | undefined>, argv: readon
         allowedOrigins.push(origin(value()));
         httpOnly.push(arg);
         break;
+      case "--insecure":
+        insecure = true;
+        break;
       case "--idle-minutes":
         idleMinutes = wholeNumber(arg, value(), 1, 7 * 24 * 60);
         break;
@@ -110,12 +119,21 @@ export function loadConfig(env: Record<string, string | undefined>, argv: readon
   }
   if (!http && httpOnly.length > 0) throw new ConfigError(`${httpOnly[0]} only goes with --http`);
 
-  const boardUrl = boardUrlFrom(env);
+  const boardUrl = boardUrlFrom(env, insecure);
   const idleMs = (idleMinutes ?? DEFAULT_IDLE_MINUTES) * 60_000;
-  if (!http) return { transport: "stdio", boardUrl, boardToken: required(env, "BOARD_TOKEN"), idleMs };
+  if (!http) {
+    let boardToken: string | undefined;
+    try {
+      boardToken = tokenFrom(env);
+    } catch (err) {
+      throw new ConfigError((err as Error).message);
+    }
+    if (!boardToken) throw new ConfigError("BOARD_TOKEN is not set (nor BOARD_TOKEN_FILE)");
+    return { transport: "stdio", boardUrl, boardToken, idleMs };
+  }
   // One server, many clients: a token in its environment would let anyone
   // who reaches the port act as that copilot.
-  if (env.BOARD_TOKEN?.trim()) {
+  if (env.BOARD_TOKEN?.trim() || env.BOARD_TOKEN_FILE?.trim()) {
     throw new ConfigError(
       "BOARD_TOKEN is for stdio only: over --http each client sends its own copilot token in the Authorization header",
     );
@@ -136,7 +154,7 @@ function required(env: Record<string, string | undefined>, name: string): string
   return value;
 }
 
-function boardUrlFrom(env: Record<string, string | undefined>): string {
+function boardUrlFrom(env: Record<string, string | undefined>, insecure: boolean): string {
   const boardUrl = required(env, "BOARD_URL");
   let parsed: URL;
   try {
@@ -152,6 +170,8 @@ function boardUrlFrom(env: Record<string, string | undefined>): string {
   if (parsed.username !== "" || parsed.password !== "") {
     throw new ConfigError("BOARD_URL must not carry a user name or password: the token goes in BOARD_TOKEN");
   }
+  const problem = boardUrlProblem(boardUrl, insecure);
+  if (problem) throw new ConfigError(problem);
   return boardUrl;
 }
 

@@ -57,6 +57,7 @@ macro_rules! select_policies {
 }
 
 mod error;
+mod join_codes;
 mod policies;
 mod replay;
 mod rows;

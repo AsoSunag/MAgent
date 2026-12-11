@@ -201,6 +201,7 @@ Moving the type up the ladder is a person's decision, made when `board metrics` 
 - **Approval gate.** Results are applied by deterministic code, never by a model. Only people approve, never their own result (except with the admin token, so one person can run a board), and a refused command changes nothing.
 - **Audit log.** Every claim, result, approval, rejection, token rotation and refused command is an event in a log the database refuses to update or delete, with the worker version that produced each result.
 - **Untrusted input.** An issue's text reaches a worker as data in its inputs; it can never set a task's type, autonomy or policy. Webhooks are verified before they are parsed.
+- **Remote workers.** A worker on another machine joins over HTTPS with a one-time code the admin hands out, so its token never crosses a chat or a terminal; clients refuse plain HTTP beyond loopback, and the board slows down guessed codes and tokens ([remote-workers.md](docs/remote-workers.md)).
 - **Transcripts.** Redacted on the person's machine before upload, attached only when the person confirms, kept for a set number of days and readable only by the people the policy names.
 
 ## Status and roadmap

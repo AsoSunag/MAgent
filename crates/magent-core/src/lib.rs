@@ -10,6 +10,7 @@
 mod actor;
 mod command;
 mod event;
+mod history;
 mod ids;
 mod machine;
 mod metrics;
@@ -21,6 +22,7 @@ mod worker;
 pub use actor::{ADMIN_ID, Actor, ActorKind};
 pub use command::{ClaimTarget, Command, NewTaskType};
 pub use event::{EVENT_SCHEMA_VERSION, Event, EventKind, Stream};
+pub use history::{ClaimOutcome, WorkerClaim, WorkerHistory, worker_history};
 pub use ids::{LeaseId, TaskId, TokenId, TranscriptId, WorkerId};
 pub use machine::{
     ApplyError, Ctx, LiveLease, Rejection, TypePolicy, UploadedTranscript, apply, apply_worker,

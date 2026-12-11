@@ -21,6 +21,9 @@ magent-server.workspace = true
 magent-store.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
@@ -28,6 +31,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "tim
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+tokio-rustls.workspace = true
 assert_cmd.workspace = true
 http-body-util.workspace = true
 tower.workspace = true

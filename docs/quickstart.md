@@ -51,6 +51,8 @@ docker compose run --rm demo --help
 
 The range's tags must exist in the clone (`git tag` lists them). The demo reads the clone's git history read-only (only `.git`, mounted at `/clone/.git` outside the drafter's working directory, so neither your `.env` nor `.git/config` is visible to it), so a tag you add with `git tag v0.4 <commit>` is seen at once.
 
+To let a worker on another machine join this board over HTTPS, start Caddy with it: `docker compose --profile remote up -d`, then follow [remote-workers.md](remote-workers.md).
+
 ## Look around, and clean up
 
 ```sh

@@ -209,6 +209,10 @@ impl Board {
             .build()
             .unwrap()
             .block_on(async move {
+                // The binary installs its TLS provider in main; a test
+                // process has to do the same before building a client.
+                #[allow(deprecated)]
+                let _ = rustls::crypto::ring::default_provider().install_default();
                 let mut request = reqwest::Client::new().request(method, url);
                 if let Some(token) = token {
                     request = request.bearer_auth(token);

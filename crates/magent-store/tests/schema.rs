@@ -53,6 +53,7 @@ async fn migrations_run_on_a_fresh_file() {
         tables,
         [
             "events",
+            "join_codes",
             "leases",
             "policies",
             "sessions",

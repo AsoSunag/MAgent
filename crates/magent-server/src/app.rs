@@ -16,6 +16,7 @@ use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
 
 use crate::clock::Clock;
+use crate::limits::{Cidr, Limits};
 use crate::tokens::{NewToken, hash_token};
 
 /// How many times [`App::handle`] runs a command that keeps losing races to
@@ -189,6 +190,13 @@ pub struct App {
     /// What startup found worth saying: the types it seeded and the files
     /// that differ from the board's policies.
     notes: Arc<Vec<String>>,
+    /// The join and failed-token rate limits, and the proxies trusted to
+    /// name the client (week 6, design decision 17).
+    limits: Arc<Limits>,
+    /// The certificate authority of the board's TLS proxy, if it has its
+    /// own (`board serve --tls-root`): served at `GET /tls/root.pem` and
+    /// named in invites, so a join can pin it.
+    tls_root: Option<Arc<PathBuf>>,
 }
 
 impl std::fmt::Debug for App {
@@ -337,7 +345,37 @@ impl App {
             data_dir: Arc::new(data_dir),
             task_ids: Arc::new(Mutex::new(ulid::Generator::new())),
             notes: Arc::new(Vec::new()),
+            limits: Arc::new(Limits::default()),
+            tls_root: None,
         }
+    }
+
+    /// Trust these proxies to name the client in `X-Forwarded-For`, for
+    /// the rate limits (`board serve --trusted-proxy`).
+    #[must_use]
+    pub fn with_trusted_proxies(mut self, proxies: Vec<Cidr>) -> App {
+        self.limits = Arc::new(Limits {
+            trusted_proxies: proxies,
+            ..Limits::default()
+        });
+        self
+    }
+
+    /// Serve the TLS proxy's certificate authority from this file
+    /// (`board serve --tls-root`).
+    #[must_use]
+    pub fn with_tls_root(mut self, path: Option<PathBuf>) -> App {
+        self.tls_root = path.map(Arc::new);
+        self
+    }
+
+    /// The rate limits and the trusted proxies.
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    pub(crate) fn tls_root_path(&self) -> Option<&Path> {
+        self.tls_root.as_deref().map(PathBuf::as_path)
     }
 
     /// A new task id, greater than every one this board minted before it.

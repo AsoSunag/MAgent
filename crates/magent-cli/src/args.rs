@@ -70,6 +70,19 @@ pub struct Remote {
     /// Bearer token: the admin token `board serve` printed, or a worker's.
     #[arg(long, env = "BOARD_TOKEN", hide_env_values = true, global = true)]
     pub token: Option<String>,
+    /// Read the token from this file instead of --token; `board worker
+    /// join` writes the worker's token to it.
+    #[arg(long, env = "BOARD_TOKEN_FILE", value_name = "PATH", global = true)]
+    pub token_file: Option<PathBuf>,
+    /// Allow a plain http:// board URL that is not this machine. Tokens
+    /// then cross the network in the clear: only for a network private to
+    /// you, such as Docker Compose's.
+    #[arg(long, env = "BOARD_INSECURE", global = true)]
+    pub insecure: bool,
+    /// Also trust this certificate authority (PEM) for the board's TLS, as
+    /// `board worker join` pinned it.
+    #[arg(long, env = "BOARD_CA_CERT", value_name = "PATH", global = true)]
+    pub ca_cert: Option<PathBuf>,
     /// Print the API's JSON answer, one line, instead of a summary.
     #[arg(long, global = true)]
     pub json: bool,
@@ -109,6 +122,24 @@ pub struct ServeArgs {
         value_delimiter = ','
     )]
     pub admins: Vec<String>,
+    /// A TLS proxy in front of the board, by address or network, trusted
+    /// to name the client in X-Forwarded-For for the rate limits; it must
+    /// overwrite that header and X-Forwarded-Proto, not pass on the
+    /// client's. Repeatable, or comma-separated in BOARD_TRUSTED_PROXIES.
+    #[arg(
+        long = "trusted-proxy",
+        value_name = "CIDR",
+        env = "BOARD_TRUSTED_PROXIES",
+        value_delimiter = ','
+    )]
+    pub trusted_proxies: Vec<magent_server::Cidr>,
+    /// The certificate authority of the TLS proxy in front of the board,
+    /// as PEM, when it has its own (Caddy's on a LAN). Served at
+    /// GET /tls/root.pem, and its fingerprint is shown with each invite so
+    /// `board worker join` can pin it. Read when asked, so the proxy may
+    /// create it after the board starts.
+    #[arg(long, value_name = "PATH", env = "BOARD_TLS_ROOT")]
+    pub tls_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -304,6 +335,54 @@ pub enum WorkerCommand {
     },
     /// Issue a worker a new token, revoking the old; prints it, once.
     RotateToken { id: WorkerId },
+    /// Invite a worker on another machine: prints a one-time join code,
+    /// valid 15 minutes, instead of a token. Registers the worker first
+    /// when --kind and --owner are given.
+    Invite(InviteArgs),
+    /// On the worker's machine: trade a join code for the worker's token
+    /// and write it to a file only you can read. The token is never shown.
+    Join(JoinArgs),
+    /// The tasks a worker holds now, and the ones it held before with how
+    /// they ended.
+    Tasks {
+        id: WorkerId,
+        /// How many past claims to show, newest first.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct InviteArgs {
+    pub id: WorkerId,
+    /// Register a new worker of this kind first.
+    #[arg(long, value_parser = ["agent", "human", "copilot", "connector"], requires = "owner")]
+    pub kind: Option<String>,
+    /// The person responsible for the new worker.
+    #[arg(long, requires = "kind")]
+    pub owner: Option<String>,
+    /// A task type the new worker may claim. Repeatable.
+    #[arg(long = "can", value_name = "TYPE", requires = "kind")]
+    pub capabilities: Vec<String>,
+    /// The version the new worker runs.
+    #[arg(long, default_value = "0.1.0")]
+    pub version: String,
+    /// The board's address as the worker's machine reaches it, for the
+    /// join command printed; defaults to --url.
+    #[arg(long, value_name = "URL")]
+    pub join_url: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct JoinArgs {
+    /// The join code `board worker invite` printed. Works once.
+    #[arg(long, env = "BOARD_JOIN_CODE", hide_env_values = true)]
+    pub code: String,
+    /// The SHA-256 fingerprint of the board's certificate authority, as
+    /// the invite showed it: pins a board whose TLS proxy has its own
+    /// authority (Caddy on a LAN).
+    #[arg(long, value_name = "SHA256")]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -519,6 +598,12 @@ pub struct HealthArgs {
     /// The board's base URL.
     #[arg(long, env = "BOARD_URL", default_value = "http://127.0.0.1:7700")]
     pub url: String,
+    /// Allow a plain http:// URL that is not this machine.
+    #[arg(long, env = "BOARD_INSECURE")]
+    pub insecure: bool,
+    /// Also trust this certificate authority (PEM) for the board's TLS.
+    #[arg(long, env = "BOARD_CA_CERT", value_name = "PATH")]
+    pub ca_cert: Option<PathBuf>,
 }
 
 fn split(raw: &str) -> Result<(&str, &str), String> {

@@ -9,7 +9,7 @@
 //!    they appear, as written or JSON-escaped.
 //! 2. Known token formats: Anthropic, GitHub, AWS access key ids, Slack,
 //!    bearer headers, private key blocks, passwords in URLs, and the board's
-//!    own `mgt_`, `mgu_` and `mgs_` (web UI session) tokens.
+//!    own `mgt_`, `mgu_` and `mgs_` (web UI session) tokens, and `mgj_` join codes.
 //! 3. Assignments to secret-looking names, as in `DB_PASSWORD=...` or
 //!    `"client_secret": "..."`, also inside JSON-escaped text.
 //! 4. Long high-entropy strings: 32 characters or more of a token alphabet,
@@ -83,7 +83,7 @@ static FORMATS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
         ),
         ("aws", r"(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}"),
         ("slack", r"xox[abposr]-[A-Za-z0-9\-]{10,}"),
-        ("board", r"mg[tus]_[0-9a-f]{64}"),
+        ("board", r"mg[tusj]_[0-9a-f]{64}"),
         // The secret after "Bearer"; short words ("bearer token") stay. No
         // \b before it, nor before the patterns below: in a JSON string the
         // word may follow the letter of an escape, as in \nBearer.
@@ -334,6 +334,7 @@ mod tests {
             (&format!("mgt_{}", "ab12".repeat(16)), "board"),
             (&format!("mgu_{}", "0f".repeat(32)), "board"),
             (&format!("mgs_{}", "9e".repeat(32)), "board"),
+            (&format!("mgj_{}", "7c".repeat(32)), "board"),
             (
                 "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.sig",
                 "bearer",
