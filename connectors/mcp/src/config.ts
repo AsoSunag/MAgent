@@ -8,6 +8,8 @@ export interface StdioConfig {
   transport: "stdio";
   boardUrl: string;
   boardToken: string;
+  /** The session's claims are let go after this long without a tool call. */
+  idleMs: number;
 }
 
 export interface HttpConfig {
@@ -28,8 +30,8 @@ export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 7800;
 export const DEFAULT_IDLE_MINUTES = 60;
 
-export const USAGE = `Usage: magent-mcp [--http [--host <address>] [--port <port>]
-                   [--allow-origin <origin>]... [--idle-minutes <n>]]
+export const USAGE = `Usage: magent-mcp [--idle-minutes <n>] [--http [--host <address>] [--port <port>]
+                   [--allow-origin <origin>]...]
 
 An MCP server that lets Claude Code or Claude Desktop work a MAgent board as
 your copilot worker.
@@ -54,8 +56,10 @@ Options:
   --allow-origin <o>    a browser origin allowed to call the server, such as
                         http://localhost:6274 for MCP Inspector; repeat for more.
                         Requests without an Origin header are always allowed.
-  --idle-minutes <n>    let a token's claims go after n minutes without a
-                        request from it (default ${DEFAULT_IDLE_MINUTES})
+  --idle-minutes <n>    let the claims go after n minutes without a tool call:
+                        over stdio the session's, over HTTP each token's
+                        (default ${DEFAULT_IDLE_MINUTES}). Their heartbeats stop,
+                        the leases expire and the tasks go back to the queue.
   --help                print this and exit`;
 
 export class ConfigError extends Error {
@@ -99,7 +103,6 @@ export function loadConfig(env: Record<string, string | undefined>, argv: readon
         break;
       case "--idle-minutes":
         idleMinutes = wholeNumber(arg, value(), 1, 7 * 24 * 60);
-        httpOnly.push(arg);
         break;
       default:
         throw new ConfigError(`unknown argument ${arg}`);
@@ -108,7 +111,8 @@ export function loadConfig(env: Record<string, string | undefined>, argv: readon
   if (!http && httpOnly.length > 0) throw new ConfigError(`${httpOnly[0]} only goes with --http`);
 
   const boardUrl = boardUrlFrom(env);
-  if (!http) return { transport: "stdio", boardUrl, boardToken: required(env, "BOARD_TOKEN") };
+  const idleMs = (idleMinutes ?? DEFAULT_IDLE_MINUTES) * 60_000;
+  if (!http) return { transport: "stdio", boardUrl, boardToken: required(env, "BOARD_TOKEN"), idleMs };
   // One server, many clients: a token in its environment would let anyone
   // who reaches the port act as that copilot.
   if (env.BOARD_TOKEN?.trim()) {
@@ -122,7 +126,7 @@ export function loadConfig(env: Record<string, string | undefined>, argv: readon
     host: host ?? DEFAULT_HOST,
     port: port ?? DEFAULT_PORT,
     allowedOrigins,
-    idleMs: (idleMinutes ?? DEFAULT_IDLE_MINUTES) * 60_000,
+    idleMs,
   };
 }
 

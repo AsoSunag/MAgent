@@ -7,8 +7,8 @@ use std::fmt::Debug;
 
 use common::*;
 use magent_core::{
-    Actor, ActorKind, Autonomy, ClaimTarget, Command, EVENT_SCHEMA_VERSION, Event, EventKind,
-    LeaseId, NewWorker, Rejection, Source, Task, TaskId, TaskPatch, TaskState, TokenId,
+    Actor, ActorKind, Autonomy, ClaimTarget, Command, Counts, EVENT_SCHEMA_VERSION, Event,
+    EventKind, LeaseId, NewWorker, Rejection, Source, Task, TaskId, TaskPatch, TaskState, TokenId,
     TranscriptId, Worker, WorkerId, WorkerKind, WorkerStatus,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -175,6 +175,7 @@ fn event(n: u64, kind: EventKind) -> Event {
         id: ulid(10_000 + n as u128),
         task_id: Some(task_id(1)),
         worker_id: None,
+        policy: None,
         version: if rejected { None } else { Some(n) },
         at: T0,
         actor: human(),
@@ -467,6 +468,54 @@ fn worker_events_round_trip_and_are_frozen() {
     assert_eq!(kinds.len(), 6, "one snapshot per worker event kind");
     for (n, kind) in kinds.into_iter().enumerate() {
         let event = worker_event(n as u64 + 1, kind);
+        round_trip(&event);
+        insta::assert_json_snapshot!(event.kind.name(), event);
+    }
+}
+
+/// Week 6, design decision 16: one policy event of every kind, on the
+/// task type's own stream.
+#[test]
+fn policy_events_round_trip_and_are_frozen() {
+    let kinds = vec![
+        EventKind::PolicyCreated {
+            policy: json!({
+                "type": "chore",
+                "autonomy": "L0",
+                "create": { "kinds": ["human"] },
+                "claim": { "kinds": ["human"] },
+                "approve": { "kinds": ["human"] },
+                "lease_seconds": 600,
+                "input_schema": { "type": "object" },
+                "transcripts": { "retain_days": 90 },
+            }),
+            source: Some("policies/chore.yaml".into()),
+        },
+        EventKind::AutonomyChanged {
+            from: Autonomy::L0,
+            to: Autonomy::L1,
+            reason: "every chore approved since week 5".into(),
+            channel: "cli".into(),
+            evidence: Some(Counts {
+                submitted: 12,
+                approved: 12,
+                ..Counts::default()
+            }),
+        },
+    ];
+    for (n, kind) in kinds.into_iter().enumerate() {
+        let mut event = event(n as u64 + 1, kind);
+        event.task_id = None;
+        event.policy = Some("chore".into());
+        event.actor = if n == 0 {
+            Actor::System
+        } else {
+            Actor::Human {
+                id: "gautier".into(),
+                worker: None,
+            }
+        };
+        assert_eq!(event.stream(), magent_core::Stream::Policy);
         round_trip(&event);
         insta::assert_json_snapshot!(event.kind.name(), event);
     }

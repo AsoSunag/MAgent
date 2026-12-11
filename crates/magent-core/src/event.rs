@@ -6,6 +6,7 @@ use ulid::Ulid;
 use crate::actor::Actor;
 use crate::command::Command;
 use crate::ids::{LeaseId, TaskId, TokenId, TranscriptId, WorkerId};
+use crate::metrics::Counts;
 use crate::task::{Autonomy, NewTask, TaskPatch, TaskState};
 use crate::worker::NewWorker;
 
@@ -14,9 +15,11 @@ pub const EVENT_SCHEMA_VERSION: u16 = 1;
 
 /// One entry in the event log, the only source of truth.
 ///
-/// The log holds two kinds of stream: one per task and one per worker. A
-/// task event names its task in `task_id`, a worker event its worker in
-/// `worker_id`; never both. `version` counts events within that one stream.
+/// The log holds three kinds of stream: one per task, one per worker and,
+/// since week 6, one per task type's policy. A task event names its task in
+/// `task_id`, a worker event its worker in `worker_id`, a policy event its
+/// task type in `policy`; never more than one. `version` counts events
+/// within that one stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// Global order, assigned by the store on append.
@@ -28,6 +31,10 @@ pub struct Event {
     /// events, which read back as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<WorkerId>,
+    /// The policy stream: the task type whose policy the event changes;
+    /// `None` for every other event. Absent from events before week 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
     /// The stream's version after this event; `None` for `command_rejected`.
     pub version: Option<u64>,
     #[serde(with = "time::serde::rfc3339")]
@@ -43,6 +50,8 @@ pub struct Event {
 pub enum Stream {
     Task,
     Worker,
+    /// One task type's policy (week 6, design decision 16).
+    Policy,
 }
 
 impl Stream {
@@ -51,12 +60,13 @@ impl Stream {
         match self {
             Stream::Task => "task",
             Stream::Worker => "worker",
+            Stream::Policy => "policy",
         }
     }
 }
 
-/// What happened. `apply` and `apply_worker` match every variant, so adding
-/// one without handling it fails to compile.
+/// What happened. `apply`, `apply_worker` and `apply_policy` match every
+/// variant, so adding one without handling it fails to compile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
@@ -192,6 +202,29 @@ pub enum EventKind {
     WorkerTokenRotated {
         token: TokenId,
     },
+    /// A task type's policy joined the board (week 6, design decision 16):
+    /// the whole policy, in the shape of a policy file, with every default
+    /// filled in. A board seeds one per file in `policies/` that its log
+    /// does not know yet; from then on the log, not the file, is the policy.
+    PolicyCreated {
+        policy: Value,
+        /// The file a seed came from, such as `policies/chore.yaml`. Absent
+        /// for a type a person created on the board.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    /// A person moved the type to another rung of the ladder (design
+    /// decision 16). Records why, through which channel (`cli`, `ui` or
+    /// `mcp`), and the type's counts at that moment: the evidence the
+    /// person had in front of them.
+    AutonomyChanged {
+        from: Autonomy,
+        to: Autonomy,
+        reason: String,
+        channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<Counts>,
+    },
     CommandRejected {
         command: Command,
         rule: String,
@@ -223,6 +256,8 @@ impl EventKind {
             EventKind::WorkerEnabled => "worker_enabled",
             EventKind::WorkerVersionChanged { .. } => "worker_version_changed",
             EventKind::WorkerTokenRotated { .. } => "worker_token_rotated",
+            EventKind::PolicyCreated { .. } => "policy_created",
+            EventKind::AutonomyChanged { .. } => "autonomy_changed",
             EventKind::CommandRejected { .. } => "command_rejected",
         }
     }
@@ -252,6 +287,9 @@ impl EventKind {
             | EventKind::WorkerEnabled
             | EventKind::WorkerVersionChanged { .. }
             | EventKind::WorkerTokenRotated { .. } => Some(Stream::Worker),
+            EventKind::PolicyCreated { .. } | EventKind::AutonomyChanged { .. } => {
+                Some(Stream::Policy)
+            }
             EventKind::CommandRejected { .. } => None,
         }
     }
@@ -266,10 +304,13 @@ impl EventKind {
 
 impl Event {
     /// The stream this event was written to: the worker stream if it names
-    /// a worker, else the task stream (a rejected create names neither).
+    /// a worker, the policy stream if it names a policy, else the task
+    /// stream (a rejected create names none).
     pub fn stream(&self) -> Stream {
         if self.worker_id.is_some() {
             Stream::Worker
+        } else if self.policy.is_some() {
+            Stream::Policy
         } else {
             Stream::Task
         }

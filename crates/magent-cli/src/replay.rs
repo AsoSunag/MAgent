@@ -1,4 +1,5 @@
-//! `board replay`: check the projection against the log, or rebuild it.
+//! `board replay`: check the projections (tasks, workers and policies)
+//! against the log, or rebuild them.
 //!
 //! This opens the database directly rather than going through the API: it
 //! is an operator's tool for the machine the board runs on. Both modes are
@@ -32,8 +33,10 @@ pub async fn replay(args: ReplayArgs) -> anyhow::Result<ExitCode> {
         if diff.is_empty() {
             let tasks = store.replay().await?.len();
             let workers = store.replay_workers().await?.len();
+            let policies = store.replay_policies().await?.len();
             println!(
-                "ok: the tasks and workers tables match the event log \n                 ({tasks} tasks, {workers} workers)"
+                "ok: the tasks, workers and policies tables match the event log \
+                 ({tasks} tasks, {workers} workers, {policies} policies)"
             );
             ExitCode::SUCCESS
         } else {
@@ -41,6 +44,12 @@ pub async fn replay(args: ReplayArgs) -> anyhow::Result<ExitCode> {
             let workers = |ids: &[magent_core::WorkerId]| {
                 ids.iter()
                     .map(|id| format!("worker {id}"))
+                    .collect::<Vec<_>>()
+            };
+            let policies = |types: &[String]| {
+                types
+                    .iter()
+                    .map(|t| format!("policy {t}"))
                     .collect::<Vec<_>>()
             };
             for (what, ids) in [
@@ -59,6 +68,18 @@ pub async fn replay(args: ReplayArgs) -> anyhow::Result<ExitCode> {
                     "changed (differs from the log)",
                     workers(&diff.changed_workers),
                 ),
+                (
+                    "missing (in the log, not the table)",
+                    policies(&diff.missing_policies),
+                ),
+                (
+                    "extra (in the table, not the log)",
+                    policies(&diff.extra_policies),
+                ),
+                (
+                    "changed (differs from the log)",
+                    policies(&diff.changed_policies),
+                ),
             ] {
                 for id in ids {
                     println!("{what}: {id}");
@@ -70,8 +91,9 @@ pub async fn replay(args: ReplayArgs) -> anyhow::Result<ExitCode> {
     } else {
         let rebuilt = store.rebuild_projection().await?;
         println!(
-            "rebuilt the tasks and workers tables from the event log \n             ({} tasks, {} workers)",
-            rebuilt.tasks, rebuilt.workers
+            "rebuilt the tasks, workers and policies tables from the event log \
+             ({} tasks, {} workers, {} policies)",
+            rebuilt.tasks, rebuilt.workers, rebuilt.policies
         );
         ExitCode::SUCCESS
     };

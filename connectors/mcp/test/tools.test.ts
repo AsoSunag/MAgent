@@ -4,7 +4,7 @@ import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { BoardClient } from "../src/board.js";
-import { MAX_DEPTH, createServer } from "../src/server.js";
+import { MAX_ANSWER_CHARS, MAX_DEPTH, createServer } from "../src/server.js";
 import { Board } from "./board.js";
 import { call, connect as mcpConnect } from "./mcp.js";
 
@@ -119,6 +119,65 @@ describe("the read tools", () => {
     expect(withEvents.json.events_total).toBe(4);
     const events = withEvents.json.events as { kind: { type: string; body?: string } }[];
     expect(events.map((e) => e.kind.body)).toEqual(["two", "three"]);
+    await client.close();
+  });
+
+  it("get_task pages back through the events, and leaves contents out in summary mode", async () => {
+    const id = await board.create(board.humanToken, {
+      task_type: "chore",
+      title: "Long history",
+      inputs: { description: "Secret plans" },
+    });
+    for (let n = 1; n <= 5; n++) {
+      await board.call(board.humanToken, "POST", `/tasks/${id}/comments`, { body: `comment ${String(n)}` });
+    }
+    const client = await connect(board.copilotToken);
+    // Six events: the create and five comments. Pages of two, newest first.
+    const bodies = (answer: { json: Record<string, unknown> }): unknown[] =>
+      (answer.json.events as { kind: { body?: string } }[]).map((e) => e.kind.body);
+    const newest = await call(client, "get_task", { id, events: true, events_limit: 2 });
+    expect(newest.json.events_total).toBe(6);
+    expect(bodies(newest).map(String)).toEqual([
+      expect.stringContaining("comment 4"),
+      expect.stringContaining("comment 5"),
+    ]);
+    expect(newest.json.next_events_offset).toBe(2);
+    const older = await call(client, "get_task", { id, events: true, events_limit: 2, events_offset: 2 });
+    expect(bodies(older).map(String)).toEqual([
+      expect.stringContaining("comment 2"),
+      expect.stringContaining("comment 3"),
+    ]);
+    const oldest = await call(client, "get_task", { id, events: true, events_limit: 2, events_offset: 4 });
+    expect((oldest.json.events as { kind: { type: string } }[]).map((e) => e.kind.type)).toEqual([
+      "task_created",
+      "comment_added",
+    ]);
+    expect(oldest.json.next_events_offset).toBeUndefined();
+
+    const brief = await call(client, "get_task", { id, events: true, summary: true });
+    expect(brief.isError).toBe(false);
+    const text = JSON.stringify(brief.json);
+    expect(text).not.toContain("Secret plans");
+    expect(text).not.toContain("comment 1");
+    expect(brief.json.task).toMatchObject({ id, title: "Long history", state: "queued", has_submission: false });
+    expect((brief.json.events as { type: string }[]).map((e) => e.type)).toEqual([
+      "task_created",
+      ...Array<string>(5).fill("comment_added"),
+    ]);
+    await client.close();
+  });
+
+  it("get_task answers a history too long for one tool result as a summary, and says so", async () => {
+    const id = await board.create(board.humanToken, { task_type: "chore", title: "Chatty" });
+    const long = "x".repeat(MAX_ANSWER_CHARS);
+    await board.call(board.humanToken, "POST", `/tasks/${id}/comments`, { body: long });
+    const client = await connect(board.copilotToken);
+    const answer = await call(client, "get_task", { id, events: true });
+    expect(answer.isError).toBe(false);
+    expect(answer.json.truncated).toBe(true);
+    expect(String(answer.json.hint)).toMatch(/events_limit/);
+    expect(JSON.stringify(answer.json).length).toBeLessThan(MAX_ANSWER_CHARS);
+    expect((answer.json.events as { type: string }[]).map((e) => e.type)).toEqual(["task_created", "comment_added"]);
     await client.close();
   });
 

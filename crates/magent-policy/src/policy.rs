@@ -25,6 +25,9 @@ pub struct Policy {
     review: ReviewRule,
     transcripts: TranscriptsRule,
     intake: IntakeRule,
+    /// The policy in the shape of a policy file, every default filled in:
+    /// what `policy_created` records and `board policy export` writes.
+    doc: Value,
 }
 
 /// Where outside work comes in as tasks of the type (week 3, D10). The
@@ -47,7 +50,7 @@ pub struct GithubIntake {
 
 /// How often a person reviews an L3 result (week 3, T2.3): the first result
 /// of the type, then one in every `sample_every`, counted per task type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewRule {
     #[serde(default = "ReviewRule::default_sample_every")]
@@ -78,7 +81,7 @@ impl Default for ReviewRule {
 
 /// How long a type's session transcripts are kept, and who may read them
 /// (week 3, T2.4, carried over from the week 2 gate review).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TranscriptsRule {
     /// Days from attachment until the sweeper deletes the file and writes
@@ -87,7 +90,7 @@ pub struct TranscriptsRule {
     pub retain_days: u32,
     /// Who may read them besides admins, the task's creator and the
     /// submitter. Left out, the type's `approve` rule decides.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<ReadRule>,
 }
 
@@ -109,20 +112,20 @@ impl Default for TranscriptsRule {
 }
 
 /// Who may read a type's transcripts, like `approve`: people only.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadRule {
     #[serde(default = "ApproveRule::default_kinds")]
     pub kinds: Vec<ActorKind>,
     /// The human workers allowed to read. Absent means any person.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<Vec<WorkerId>>,
 }
 
 /// What a pipeline type's run may create when its result is applied (week
 /// 3, D9). The result is then a plan, which the gate checks against this
 /// rule before it creates the children in one transaction.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnRule {
     /// The task types a plan may name. Each must be a known type whose
@@ -148,33 +151,33 @@ impl SpawnRule {
 /// Who may create a task of the type. Update and cancel do not follow it:
 /// since week 2 (change B) only the task's creator, or an admin, may change
 /// or withdraw a task.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateRule {
     pub kinds: Vec<ActorKind>,
 }
 
 /// Who may claim a task of the type, and so hold its lease.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimRule {
     pub kinds: Vec<ActorKind>,
     /// The workers allowed to claim. Absent means any worker whose
     /// capabilities list the type.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<Vec<WorkerId>>,
 }
 
 /// Who may approve or reject a result that awaits approval (week 2, the
 /// approval gate). Only people: the loader refuses any other kind, and the
 /// submitter of a result can never review it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApproveRule {
     #[serde(default = "ApproveRule::default_kinds")]
     pub kinds: Vec<ActorKind>,
     /// The human workers allowed to review. Absent means any person.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<Vec<WorkerId>>,
 }
 
@@ -250,8 +253,10 @@ impl Schema {
     }
 }
 
-/// The file as written, before checks.
-#[derive(Deserialize)]
+/// The file as written, before checks. Serialised, with every default
+/// filled in, it is the policy's document: the keys in file order, and
+/// optional blocks left out when absent.
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
     #[serde(rename = "type")]
@@ -263,23 +268,56 @@ struct PolicyFile {
     approve: ApproveRule,
     lease_seconds: i64,
     input_schema: Value,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     output_schema: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     spawn: Option<SpawnRule>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     review: Option<ReviewRule>,
     #[serde(default)]
     transcripts: TranscriptsRule,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "IntakeRule::is_empty")]
     intake: IntakeRule,
 }
+
+impl IntakeRule {
+    /// No intake at all: the type takes no outside work.
+    pub fn is_empty(&self) -> bool {
+        self.github.is_none()
+    }
+}
+
+/// The header `board policy export` writes above each file.
+const EXPORT_HEADER: &str = "# Exported from the board's event log by `board policy export`.\n\
+# The board's log is the policy: editing this file changes a new board, not this one.\n";
 
 impl Policy {
     /// Parse and check one policy file's text. The reason names the key at
     /// fault.
     pub fn from_yaml(text: &str) -> Result<Policy, String> {
         let file: PolicyFile = serde_saphyr::from_str(text).map_err(|e| e.to_string())?;
+        Policy::from_file(file)
+    }
+
+    /// Parse and check a policy document, as `policy_created` holds it and
+    /// the `policies` table keeps it (week 6, design decision 16): the same
+    /// checks as a file.
+    pub fn from_value(doc: &Value) -> Result<Policy, String> {
+        let file: PolicyFile = serde_json::from_value(doc.clone()).map_err(|e| e.to_string())?;
+        Policy::from_file(file)
+    }
+
+    /// The policy as a policy file, for `board policy export`. Loading it
+    /// back gives the same document.
+    pub fn to_yaml(&self) -> String {
+        let file: PolicyFile =
+            serde_json::from_value(self.doc.clone()).expect("a checked document is a policy file");
+        let body = serde_saphyr::to_string(&file).expect("a policy file serialises to YAML");
+        format!("{EXPORT_HEADER}{body}")
+    }
+
+    fn from_file(file: PolicyFile) -> Result<Policy, String> {
+        let doc = serde_json::to_value(&file).map_err(|e| e.to_string())?;
         if file.task_type.trim().is_empty() {
             return Err("type: must not be empty".to_owned());
         }
@@ -417,7 +455,13 @@ impl Policy {
             review: file.review.unwrap_or_default(),
             transcripts: file.transcripts,
             intake: file.intake,
+            doc,
         })
+    }
+
+    /// The policy in the shape of a policy file, every default filled in.
+    pub fn doc(&self) -> &Value {
+        &self.doc
     }
 
     pub fn task_type(&self) -> &str {
@@ -509,6 +553,9 @@ impl fmt::Display for LoadError {
 #[derive(Debug, Default)]
 pub struct PolicySet {
     policies: BTreeMap<String, Policy>,
+    /// Where each type was defined: its file, or `board:<type>` for a set
+    /// read from the board's log.
+    sources: BTreeMap<String, PathBuf>,
 }
 
 impl PolicySet {
@@ -542,14 +589,52 @@ impl PolicySet {
             return Err(fail(dir, "no policy files (*.yaml) found".to_owned()));
         }
         files.sort();
+        let loaded = files
+            .into_iter()
+            .map(|file| {
+                let policy = load_file(&file);
+                (file, policy)
+            })
+            .collect();
+        PolicySet::assemble(loaded)
+    }
 
+    /// The set the board's log holds (week 6, design decision 16): each
+    /// task type's policy document, checked as a file would be, and the set
+    /// checked as a directory would be. A broken document names the type
+    /// as `board:<type>` in place of a file.
+    pub fn from_docs<'a>(
+        docs: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    ) -> Result<PolicySet, LoadError> {
+        let loaded = docs
+            .into_iter()
+            .map(|(task_type, doc)| {
+                let policy = Policy::from_value(doc).and_then(|policy| {
+                    if policy.task_type() == task_type {
+                        Ok(policy)
+                    } else {
+                        Err(format!(
+                            "type {} is stored as {task_type}",
+                            policy.task_type()
+                        ))
+                    }
+                });
+                (PathBuf::from(format!("board:{task_type}")), policy)
+            })
+            .collect();
+        PolicySet::assemble(loaded)
+    }
+
+    /// Check a set: each policy on its own first, then the rules between
+    /// them. Fails with every problem, each under the file it came from.
+    fn assemble(loaded: Vec<(PathBuf, Result<Policy, String>)>) -> Result<PolicySet, LoadError> {
         let mut set = PolicySet::default();
         // Which file defined each type, to name both when one repeats (as
         // `x.yaml` and `x.yml` can).
         let mut defined_in: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut errors = Vec::new();
-        for file in files {
-            match load_file(&file) {
+        for (file, loaded) in loaded {
+            match loaded {
                 Ok(policy) => match defined_in.get(policy.task_type()) {
                     Some(first) => errors.push(PolicyError {
                         reason: format!(
@@ -596,11 +681,24 @@ impl PolicySet {
             }
         }
         if errors.is_empty() {
+            set.sources = defined_in;
             Ok(set)
         } else {
             errors.sort_by(|a, b| a.file.cmp(&b.file));
             Err(LoadError { errors })
         }
+    }
+
+    /// Where a type was defined: its file, or `board:<type>` for a set read
+    /// from the board's log. `None` for an unknown type or a set built with
+    /// [`PolicySet::from_policies`].
+    pub fn source(&self, task_type: &str) -> Option<&Path> {
+        self.sources.get(task_type).map(PathBuf::as_path)
+    }
+
+    /// Every policy, in type order.
+    pub fn iter(&self) -> impl Iterator<Item = &Policy> {
+        self.policies.values()
     }
 
     /// A spawn rule may only name types the set knows, and only types a
@@ -629,6 +727,7 @@ impl PolicySet {
                 .into_iter()
                 .map(|p| (p.task_type.clone(), p))
                 .collect(),
+            sources: BTreeMap::new(),
         }
     }
 

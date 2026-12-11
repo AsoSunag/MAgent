@@ -20,7 +20,7 @@ import { z } from "zod";
 import { BoardError, type BoardClient, type TaskPatch } from "./board.js";
 import { forgetClaim, writeClaim } from "./claim.js";
 import { Leases, NotHeld, leaseMsOf } from "./leases.js";
-import { TaskState, type CommandBody, type Task, type Transcript, type Worker } from "./schemas.js";
+import { TaskState, type CommandBody, type Event, type Task, type Transcript, type Worker } from "./schemas.js";
 import { UNTRUSTED_INSTRUCTIONS, markDepResult, markEvent, markTask } from "./untrusted.js";
 
 export const SERVER_NAME = "magent";
@@ -29,9 +29,16 @@ export const SERVER_VERSION = "0.1.0";
 /** `list_tasks` answers at most this many tasks per call. */
 export const MAX_PAGE = 200;
 export const DEFAULT_PAGE = 50;
-/** `get_task` answers at most this many of the newest events. */
+/** `get_task` answers at most this many events per call. */
 export const MAX_EVENTS = 500;
 export const DEFAULT_EVENTS = 50;
+/**
+ * Keep a `get_task` answer under this many characters, about 15,000 tokens:
+ * Claude Code caps a tool result at 25,000 tokens by default, and claude.ai
+ * and Claude Desktop at about 150,000 characters. A full answer that is
+ * longer comes back in summary mode, which says so.
+ */
+export const MAX_ANSWER_CHARS = 60_000;
 /** `run_tree` follows parents up at most this far. */
 export const MAX_DEPTH = 32;
 
@@ -117,6 +124,15 @@ export class BadArguments extends Error {
   override readonly name = "BadArguments";
 }
 
+const TOO_LONG =
+  "The full answer is too long for one tool result, so this is the summary. Read the task alone, " +
+  "or its events in smaller pages with events_limit and events_offset.";
+
+/** Whether an answer stays under {@link MAX_ANSWER_CHARS} as the tool sends it. */
+function fits(value: Record<string, unknown>): boolean {
+  return JSON.stringify(value, null, 2).length <= MAX_ANSWER_CHARS;
+}
+
 /** The fields Claude needs to pick a task from a list. */
 export function summary(task: Task): Record<string, unknown> {
   return {
@@ -127,6 +143,33 @@ export function summary(task: Task): Record<string, unknown> {
     parent: task.parent,
     ...(task.priority !== undefined ? { priority: task.priority } : {}),
     ...(task.holder ? { holder: task.holder } : {}),
+  };
+}
+
+/**
+ * A task without its contents, for summary mode: where it stands, and
+ * whether a result or feedback waits, but not the inputs, the result or the
+ * feedback themselves.
+ */
+export function taskSummary(task: Task): Record<string, unknown> {
+  const more = task as Record<string, unknown>;
+  return {
+    ...summary(task),
+    version: task.version,
+    deps: task.deps ?? [],
+    has_submission: more.submission !== null && more.submission !== undefined,
+    has_feedback: typeof more.feedback === "string",
+  };
+}
+
+/** An event without its payload, for summary mode: what happened, when, and who did it. */
+export function eventSummary(event: Event): Record<string, unknown> {
+  return {
+    id: event.id,
+    version: (event as Record<string, unknown>).version ?? null,
+    at: event.at,
+    actor: event.actor,
+    type: event.kind.type,
   };
 }
 
@@ -248,17 +291,55 @@ class Identity {
 export class Session {
   readonly identity: Identity;
   readonly leases: Leases;
+  /** When a tool was last called, by `now()`. */
+  private lastUsed: number;
+  private idleTimer: NodeJS.Timeout | undefined;
 
   constructor(
     readonly board: BoardClient,
-    log: (line: string) => void = () => undefined,
+    private readonly log: (line: string) => void = () => undefined,
+    private readonly now: () => number = Date.now,
   ) {
     this.identity = new Identity(board);
     this.leases = new Leases(board, log);
+    this.lastUsed = now();
+  }
+
+  /** A tool was called: the session is in use. */
+  touch(): void {
+    this.lastUsed = this.now();
+  }
+
+  /**
+   * The idle cap over stdio (week 6, a week 5 carry-over): once no tool has
+   * been called for `idleMs`, stop the claims' heartbeats, so their leases
+   * expire and the board's sweeper puts the tasks back, as when the session
+   * ends. Without it, a session left open would keep its claims as long as
+   * the server ran. Over HTTP, http.ts sweeps idle sessions the same way.
+   */
+  watchIdle(idleMs: number): void {
+    clearInterval(this.idleTimer);
+    const check = async (): Promise<void> => {
+      if (this.now() - this.lastUsed < idleMs) return;
+      const minutes = Math.round(idleMs / 60_000);
+      const reason =
+        `this session called no tool for ${minutes >= 1 ? `${String(minutes)} minute(s)` : `${String(idleMs)} ms`}, ` +
+        "so the server stopped its heartbeats and the lease expired or will expire";
+      const count = await this.leases.letGo(reason);
+      if (count > 0) this.log(`idle: stopped the heartbeats of ${String(count)} claim(s); the leases will expire`);
+    };
+    this.idleTimer = setInterval(
+      () => {
+        void check();
+      },
+      Math.min(60_000, Math.max(50, Math.floor(idleMs / 4))),
+    );
+    this.idleTimer.unref();
   }
 
   /** Stop every heartbeat. The leases expire on the board, and its sweeper puts the tasks back. */
   close(): Promise<void> {
+    clearInterval(this.idleTimer);
     return this.leases.stop();
   }
 }
@@ -272,6 +353,12 @@ export interface ServerOptions {
    * left out, no claim context is written.
    */
   claimDir?: string;
+  /**
+   * Let the claims go after this long without a tool call (stdio; main.ts
+   * passes --idle-minutes). Left out, claims are held until the
+   * connection closes.
+   */
+  idleMs?: number;
 }
 
 /**
@@ -280,6 +367,7 @@ export interface ServerOptions {
  */
 export function createServer(board: BoardClient, options: ServerOptions = {}): McpServer {
   const session = new Session(board, options.log);
+  if (options.idleMs !== undefined) session.watchIdle(options.idleMs);
   const server = serverFor(session, options);
   // A closed connection stops the heartbeats; the leases expire on the board.
   server.server.onclose = () => {
@@ -302,6 +390,7 @@ export function serverFor(session: Session, options: ServerOptions = {}): McpSer
   const guarded: Guard =
     (handler) =>
     async (args, ctx): Promise<ToolResult | InputRequiredResult> => {
+      session.touch();
       try {
         const user = await identity.check();
         const value = await handler(args, user, ctx);
@@ -365,25 +454,39 @@ export function serverFor(session: Session, options: ServerOptions = {}): McpSer
     {
       title: "Get a task",
       description:
-        "One task in full: its inputs, state, deps, parent, holder, the result awaiting approval and the " +
-        "latest feedback. With events: true, also its newest events (claims, submits, comments, approvals), " +
-        `oldest first, at most events_limit (default ${DEFAULT_EVENTS}).`,
+        "One task: its inputs, state, deps, parent, holder, the result awaiting approval and the latest feedback. " +
+        "With events: true, also its history (claims, submits, comments, approvals), oldest first, one page of " +
+        `at most events_limit (default ${DEFAULT_EVENTS}) ending with the newest; events_offset skips that many ` +
+        "of the newest, to page back, and next_events_offset says where the older page starts. " +
+        "With summary: true, the task and its events come without their contents (no inputs, results, " +
+        "comments or feedback): what happened, when and by whom. A full answer too long for one tool result " +
+        "comes back as a summary with truncated: true; read the page again in parts with a smaller events_limit.",
       inputSchema: z.object({
         id: z.string().min(1).describe("The task id"),
         events: z.boolean().default(false).describe("Also return the task's history"),
         events_limit: z.number().int().min(1).max(MAX_EVENTS).default(DEFAULT_EVENTS),
+        events_offset: z.number().int().min(0).default(0).describe("Newest events to skip, to page back"),
+        summary: z.boolean().default(false).describe("Leave out inputs, results, comments and feedback"),
       }),
       annotations: READ_ONLY,
     },
-    guarded(async ({ id, events, events_limit }, user) => {
-      const task = markTask(await board.task(id), user);
-      if (!events) return { task };
+    guarded(async ({ id, events, events_limit, events_offset, summary: brief }, user) => {
+      const task = await board.task(id);
+      if (!events) {
+        const full = { task: markTask(task, user) };
+        if (brief) return { task: taskSummary(task) };
+        return fits(full) ? full : { task: taskSummary(task), truncated: true, hint: TOO_LONG };
+      }
       const all = await board.events(id);
-      return {
-        task,
-        events_total: all.length,
-        events: all.slice(-events_limit).map((event) => markEvent(event, user)),
-      };
+      const end = Math.max(0, all.length - events_offset);
+      const start = Math.max(0, end - events_limit);
+      const page = all.slice(start, end);
+      const paging: Record<string, unknown> = { events_total: all.length, events_offset };
+      if (start > 0) paging.next_events_offset = all.length - start;
+      const summarised = { task: taskSummary(task), ...paging, events: page.map(eventSummary) };
+      if (brief) return summarised;
+      const full = { task: markTask(task, user), ...paging, events: page.map((event) => markEvent(event, user)) };
+      return fits(full) ? full : { ...summarised, truncated: true, hint: TOO_LONG };
     }),
   );
 

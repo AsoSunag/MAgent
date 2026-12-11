@@ -343,6 +343,23 @@ pub fn event_line(event: &Event) -> String {
         }
         EventKind::WorkerDisabled { reason } => opt(reason.clone()),
         EventKind::WorkerEnabled => String::new(),
+        EventKind::PolicyCreated { policy, source } => {
+            let rung = policy
+                .get("autonomy")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            match source {
+                Some(source) => format!("at {rung}, from {source}"),
+                None => format!("at {rung}"),
+            }
+        }
+        EventKind::AutonomyChanged {
+            from,
+            to,
+            reason,
+            channel,
+            ..
+        } => format!("{from:?} to {to:?} through {channel}: {reason}"),
         EventKind::WorkerVersionChanged { from, to } => format!("{from} -> {to}"),
         EventKind::WorkerTokenRotated { token } => format!("token {token}"),
         EventKind::CommandRejected { rule, reason, .. } => format!("{rule}: {reason}"),

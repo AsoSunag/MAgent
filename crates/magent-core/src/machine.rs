@@ -587,6 +587,8 @@ pub enum ApplyError {
         event: &'static str,
         reason: &'static str,
     },
+    #[error("{event} event does not fit the policy: {reason}")]
+    InvalidPolicyEvent { event: &'static str, reason: String },
     #[error("{event} event does not belong in a {stream} stream")]
     WrongStream {
         event: &'static str,
@@ -603,7 +605,12 @@ pub enum ApplyError {
 /// corrupt log fails instead of folding into a wrong projection.
 pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyError> {
     let name = event.kind.name();
-    if event.stream() != Stream::Task || event.kind.stream() == Some(Stream::Worker) {
+    if event.stream() != Stream::Task
+        || event
+            .kind
+            .stream()
+            .is_some_and(|stream| stream != Stream::Task)
+    {
         return Err(ApplyError::WrongStream {
             event: name,
             stream: "task",
@@ -740,6 +747,8 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
         | EventKind::WorkerEnabled
         | EventKind::WorkerVersionChanged { .. }
         | EventKind::WorkerTokenRotated { .. }
+        | EventKind::PolicyCreated { .. }
+        | EventKind::AutonomyChanged { .. }
         // Both handled before the version check.
         | EventKind::TaskCreated { .. }
         | EventKind::CommandRejected { .. } => unreachable!("handled above")
@@ -757,7 +766,12 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
 /// change from the version on record), so a corrupt log fails here.
 pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Worker>, ApplyError> {
     let name = event.kind.name();
-    if event.stream() != Stream::Worker || event.kind.stream() == Some(Stream::Task) {
+    if event.stream() != Stream::Worker
+        || event
+            .kind
+            .stream()
+            .is_some_and(|stream| stream != Stream::Worker)
+    {
         return Err(ApplyError::WrongStream {
             event: name,
             stream: "worker",
@@ -847,6 +861,8 @@ pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Work
         | EventKind::ResultRejected { .. }
         | EventKind::ResultApplied { .. }
         | EventKind::TranscriptExpired { .. }
+        | EventKind::PolicyCreated { .. }
+        | EventKind::AutonomyChanged { .. }
         // Handled before the version check.
         | EventKind::WorkerRegistered { .. }
         | EventKind::CommandRejected { .. } => unreachable!("handled above"),

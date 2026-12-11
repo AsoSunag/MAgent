@@ -1,0 +1,46 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: event
+---
+{
+  "seq": 1,
+  "id": "01M9AE35M000000000000009RH",
+  "task_id": null,
+  "policy": "chore",
+  "version": 1,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "system"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "policy_created",
+    "policy": {
+      "approve": {
+        "kinds": [
+          "human"
+        ]
+      },
+      "autonomy": "L0",
+      "claim": {
+        "kinds": [
+          "human"
+        ]
+      },
+      "create": {
+        "kinds": [
+          "human"
+        ]
+      },
+      "input_schema": {
+        "type": "object"
+      },
+      "lease_seconds": 600,
+      "transcripts": {
+        "retain_days": 90
+      },
+      "type": "chore"
+    },
+    "source": "policies/chore.yaml"
+  }
+}

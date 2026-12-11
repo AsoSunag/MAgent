@@ -1,0 +1,31 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: event
+---
+{
+  "seq": 2,
+  "id": "01M9AE35M000000000000009RJ",
+  "task_id": null,
+  "policy": "chore",
+  "version": 2,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "human",
+    "id": "gautier"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "autonomy_changed",
+    "from": "L0",
+    "to": "L1",
+    "reason": "every chore approved since week 5",
+    "channel": "cli",
+    "evidence": {
+      "submitted": 12,
+      "approved": 12,
+      "rejected": 0,
+      "applied": 0,
+      "resubmitted": 0
+    }
+  }
+}

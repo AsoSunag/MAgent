@@ -10,7 +10,7 @@ It has the read tools (day 1), the write tools (day 2) and the safety work (day 
 |---|---|---|
 | `inbox` | `GET /inbox` | The queued tasks your copilot may claim, newest first, and the results awaiting review (always empty for a copilot: you review them yourself) |
 | `list_tasks` | `GET /tasks` | Summaries (id, type, title, state, parent), newest first, filtered by `state` and `type`, paged with `offset` and `limit` (50 by default, 200 at most) |
-| `get_task` | `GET /tasks/{id}`, `/events` | One task in full; with `events: true`, its newest `events_limit` events (50 by default) |
+| `get_task` | `GET /tasks/{id}`, `/events` | One task in full; with `events: true`, a page of its events: the newest `events_limit` (50 by default), or older ones with `events_offset`. `summary: true` leaves out inputs, results, comments and feedback |
 | `task_types` | `GET /policies` | Each type's autonomy rung and input schema |
 | `run_tree` | `GET /tasks/{id}`, `GET /tasks` | The pipeline run a task belongs to, with every child under it |
 | `my_claims` | none | The tasks this session holds a claim on, with each lease's expiry |
@@ -22,11 +22,15 @@ It has the read tools (day 1), the write tools (day 2) and the safety work (day 
 | `submit_result` | `POST /leases/{id}/submit` | The task after the submit, usually `awaiting_approval`; asks you which uploaded transcripts to attach |
 | `release_task` | `POST /leases/{id}/release` | The task, back in the queue |
 
+A `get_task` answer stays under 60,000 characters, about 15,000 tokens, so it fits Claude Code's default tool result cap of 25,000 tokens (claude.ai and Claude Desktop allow about 150,000 characters). A full answer that would be longer, such as a history with a long result in it, comes back in summary mode with `truncated: true` and a hint to read it in smaller pages. `list_tasks` returns summaries only, at most 200 a page.
+
 The read tools are marked read-only; `update_task`, `cancel_task`, `submit_result` and `release_task` are marked destructive. A refusal comes back as a tool error that names the board's `rule`, `reason` and the `event` that records it, with a hint for a board that does not answer, 400, 401, 403, 404, 409 and 410.
 
 ### Claims and leases
 
 The server holds the lease, so Claude only names the task. A claim's first heartbeat starts the task, then the server renews the lease every third of its length until Claude submits or releases it. If the board refuses a result (it does not meet the type's output schema), the claim stays and Claude can submit again. If the board takes the lease back, for example because the task was cancelled, the heartbeat stops and the next submit says why. When the session ends, the heartbeats stop and the lease expires: the board's sweeper puts the task back in the queue. A claim from an earlier session cannot be submitted from a new one.
+
+A session left open but idle lets its claims go too: after `--idle-minutes` (60 by default) without a tool call, the server stops their heartbeats, the leases expire, and a later `submit_result` or `release_task` says why nothing was sent. Only tool calls count, so set it above the longest stretch you expect Claude to work on a claim without calling one. Over HTTP the same cap applies per token.
 
 Claude cannot approve the result, and neither can you: you submitted it through your copilot. Another person approves it with `board approve <task>`, or the admin does.
 

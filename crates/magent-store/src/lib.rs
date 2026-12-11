@@ -1,8 +1,9 @@
 //! SQLite event log, the `tasks` and `workers` projections and
 //! `rebuild_projection()`.
 //!
-//! The event log is the only source of truth. It holds one stream per task
-//! and one per worker; [`Store::append_worker`] is the worker streams'
+//! The event log is the only source of truth. It holds one stream per task,
+//! one per worker and one per task type's policy; [`Store::append_worker`]
+//! and [`Store::append_policy`] are the worker and policy streams'
 //! [`Store::append`], and the `tokens` table (hashes only) follows their
 //! `worker_token_rotated` events. [`Store::append`] writes new
 //! events and the task's new projection row in one transaction, guarded by
@@ -45,15 +46,29 @@ macro_rules! select_workers {
     };
 }
 
+/// A `SELECT` of every `policies` column, in `PolicyRow` order, then `$tail`.
+macro_rules! select_policies {
+    ($tail:literal) => {
+        concat!(
+            "SELECT task_type, autonomy, policy, revision FROM policies ",
+            $tail
+        )
+    };
+}
+
 mod error;
+mod policies;
 mod replay;
 mod rows;
+mod sessions;
 mod store;
 mod transcripts;
 mod workers;
 
 pub use error::StoreError;
+pub use policies::AppendedPolicy;
 pub use replay::{ProjectionDiff, Rebuilt};
+pub use sessions::StoredSession;
 pub use store::{Appended, NewChild, NewEvent, SampleGuard, Store, run_cancelled};
 pub use transcripts::{StoredTranscript, UploadGrant};
 pub use workers::{AppendedWorker, StoredToken, TokenOwner, WORKER_DISABLED};

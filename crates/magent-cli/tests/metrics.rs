@@ -303,6 +303,80 @@ async fn metrics_per_type_and_version() {
     assert_eq!(board(&["metrics", "--db", db, "--json"]), json_out);
 }
 
+/// Week 6, design decision 13: `GET /metrics/ladder` serves what
+/// `board metrics --json` prints, from the same function, so the web UI and
+/// the CLI never disagree.
+#[tokio::test]
+async fn the_ladder_route_serves_what_board_metrics_prints() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use http_body_util::BodyExt;
+    use magent_core::{NewWorker, WorkerKind};
+    use magent_server::{App, Config, Outcome, Principal, SystemClock, router};
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("board.sqlite");
+    fixed_log(&db).await;
+    let config = Config {
+        database: db.clone(),
+        data_dir: dir.path().join("board.data"),
+        policies: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies"),
+    };
+    let app = App::open(&config, std::sync::Arc::new(SystemClock))
+        .await
+        .unwrap();
+    let Outcome::WorkerAccepted {
+        token: Some(token), ..
+    } = app
+        .handle_as(
+            Principal::admin(),
+            Command::RegisterWorker(NewWorker {
+                id: WorkerId::from("gautier"),
+                kind: WorkerKind::Human,
+                owner: "gautier".into(),
+                capabilities: vec![],
+                version: "0".into(),
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("registered");
+    };
+    let get = |uri: &'static str| {
+        let request = Request::get(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let router = router(app.clone());
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let served = get("/metrics/ladder").await;
+    let one = get("/metrics/ladder?type=translate").await;
+    app.store().close().await;
+
+    let db = db.to_str().unwrap();
+    let printed: Value = serde_json::from_str(&board(&["metrics", "--db", db, "--json"])).unwrap();
+    assert_eq!(served, printed);
+    assert_eq!(served["by_type"].as_array().unwrap().len(), 4);
+    let printed_one: Value = serde_json::from_str(&board(&[
+        "metrics",
+        "--db",
+        db,
+        "--json",
+        "--type",
+        "translate",
+    ]))
+    .unwrap();
+    assert_eq!(one, printed_one);
+}
+
 #[test]
 fn metrics_refuses_a_missing_database() {
     let dir = tempfile::tempdir().unwrap();
@@ -371,6 +445,7 @@ impl Life {
                 id: log.mint(),
                 task_id: Some(self.id),
                 worker_id: None,
+                policy: None,
                 version: bumped,
                 at: log.now,
                 actor: actor.clone(),

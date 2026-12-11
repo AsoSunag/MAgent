@@ -21,6 +21,10 @@ pub enum StoreError {
     WorkerConflict { worker: WorkerId },
     #[error("worker {worker} is already registered")]
     WorkerExists { worker: WorkerId },
+    /// Another writer appended to the type's policy after the caller read
+    /// it, or created it first.
+    #[error("the policy of {task_type} changed since it was read")]
+    PolicyConflict { task_type: String },
     /// The token hash is already on record: the same secret twice.
     #[error("this token is already issued")]
     TokenTaken,

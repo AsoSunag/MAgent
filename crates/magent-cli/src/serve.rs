@@ -22,8 +22,9 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
         .with_writer(std::io::stderr)
         .init();
 
-    // Every policy is checked before the database is opened or the port
-    // bound, so a broken one stops the server at once. Workers are not read
+    // Every policy file is checked before the database is opened or the
+    // port bound, so a broken one stops the server at once; the files then
+    // seed the log with the types it does not know yet. Workers are not read
     // from any file: the admin registers them with `board worker register`.
     let config = Config {
         database: args.db.clone(),
@@ -36,6 +37,11 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
     let app = App::open(&config, Arc::new(SystemClock))
         .await
         .context("could not start the board")?;
+    // The types seeded into the log, and the files that differ from it: the
+    // log is the policy, so a changed file needs saying (week 6, DD 16).
+    for note in app.startup_notes() {
+        eprintln!("board: {note}");
+    }
     let listener = tokio::net::TcpListener::bind(args.addr)
         .await
         .with_context(|| format!("could not listen on {}", args.addr))?;

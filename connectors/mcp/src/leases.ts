@@ -187,6 +187,23 @@ export class Leases {
     }
   }
 
+  /**
+   * Stop every heartbeat and drop the claims, recording why, for a session
+   * idle past its cap: the leases expire on the board, its sweeper puts the
+   * tasks back, and a later submit or release says why nothing was sent.
+   * Returns how many claims were let go.
+   */
+  async letGo(reason: string): Promise<number> {
+    const keepers = [...this.keepers.values()];
+    await Promise.all(keepers.map((k) => k.pause()));
+    for (const keeper of keepers) {
+      if (this.keepers.get(keeper.held.task) !== keeper) continue;
+      this.keepers.delete(keeper.held.task);
+      this.lostClaims.set(keeper.held.task, reason);
+    }
+    return keepers.length;
+  }
+
   /** Stop every heartbeat, for a closed connection. The leases expire on the board. */
   async stop(): Promise<void> {
     await Promise.all([...this.keepers.values()].map((k) => k.pause()));
