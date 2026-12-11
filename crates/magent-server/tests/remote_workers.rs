@@ -521,6 +521,43 @@ async fn a_trusted_proxy_names_the_client_and_nobody_else_does() {
 }
 
 #[tokio::test]
+async fn only_a_trusted_proxy_says_a_worker_came_over_tls() {
+    let proxy: Cidr = "172.16.0.0/12".parse().unwrap();
+    let api = api_with(|app| app.with_trusted_proxies(vec![proxy])).await;
+    let seen_over_tls = |peer: &'static str| {
+        let api = &api;
+        async move {
+            let mut request = Request::get("/inbox")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", api.tokens.agent),
+                )
+                .header("X-Forwarded-Proto", "https")
+                .body(Body::empty())
+                .unwrap();
+            let addr: SocketAddr = peer.parse().unwrap();
+            request.extensions_mut().insert(ConnectInfo(addr));
+            let response = api.router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let one = api
+                .call(
+                    Method::GET,
+                    &format!("/workers/{AGENT}"),
+                    Some(&api.admin),
+                    None,
+                    NOWHERE,
+                )
+                .await;
+            one.body["seen"]["tls"].clone()
+        }
+    };
+    // A client that says https itself, over plain HTTP, is not believed...
+    assert_eq!(seen_over_tls("192.0.2.99:1").await, false);
+    // ...the board's proxy is.
+    assert_eq!(seen_over_tls("172.18.0.3:55000").await, true);
+}
+
+#[tokio::test]
 async fn the_tls_root_is_served_and_fingerprinted_in_invites() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root.crt");

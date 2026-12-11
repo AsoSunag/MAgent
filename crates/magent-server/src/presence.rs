@@ -5,7 +5,8 @@
 //! starts empty when the board starts and a replay never sees it. Each
 //! request that a worker's token or a person's session carries updates its
 //! worker's entry: the time, the client address (the TCP peer, or what a
-//! trusted proxy names) and whether it came through TLS at the proxy.
+//! trusted proxy names) and whether it came through TLS at the proxy (as
+//! a trusted proxy says in `X-Forwarded-Proto`; anyone else's is ignored).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -25,7 +26,8 @@ pub struct Seen {
     pub address: Option<IpAddr>,
     /// Whether the address is this machine's own (loopback).
     pub local: bool,
-    /// Whether the request came through TLS at the board's proxy.
+    /// Whether the request came through TLS at the board's proxy: only a
+    /// `--trusted-proxy` peer is believed.
     pub tls: bool,
 }
 

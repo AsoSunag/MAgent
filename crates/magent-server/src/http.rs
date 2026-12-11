@@ -123,7 +123,7 @@ use ulid::Ulid;
 use crate::app::{App, DepResult, HandleError, Outcome, Principal, Refusal};
 use crate::inbox::Inbox;
 use crate::join::{InviteRefusal, JOIN_CODE_PREFIX, JoinRefusal};
-use crate::limits::{client_address, counts_failures};
+use crate::limits::{client_address, counts_failures, from_trusted_proxy};
 use crate::presence::Seen;
 use crate::sessions::{CSRF_HEADER, SESSION_COOKIE, SESSION_HOURS, SignInRefusal};
 use crate::transcripts::{MAX_TRANSCRIPT_BYTES, UploadRefusal, UploadToken};
@@ -257,13 +257,15 @@ impl FromRequestParts<ApiState> for Caller {
         };
         match principal {
             Some(principal) => {
-                let address = client_address(parts, &state.app.limits().trusted_proxies);
-                state.app.presence().note(
-                    &principal.actor,
-                    state.app.now(),
-                    address,
-                    behind_tls(&parts.headers),
-                );
+                let trusted = &state.app.limits().trusted_proxies;
+                let address = client_address(parts, trusted);
+                // Any client can send `X-Forwarded-Proto`; the Workers tab
+                // shows `tls` as a fact, so only a trusted proxy's counts.
+                let tls = behind_tls(&parts.headers) && from_trusted_proxy(parts, trusted);
+                state
+                    .app
+                    .presence()
+                    .note(&principal.actor, state.app.now(), address, tls);
                 Ok(Caller(principal))
             }
             None => Err(ApiError::new(

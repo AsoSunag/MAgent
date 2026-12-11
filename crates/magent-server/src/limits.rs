@@ -139,6 +139,19 @@ pub fn client_address(parts: &Parts, trusted: &[Cidr]) -> Option<IpAddr> {
     Some(forwarded.map_or(peer, canonical))
 }
 
+/// Whether the request's TCP peer is one of the `trusted` proxies, so what
+/// it says in `X-Forwarded-*` headers can be believed. `false` for a
+/// request with no peer address.
+pub fn from_trusted_proxy(parts: &Parts, trusted: &[Cidr]) -> bool {
+    parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| {
+            let peer = canonical(peer.0.ip());
+            trusted.iter().any(|net| net.contains(peer))
+        })
+}
+
 /// Say once per process that a peer the board does not trust sent
 /// `X-Forwarded-For`. If that peer is the TLS proxy, every client behind it
 /// shares the proxy's address, so one client's bad tokens get all of them
