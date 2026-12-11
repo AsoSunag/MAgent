@@ -296,6 +296,67 @@ async fn only_an_admin_persons_session_reaches_the_registry() {
 }
 
 #[tokio::test]
+async fn an_admin_persons_session_never_takes_another_persons_worker() {
+    let board = board().await;
+    let (cookie, csrf, _) = board.sign_in(&board.tokens.human).await;
+    let session = || As::Session {
+        cookie: &cookie,
+        csrf: &csrf,
+    };
+    // Ana's human worker: a rotate or an invite would hand gautier a
+    // join code for ana's token, and ana's approvals.
+    for route in ["rotate-token", "invite"] {
+        let (status, body) = board
+            .call(
+                Method::POST,
+                &format!("/workers/ana/{route}"),
+                session(),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {body}");
+        assert_eq!(body["error"]["rule"], "registry.another_person", "{body}");
+    }
+    // Ana's token still works.
+    let (status, _) = board
+        .call(Method::GET, "/inbox", As::Bearer(&board.other), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // Nor a new human or copilot worker that acts as someone else.
+    for kind in ["human", "copilot"] {
+        let (status, body) = board
+            .call(
+                Method::POST,
+                &format!("/workers/ana-{kind}/invite"),
+                session(),
+                Some(json!({"kind": kind, "owner": "ana"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{kind}: {body}");
+    }
+    // The person's own copilot is theirs to rotate.
+    let (status, body) = board
+        .call(
+            Method::POST,
+            "/workers/gautier-copilot/rotate-token",
+            session(),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The admin token still may.
+    let (status, body) = board
+        .call(
+            Method::POST,
+            "/workers/ana/invite",
+            As::Bearer(&board.admin),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
 async fn a_rotate_from_the_ui_answers_with_a_join_code_not_a_token() {
     let board = board().await;
     let (cookie, csrf, _) = board.sign_in(&board.tokens.human).await;

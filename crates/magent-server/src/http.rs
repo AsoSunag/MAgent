@@ -110,7 +110,7 @@ use axum::routing::{get, post};
 use magent_core::{
     Actor, Autonomy, ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask,
     NewTaskType, NewWorker, PolicyRecord, Rejection, Task, TaskId, TaskPatch, TaskState,
-    TranscriptId, Worker, WorkerId,
+    TranscriptId, Worker, WorkerId, WorkerKind,
 };
 use magent_policy::{IntakeRule, Policy, check_type_name};
 use magent_store::{StoreError, StoredTranscript};
@@ -305,6 +305,40 @@ impl FromRequestParts<ApiState> for Registrar {
             principal.scope = magent_policy::Scope::Admin;
         }
         Ok(Registrar { principal, person })
+    }
+}
+
+impl Registrar {
+    /// From a session, rotate-token and invite never reach a worker that acts
+    /// as another person (a `human` or `copilot` someone else owns): its join
+    /// code would give the admin person that person's token, and so a way
+    /// round the rule that another person approves a result. The admin token
+    /// still may.
+    fn check_target(&self, id: &WorkerId, kind: WorkerKind, owner: &str) -> Result<(), ApiError> {
+        let acts_as_person = matches!(kind, WorkerKind::Human | WorkerKind::Copilot);
+        let own = matches!(&self.principal.actor, Actor::Human { id, .. } if id == owner);
+        if self.person && acts_as_person && !own {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "registry.another_person",
+                format!(
+                    "worker {id} acts as {owner}; only the admin token rotates or invites another person's worker"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`Registrar::check_target`] for a worker in the registry; one that
+    /// is not there is left to the command, which refuses it.
+    async fn check_existing(&self, state: &ApiState, id: &WorkerId) -> Result<(), ApiError> {
+        if !self.person {
+            return Ok(());
+        }
+        match state.app.store().worker(id).await? {
+            Some(worker) => self.check_target(id, worker.kind, &worker.owner),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1682,12 +1716,14 @@ async fn change_capabilities(
 
 async fn rotate_token(
     State(state): State<ApiState>,
-    Registrar { principal, person }: Registrar,
+    registrar: Registrar,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     empty_body(&body)?;
     let id = worker_id(&id);
+    registrar.check_existing(&state, &id).await?;
+    let Registrar { principal, person } = registrar;
     let command = Command::RotateToken { worker: id.clone() };
     if !person {
         return run(&state, principal, command, StatusCode::OK).await;
@@ -1743,12 +1779,13 @@ struct InviteAnswer {
 
 async fn invite_worker(
     State(state): State<ApiState>,
-    Registrar { principal, .. }: Registrar,
+    registrar: Registrar,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let id = worker_id(&id);
     let register = if body.is_empty() {
+        registrar.check_existing(&state, &id).await?;
         None
     } else {
         let InviteBody {
@@ -1757,6 +1794,7 @@ async fn invite_worker(
             capabilities,
             version,
         } = parse(&body)?;
+        registrar.check_target(&id, kind, &owner)?;
         Some(NewWorker {
             id: id.clone(),
             kind,
@@ -1765,7 +1803,7 @@ async fn invite_worker(
             version,
         })
     };
-    let body = invite_answer(&state, principal, &id, register).await?;
+    let body = invite_answer(&state, registrar.principal, &id, register).await?;
     Ok((StatusCode::CREATED, [no_store()], Json(body)).into_response())
 }
 
