@@ -14,9 +14,11 @@ mod authorize;
 mod policy;
 
 pub use authorize::{
-    Decision, Denial, DenyRule, Scope, authorize, authorize_as, check_scope, check_transcript_read,
+    Decision, Denial, DenyRule, Scope, authorize, authorize_as, authorize_policy, check_scope,
+    check_transcript_read,
 };
 pub use policy::{
-    ApproveRule, ClaimRule, CreateRule, GithubIntake, IntakeRule, LoadError, MAX_LEASE_SECONDS,
-    Policy, PolicyError, PolicySet, ReadRule, ReviewRule, Schema, SpawnRule, TranscriptsRule,
+    ApproveRule, ClaimRule, CreateRule, GithubIntake, IntakeRule, LoadError, MAX_DESCRIPTION_CHARS,
+    MAX_LEASE_SECONDS, Policy, PolicyError, PolicySet, ReadRule, ReviewRule, Schema, SpawnRule,
+    TEMPLATE_LEASE_SECONDS, TranscriptsRule, check_rung, check_type_name,
 };

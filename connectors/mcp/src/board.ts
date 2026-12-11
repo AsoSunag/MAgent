@@ -4,7 +4,18 @@
 
 import { z } from "zod";
 
-import { CommandBody, ErrorBody, Event, Inbox, PolicyInfo, Task, Transcript, type TaskState } from "./schemas.js";
+import {
+  CommandBody,
+  ErrorBody,
+  Event,
+  Inbox,
+  Ladder,
+  PolicyCommandBody,
+  PolicyInfo,
+  Task,
+  Transcript,
+  type TaskState,
+} from "./schemas.js";
 
 /** Every board request gives up after this long. */
 export const REQUEST_TIMEOUT_MS = 30_000;
@@ -57,6 +68,16 @@ export interface TaskPatch {
 /** Who the server says created a task: tasks Claude creates are marked as such. */
 export const SOURCE = { system: "mcp" } as const;
 
+/** A new task type, as `POST /policies` takes it. */
+export interface NewTaskType {
+  type: string;
+  autonomy: string;
+  reason: string;
+  description?: string;
+  input_schema?: Record<string, unknown>;
+  output_schema?: Record<string, unknown>;
+}
+
 export interface BoardClientOptions {
   url: string;
   token: string;
@@ -94,6 +115,27 @@ export class BoardClient {
 
   async events(id: string): Promise<Event[]> {
     return this.request(`/tasks/${encodeURIComponent(id)}/events`, z.array(Event));
+  }
+
+  /** The ladder's counts and rates for one task type. */
+  async ladder(taskType: string): Promise<Ladder> {
+    return this.request(`/metrics/ladder?type=${encodeURIComponent(taskType)}`, Ladder);
+  }
+
+  /** Create a task type from the chore template (week 6). Admin people only. */
+  async createTaskType(body: NewTaskType): Promise<PolicyCommandBody> {
+    return this.request("/policies", PolicyCommandBody, { method: "POST", body: { ...body, channel: "mcp" } });
+  }
+
+  /** Move a task type to another rung (week 6). Admin people only. */
+  async setRung(
+    taskType: string,
+    body: { to: string; reason: string; expected_revision?: number },
+  ): Promise<PolicyCommandBody> {
+    return this.request(`/policies/${encodeURIComponent(taskType)}/rung`, PolicyCommandBody, {
+      method: "POST",
+      body: { ...body, channel: "mcp" },
+    });
   }
 
   /** Every task type: its autonomy rung and input schema. */

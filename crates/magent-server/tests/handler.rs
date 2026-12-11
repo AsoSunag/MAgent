@@ -33,6 +33,7 @@ async fn harness() -> Harness {
     let config = Config {
         database: dir.path().join("board.sqlite"),
         data_dir: dir.path().join("board.data"),
+        admins: Vec::new(),
         policies: repo("policies"),
     };
     let app = App::open(&config, clock.clone()).await.expect("app starts");
@@ -422,6 +423,7 @@ async fn a_task_with_done_deps_is_queued() {
     let config = Config {
         database: dir.path().join("board.sqlite"),
         data_dir: dir.path().join("board.data"),
+        admins: Vec::new(),
         policies,
     };
     let app = App::open(&config, Arc::new(FakeClock::new(start())))
@@ -477,6 +479,7 @@ async fn startup_fails_fast_on_a_broken_policy() {
     let config = Config {
         database: database.clone(),
         data_dir: database.with_extension("data"),
+        admins: Vec::new(),
         policies,
     };
     let err = App::open(&config, Arc::new(FakeClock::new(start())))
@@ -496,6 +499,7 @@ async fn a_new_board_has_no_workers_until_registered() {
     let config = Config {
         database: dir.path().join("board.sqlite"),
         data_dir: dir.path().join("board.data"),
+        admins: Vec::new(),
         policies: repo("policies"),
     };
     let app = App::open(&config, Arc::new(FakeClock::new(start())))

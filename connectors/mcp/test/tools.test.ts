@@ -28,7 +28,9 @@ const WRITE_TOOLS = [
   "claim_task",
   "comment",
   "create_task",
+  "create_task_type",
   "release_task",
+  "set_rung",
   "submit_result",
   "update_task",
 ];

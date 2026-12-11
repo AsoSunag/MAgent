@@ -40,6 +40,7 @@ async fn open(dir: TempDir, policies: PathBuf) -> Harness {
     let config = Config {
         database: dir.path().join("board.sqlite"),
         data_dir: dir.path().join("board.data"),
+        admins: Vec::new(),
         policies,
     };
     let app = App::open(&config, clock.clone()).await.expect("app starts");

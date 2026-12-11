@@ -275,7 +275,8 @@ impl App {
         if principal.scope == magent_policy::Scope::Admin {
             return Ok(Ok(()));
         }
-        let Some(policy) = self.policies().get(&task.task_type) else {
+        let policies = self.policies();
+        let Some(policy) = policies.get(&task.task_type) else {
             return Ok(Err(UploadRefusal::NotReader(format!(
                 "no policy for task type {:?}",
                 task.task_type

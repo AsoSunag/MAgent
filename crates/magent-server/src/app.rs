@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use magent_core::{
     ADMIN_ID, Actor, Autonomy, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, NewTask,
-    Rejection, Task, TaskId, TaskState, TokenId, Worker, WorkerId, WorkerKind, child_key, decide,
-    decide_worker, plan_children,
+    PolicyRecord, Rejection, Task, TaskId, TaskState, TokenId, Worker, WorkerId, WorkerKind,
+    child_key, decide, decide_worker, plan_children,
 };
 use magent_policy::{
     Decision, Denial, LoadError, Policy, PolicySet, Scope, authorize_as, check_scope,
@@ -38,6 +38,10 @@ pub struct Config {
     /// first upload. `board serve` defaults it to the database's name with
     /// a `.data` extension.
     pub data_dir: PathBuf,
+    /// The people who may create task types and change rungs (week 6,
+    /// design decision 16), by the person id their human and copilot
+    /// workers act as (`owner`). The admin token always may.
+    pub admins: Vec<String>,
 }
 
 /// Why the server could not start.
@@ -92,7 +96,7 @@ impl Refusal {
         }
     }
 
-    fn to_event(&self, command: &Command) -> EventKind {
+    pub(crate) fn to_event(&self, command: &Command) -> EventKind {
         match self {
             Refusal::Policy(denial) => denial.to_event(command),
             Refusal::State(rejection) => rejection.to_event(command),
@@ -133,6 +137,12 @@ pub enum Outcome {
     /// A create whose `idempotency_key` an earlier create already used.
     /// Nothing is written; `task` is that earlier task as it is now.
     Existing { task: Task },
+    /// A policy command's event was appended to the type's policy stream,
+    /// and the running board now works with the new policy.
+    PolicyAccepted {
+        events: Vec<Event>,
+        policy: PolicyRecord,
+    },
 }
 
 /// The id of the human an admin token acts as. Its commands are recorded
@@ -161,7 +171,15 @@ impl Principal {
 #[derive(Clone)]
 pub struct App {
     store: Store,
-    policies: Arc<PolicySet>,
+    /// The policies the log holds. A policy command swaps in a new set, so
+    /// a running board picks up a new type or rung at once; each command
+    /// works on the set it read first.
+    policies: Arc<RwLock<Arc<PolicySet>>>,
+    /// Who may issue policy commands, besides the admin token.
+    admins: Arc<Vec<String>>,
+    /// Policy commands run one at a time: each checks the whole set as it
+    /// would be after it, then swaps it in.
+    policy_writes: Arc<tokio::sync::Mutex<()>>,
     clock: Arc<dyn Clock>,
     data_dir: Arc<PathBuf>,
     /// One monotonic generator for every task id the board mints, so ids
@@ -210,6 +228,8 @@ impl App {
                         kind: EventKind::PolicyCreated {
                             policy: policy.doc().clone(),
                             source: source.clone(),
+                            reason: None,
+                            channel: None,
                         },
                     };
                     match store.append_policy(task_type, None, vec![event]).await {
@@ -263,6 +283,7 @@ impl App {
         .map_err(StartError::BoardPolicies)?;
         let mut app = App::new(store, policies, clock, config.data_dir.clone());
         app.notes = Arc::new(notes);
+        app.admins = Arc::new(config.admins.clone());
         Ok(app)
     }
 
@@ -309,7 +330,9 @@ impl App {
     pub fn new(store: Store, policies: PolicySet, clock: Arc<dyn Clock>, data_dir: PathBuf) -> App {
         App {
             store,
-            policies: Arc::new(policies),
+            policies: Arc::new(RwLock::new(Arc::new(policies))),
+            admins: Arc::new(Vec::new()),
+            policy_writes: Arc::new(tokio::sync::Mutex::new(())),
             clock,
             data_dir: Arc::new(data_dir),
             task_ids: Arc::new(Mutex::new(ulid::Generator::new())),
@@ -337,8 +360,31 @@ impl App {
         &self.store
     }
 
-    pub fn policies(&self) -> &PolicySet {
-        &self.policies
+    /// The policies the board works with now. A policy command may swap in
+    /// a new set at any time: hold on to this one for one request.
+    pub fn policies(&self) -> Arc<PolicySet> {
+        self.policies
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Swap in the set a policy command just wrote to the log.
+    pub(crate) fn set_policies(&self, policies: PolicySet) {
+        *self
+            .policies
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(policies);
+    }
+
+    /// The people who may create task types and change rungs.
+    pub fn admins(&self) -> &[String] {
+        &self.admins
+    }
+
+    /// Serialise policy commands.
+    pub(crate) async fn policy_write_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.policy_writes.lock().await
     }
 
     /// The time on the handler's clock.
@@ -383,7 +429,8 @@ impl App {
                     StoreError::VersionConflict { .. }
                     | StoreError::LeaseTaken { .. }
                     | StoreError::WorkerConflict { .. }
-                    | StoreError::WorkerExists { .. },
+                    | StoreError::WorkerExists { .. }
+                    | StoreError::PolicyConflict { .. },
                 )) if attempt < MAX_ATTEMPTS => attempt += 1,
                 outcome => return outcome,
             }
@@ -406,6 +453,9 @@ impl App {
             if command.is_registry() {
                 return self.refuse_worker(&actor, &command, refusal, now).await;
             }
+            if command.is_policy() {
+                return self.refuse_policy(&actor, &command, refusal, now).await;
+            }
             return self
                 .refuse(command.task_id(), None, &actor, &command, refusal, now)
                 .await;
@@ -413,6 +463,11 @@ impl App {
         if command.is_registry() {
             return self.handle_registry(actor, command, now).await;
         }
+        if command.is_policy() {
+            return self.handle_policy(scope, actor, command, now).await;
+        }
+        // The policies as they are now, for the whole command.
+        let policies = self.policies();
 
         // 1. The task the command acts on.
         let (task_id, task_type, task) = match self.load_task(&command).await? {
@@ -426,7 +481,7 @@ impl App {
             }
             // An empty queue of a type the board does not know is a mistake
             // to report, not a queue to poll forever.
-            Loaded::NothingQueued { task_type } if self.policies.get(&task_type).is_none() => {
+            Loaded::NothingQueued { task_type } if policies.get(&task_type).is_none() => {
                 let refusal = Refusal::Policy(Denial::unknown_task_type(&task_type));
                 return self
                     .refuse(None, None, &actor, &command, refusal, now)
@@ -444,7 +499,7 @@ impl App {
         };
 
         // 2. Its type's policy, and the actor's own rights under it.
-        let Some(policy) = self.policies.get(&task_type) else {
+        let Some(policy) = policies.get(&task_type) else {
             let refusal = Refusal::Policy(Denial::unknown_task_type(&task_type));
             let id = task.as_ref().map(|t| t.id);
             return self
@@ -784,8 +839,9 @@ impl App {
             Ok(children) => children,
             Err(rejection) => return Ok(Err(rejection)),
         };
+        let policies = self.policies();
         for child in &children {
-            let Some(child_policy) = self.policies.get(&child.task.task_type) else {
+            let Some(child_policy) = policies.get(&child.task.task_type) else {
                 return Ok(Err(Rejection::InvalidPlan {
                     reason: format!(
                         "step {:?}: no policy for task type {:?}",
@@ -1000,6 +1056,7 @@ impl App {
         let current = self.store.worker(&id).await?;
 
         // A capability is a task type the board knows.
+        let policies = self.policies();
         let capabilities = match &command {
             Command::RegisterWorker(new) => Some(&new.capabilities),
             Command::ChangeCapabilities { capabilities, .. } => Some(capabilities),
@@ -1008,7 +1065,7 @@ impl App {
         if let Some(unknown) = capabilities
             .into_iter()
             .flatten()
-            .find(|c| self.policies.get(c).is_none())
+            .find(|c| policies.get(c).is_none())
         {
             let refusal = Refusal::Policy(Denial::unknown_task_type(unknown));
             return self.refuse_worker(&actor, &command, refusal, now).await;

@@ -98,6 +98,17 @@ pub struct ServeArgs {
     /// a later start, which issues no token, leaves the file as it is.
     #[arg(long, value_name = "PATH")]
     pub admin_token_file: Option<PathBuf>,
+    /// A person who may create task types and change rungs, by the person
+    /// id their human and copilot workers act as (the worker's owner).
+    /// Repeatable, or comma-separated in BOARD_ADMINS. The admin token
+    /// always may.
+    #[arg(
+        long = "admin",
+        value_name = "PERSON",
+        env = "BOARD_ADMINS",
+        value_delimiter = ','
+    )]
+    pub admins: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -420,7 +431,61 @@ pub enum PolicyCommand {
     /// git keeps a copy of what the log holds. Reads the database
     /// read-only, so it runs beside the server.
     Export(PolicyExportArgs),
+    /// Create a task type on a running board from the chore template:
+    /// people create it, a person or their copilot claims it, and another
+    /// person approves it. Admin people only (`board serve --admin`).
+    Create(PolicyCreateArgs),
+    /// Move a task type to another rung of the autonomy ladder on a running
+    /// board. The board records your reason and the type's approval and
+    /// rework counts. Admin people only.
+    Rung(PolicyRungArgs),
 }
+
+#[derive(Debug, Args)]
+pub struct PolicyCreateArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    /// The new type's name: lowercase letters, digits, `-`, `_` and `.`.
+    #[arg(value_name = "TYPE")]
+    pub name: String,
+    /// The rung it starts on. L0 to L2 wait for a person's approval; L3
+    /// and L4 need --output-schema.
+    #[arg(long, value_parser = RUNGS, default_value = "L0")]
+    pub rung: String,
+    /// What the type is for, in a sentence.
+    #[arg(long)]
+    pub description: Option<String>,
+    /// A file holding the JSON Schema of a task's inputs. Defaults to any
+    /// object.
+    #[arg(long, value_name = "FILE")]
+    pub input_schema: Option<PathBuf>,
+    /// A file holding the JSON Schema of a result.
+    #[arg(long, value_name = "FILE")]
+    pub output_schema: Option<PathBuf>,
+    /// Why, for the type's history.
+    #[arg(long)]
+    pub reason: String,
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyRungArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    #[arg(value_name = "TYPE")]
+    pub task_type: String,
+    /// The rung to move it to.
+    #[arg(value_name = "RUNG", value_parser = RUNGS)]
+    pub to: String,
+    /// Why, for the type's history: what the ladder shows, say.
+    #[arg(long)]
+    pub reason: String,
+    /// The policy's revision you decided on (`GET /policies`): refused if
+    /// someone changed the type since.
+    #[arg(long)]
+    pub expected_revision: Option<u64>,
+}
+
+const RUNGS: [&str; 5] = ["L0", "L1", "L2", "L3", "L4"];
 
 #[derive(Debug, Args)]
 pub struct PolicyExportArgs {

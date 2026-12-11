@@ -212,6 +212,13 @@ pub enum EventKind {
         /// for a type a person created on the board.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
+        /// Why a person created the type; absent for a seed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Where a person created it: `cli`, `ui` or `mcp`; absent for a
+        /// seed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
     },
     /// A person moved the type to another rung of the ladder (design
     /// decision 16). Records why, through which channel (`cli`, `ui` or

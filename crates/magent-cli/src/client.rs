@@ -13,8 +13,9 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
 use crate::args::{
-    ApproveArgs, ClaimArgs, CreateArgs, HealthArgs, HeartbeatArgs, Inputs, LeaseArgs, RegisterArgs,
-    RejectArgs, Remote, SubmitArgs, TaskArgs, TaskCommand, UpdateArgs, WorkerArgs, WorkerCommand,
+    ApproveArgs, ClaimArgs, CreateArgs, HealthArgs, HeartbeatArgs, Inputs, LeaseArgs,
+    PolicyCreateArgs, PolicyRungArgs, RegisterArgs, RejectArgs, Remote, SubmitArgs, TaskArgs,
+    TaskCommand, UpdateArgs, WorkerArgs, WorkerCommand,
 };
 use crate::claim::{self, ClaimFile};
 use crate::output::{
@@ -686,6 +687,71 @@ async fn worker_register(client: &Client, args: RegisterArgs) -> anyhow::Result<
     client.print(&reply, |r: WorkerReply| {
         output::worker_reply("registered", &r)
     })
+}
+
+// ---- board policy create / rung (week 6, design decision 16) ---------------
+
+/// What the board answers to a policy command.
+#[derive(serde::Deserialize)]
+struct PolicyReply {
+    policy: magent_core::PolicyRecord,
+}
+
+fn read_schema(path: &std::path::Path) -> anyhow::Result<Value> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("{}: not JSON", path.display()))
+}
+
+pub async fn policy_create(args: PolicyCreateArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    let mut body = json!({
+        "type": args.name,
+        "autonomy": args.rung,
+        "reason": args.reason,
+        "channel": "cli",
+    });
+    let fields = body.as_object_mut().expect("an object");
+    if let Some(description) = args.description {
+        fields.insert("description".into(), description.into());
+    }
+    if let Some(path) = &args.input_schema {
+        fields.insert("input_schema".into(), read_schema(path)?);
+    }
+    if let Some(path) = &args.output_schema {
+        fields.insert("output_schema".into(), read_schema(path)?);
+    }
+    let reply = client
+        .fetch(Method::POST, "/policies", &[], Some(body))
+        .await?;
+    client.print(&reply, |r: PolicyReply| {
+        format!(
+            "created task type {} at {:?} (revision {})",
+            r.policy.task_type, r.policy.autonomy, r.policy.revision
+        )
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub async fn policy_rung(args: PolicyRungArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    let mut body = json!({
+        "to": args.to,
+        "reason": args.reason,
+        "channel": "cli",
+    });
+    if let Some(revision) = args.expected_revision {
+        body["expected_revision"] = revision.into();
+    }
+    let path = format!("/policies/{}/rung", args.task_type);
+    let reply = client.fetch(Method::POST, &path, &[], Some(body)).await?;
+    client.print(&reply, |r: PolicyReply| {
+        format!(
+            "{} is now at {:?} (revision {})",
+            r.policy.task_type, r.policy.autonomy, r.policy.revision
+        )
+    })?;
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

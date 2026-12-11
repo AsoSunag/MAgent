@@ -31,8 +31,9 @@ impl App {
             Some(id) => self.store().worker(id).await?,
             None => None,
         };
+        let policies = self.policies();
         let allowed = |command: Command, task: &Task| {
-            let Some(policy) = self.policies().get(&task.task_type) else {
+            let Some(policy) = policies.get(&task.task_type) else {
                 return false;
             };
             check_scope(principal.scope, &command).is_ok()

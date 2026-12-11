@@ -33,6 +33,12 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
             .data_dir
             .clone()
             .unwrap_or_else(|| args.db.with_extension("data")),
+        admins: args
+            .admins
+            .iter()
+            .map(|a| a.trim().to_owned())
+            .filter(|a| !a.is_empty())
+            .collect(),
     };
     let app = App::open(&config, Arc::new(SystemClock))
         .await

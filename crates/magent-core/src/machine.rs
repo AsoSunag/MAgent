@@ -190,6 +190,9 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
     if cmd.is_registry() {
         return Err(invalid("a registry command is decided by decide_worker"));
     }
+    if cmd.is_policy() {
+        return Err(invalid("a policy command is decided by the handler"));
+    }
     if let Command::Create(new) = cmd {
         if task.is_some() {
             return Err(Rejection::AlreadyExists);
@@ -403,7 +406,9 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         | Command::ChangeCapabilities { .. }
         | Command::DisableWorker { .. }
         | Command::EnableWorker { .. }
-        | Command::RotateToken { .. } => unreachable!("refused above"),
+        | Command::RotateToken { .. }
+        | Command::CreateTaskType { .. }
+        | Command::SetRung { .. } => unreachable!("refused above"),
     }
 }
 

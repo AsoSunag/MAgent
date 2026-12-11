@@ -55,6 +55,12 @@ pub enum DenyRule {
     /// A read of a task's session transcripts by someone the type's
     /// `transcripts.read` rule does not allow (week 3, T2.4).
     TranscriptReader,
+    /// A policy command (create a type, change a rung) by anyone but an
+    /// admin person (week 6, design decision 16).
+    NotAdmin,
+    /// A policy command whose result would not be a valid policy: a bad
+    /// name, a bad schema, a rung above L2 with no output schema.
+    InvalidPolicy,
 }
 
 impl DenyRule {
@@ -74,6 +80,8 @@ impl DenyRule {
             DenyRule::SelfApproval => "policy.self_approval",
             DenyRule::NotApprover => "policy.approve_workers",
             DenyRule::TranscriptReader => "policy.transcript_read",
+            DenyRule::NotAdmin => "policy.admin_only",
+            DenyRule::InvalidPolicy => "policy.invalid_policy",
         }
     }
 
@@ -82,7 +90,10 @@ impl DenyRule {
     pub fn is_invalid_input(self) -> bool {
         matches!(
             self,
-            DenyRule::UnknownTaskType | DenyRule::InputSchema | DenyRule::OutputSchema
+            DenyRule::UnknownTaskType
+                | DenyRule::InputSchema
+                | DenyRule::OutputSchema
+                | DenyRule::InvalidPolicy
         )
     }
 }
@@ -101,6 +112,11 @@ impl Denial {
             DenyRule::UnknownTaskType,
             format!("no policy for task type {task_type:?}"),
         )
+    }
+
+    /// The refusal for a policy command whose result is not a valid policy.
+    pub fn invalid_policy(reason: impl Into<String>) -> Self {
+        Denial::new(DenyRule::InvalidPolicy, reason)
     }
 
     /// The `command_rejected` event that records this refusal.
@@ -165,6 +181,33 @@ pub fn check_scope(scope: Scope, command: &Command) -> Result<(), Denial> {
             DenyRule::Scope,
             format!("a {} token cannot {}", scope.as_str(), command.name()),
         ))
+    }
+}
+
+/// May `actor`, holding a token of `scope`, issue a policy command: create
+/// a task type or move one to another rung (week 6, design decision 16)?
+///
+/// Only an admin person may: the admin token, or a person named in
+/// `admins` (`board serve --admin`), whether at the CLI, signed in to the
+/// UI, or through their copilot, which acts as its owner. Never an agent, a
+/// connector or a pipeline, however the policy reads.
+pub fn authorize_policy(actor: &Actor, scope: Scope, admins: &[String]) -> Result<(), Denial> {
+    if scope == Scope::Admin {
+        return Ok(());
+    }
+    match actor {
+        Actor::Human { id, .. } if admins.iter().any(|admin| admin == id) => Ok(()),
+        Actor::Human { id, .. } => Err(Denial::new(
+            DenyRule::NotAdmin,
+            format!("only an admin person can change task types, and {id} is not one"),
+        )),
+        other => Err(Denial::new(
+            DenyRule::NotAdmin,
+            format!(
+                "only an admin person can change task types, and this {} is not a person",
+                other.kind().as_str()
+            ),
+        )),
     }
 }
 
@@ -274,6 +317,13 @@ fn check(
         | Command::DisableWorker { .. }
         | Command::EnableWorker { .. }
         | Command::RotateToken { .. } => return check_scope(scope, command),
+        // A policy command names no task's policy: see authorize_policy.
+        Command::CreateTaskType { .. } | Command::SetRung { .. } => {
+            return Err(Denial::new(
+                DenyRule::NotAdmin,
+                "a policy command is authorised by authorize_policy, against the board's admins",
+            ));
+        }
     };
     if !allowed.contains(&kind) {
         return Err(Denial::new(
@@ -323,7 +373,9 @@ fn check(
         | Command::ChangeCapabilities { .. }
         | Command::DisableWorker { .. }
         | Command::EnableWorker { .. }
-        | Command::RotateToken { .. } => Ok(()),
+        | Command::RotateToken { .. }
+        | Command::CreateTaskType { .. }
+        | Command::SetRung { .. } => Ok(()),
     }
 }
 

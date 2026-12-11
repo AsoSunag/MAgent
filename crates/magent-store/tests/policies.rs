@@ -31,6 +31,8 @@ fn created(h: &mut Harness, task_type: &str, autonomy: &str) -> NewEvent {
         kind: EventKind::PolicyCreated {
             policy: doc(task_type, autonomy),
             source: Some(format!("policies/{task_type}.yaml")),
+            reason: None,
+            channel: None,
         },
     }
 }
@@ -166,6 +168,8 @@ async fn leaving_l3_drops_the_review_sample_and_keeps_the_rest() {
         kind: EventKind::PolicyCreated {
             policy,
             source: None,
+            reason: None,
+            channel: None,
         },
     };
     let record = h

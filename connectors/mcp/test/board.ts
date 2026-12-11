@@ -69,6 +69,9 @@ export class Board {
         "127.0.0.1:0",
         "--sweep-ms",
         "100",
+        // gautier is an admin person: their copilot may create types and change rungs.
+        "--admin",
+        "gautier",
       ],
       { env: { ...process.env, RUST_LOG: "warn" }, stdio: ["ignore", "ignore", "pipe"] },
     );

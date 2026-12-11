@@ -76,6 +76,7 @@ async fn harness() -> Harness {
     let config = Config {
         database: dir.path().join("board.sqlite"),
         data_dir: dir.path().join("board.data"),
+        admins: Vec::new(),
         policies,
     };
     let clock = Arc::new(FakeClock::new(
@@ -628,6 +629,7 @@ async fn the_release_notes_run_spawns_its_tree() {
     let config = Config {
         database: dir.path().join("board.sqlite"),
         data_dir: dir.path().join("board.data"),
+        admins: Vec::new(),
         policies: common::repo("policies"),
     };
     let clock = Arc::new(FakeClock::new(

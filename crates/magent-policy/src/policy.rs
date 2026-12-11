@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use magent_core::{ActorKind, Autonomy, SpawnLimits, TypePolicy, WorkerId};
+use magent_core::{ActorKind, Autonomy, NewTaskType, SpawnLimits, TypePolicy, WorkerId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -14,6 +14,7 @@ pub const MAX_LEASE_SECONDS: i64 = 86_400;
 #[derive(Debug)]
 pub struct Policy {
     task_type: String,
+    description: Option<String>,
     autonomy: Autonomy,
     create: CreateRule,
     claim: ClaimRule,
@@ -261,6 +262,10 @@ impl Schema {
 struct PolicyFile {
     #[serde(rename = "type")]
     task_type: String,
+    /// What the type is for, in a sentence (week 6): shown by the UI and
+    /// the MCP server. Optional; seed files may leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
     autonomy: Autonomy,
     create: CreateRule,
     claim: ClaimRule,
@@ -284,6 +289,50 @@ impl IntakeRule {
     /// No intake at all: the type takes no outside work.
     pub fn is_empty(&self) -> bool {
         self.github.is_none()
+    }
+}
+
+/// The longest `description` a policy may hold.
+pub const MAX_DESCRIPTION_CHARS: usize = 500;
+
+/// The lease a type created on the board starts with: the chore's.
+pub const TEMPLATE_LEASE_SECONDS: i64 = 600;
+
+/// Whether `name` may name a new task type: 1 to 64 characters, lowercase
+/// letters, digits, `-`, `_` and `.`, starting with a letter or a digit, so
+/// it is also a safe file name for `board policy export`.
+pub fn check_type_name(name: &str) -> Result<(), String> {
+    let ok = (1..=64).contains(&name.len())
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+        && !name.contains("..");
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "type: {name:?} is not a task type name: use 1 to 64 lowercase letters, digits, \
+             '-', '_' and '.', starting with a letter or a digit"
+        ))
+    }
+}
+
+/// A rung above L2 applies results without a person, so the board must be
+/// able to check them: such a type needs an output schema (week 6, design
+/// decision 16). Checked when a person creates a type or moves it up, not
+/// when a file is loaded, so no existing policy stops loading.
+pub fn check_rung(autonomy: Autonomy, has_output_schema: bool) -> Result<(), String> {
+    if autonomy > Autonomy::L2 && !has_output_schema {
+        Err(format!(
+            "output_schema: a type at {autonomy:?} applies results without a person, so it needs an \
+             output schema; L0 to L2 do not"
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -314,6 +363,38 @@ impl Policy {
             serde_json::from_value(self.doc.clone()).expect("a checked document is a policy file");
         let body = serde_saphyr::to_string(&file).expect("a policy file serialises to YAML");
         format!("{EXPORT_HEADER}{body}")
+    }
+
+    /// A new type from the chore template (week 6, design decision 16):
+    /// people create it, a person (or their copilot) claims it, any other
+    /// person approves it, and a claim lasts ten minutes. The person picks
+    /// the name, the description, the rung and the schemas. Checked like a
+    /// file, plus [`check_type_name`] and [`check_rung`].
+    pub fn from_template(new: &NewTaskType) -> Result<Policy, String> {
+        check_type_name(&new.name)?;
+        check_rung(new.autonomy, new.output_schema.is_some())?;
+        let mut doc = serde_json::json!({
+            "type": new.name,
+            "autonomy": new.autonomy,
+            "create": { "kinds": ["human"] },
+            "claim": { "kinds": ["human"] },
+            "approve": { "kinds": ["human"] },
+            "lease_seconds": TEMPLATE_LEASE_SECONDS,
+            "input_schema": new
+                .input_schema
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({ "type": "object" })),
+        });
+        let fields = doc.as_object_mut().expect("an object");
+        if let Some(description) = new.description.as_deref().map(str::trim)
+            && !description.is_empty()
+        {
+            fields.insert("description".into(), description.into());
+        }
+        if let Some(output) = &new.output_schema {
+            fields.insert("output_schema".into(), output.clone());
+        }
+        Policy::from_value(&doc)
     }
 
     fn from_file(file: PolicyFile) -> Result<Policy, String> {
@@ -442,8 +523,18 @@ impl Policy {
             .map(Schema::compile)
             .transpose()
             .map_err(|e| format!("output_schema: {e}"))?;
+        if file
+            .description
+            .as_ref()
+            .is_some_and(|d| d.chars().count() > MAX_DESCRIPTION_CHARS)
+        {
+            return Err(format!(
+                "description: must be at most {MAX_DESCRIPTION_CHARS} characters"
+            ));
+        }
         Ok(Policy {
             task_type: file.task_type,
+            description: file.description,
             autonomy: file.autonomy,
             create: file.create,
             claim: file.claim,
@@ -466,6 +557,11 @@ impl Policy {
 
     pub fn task_type(&self) -> &str {
         &self.task_type
+    }
+
+    /// What the type is for, if its policy says.
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
     }
 
     pub fn autonomy(&self) -> Autonomy {

@@ -37,6 +37,7 @@ async fn seeded_board(dir: &Path) -> PathBuf {
     let config = Config {
         database: db.clone(),
         data_dir: dir.join("board.data"),
+        admins: Vec::new(),
         policies: repo("policies"),
     };
     let app = App::open(&config, Arc::new(SystemClock)).await.unwrap();
