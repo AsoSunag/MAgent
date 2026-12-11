@@ -24,6 +24,11 @@ function heading(language: string | undefined, range: string): string {
   return language === "fr" ? `# Notes de version ${range}` : `# Release notes ${range}`;
 }
 
+/** The line a fake adds for a reviewer's feedback: on one line, as plain text. */
+function revisedLine(feedback: string): string {
+  return `- Revised after review: ${feedback.replace(/\s+/g, " ").trim()}`;
+}
+
 export class FakeSummariser implements Summariser {
   readonly version = FAKE_VERSION;
   summarise({ pr, title, signal }: SummaryRequest): Promise<string> {
@@ -40,6 +45,9 @@ export class FakeDrafter implements Drafter {
     signal.throwIfAborted();
     this.requests.push(request);
     const lines = (request.summaries ?? []).map((s) => `- #${s.pr} ${s.summary}`);
+    // A redraft after a rejection adds one line from the feedback, so the
+    // review's diff shows a change, as a real model's answer would.
+    if (request.feedback !== undefined) lines.push(revisedLine(request.feedback));
     return Promise.resolve([heading(request.language, request.range), "", ...lines].join("\n"));
   }
 }
@@ -52,6 +60,7 @@ export class FakeTranslator implements Translator {
     signal.throwIfAborted();
     this.requests.push(request);
     const [first = "", ...rest] = request.markdown.split("\n");
+    if (request.feedback !== undefined) rest.push(revisedLine(request.feedback));
     const range = /^# (?:Notes de version|Release notes) (\S+)$/.exec(first)?.[1];
     if (range === undefined) return Promise.resolve(`[${request.language}] ${request.markdown}`);
     return Promise.resolve([heading(request.language, range), ...rest].join("\n"));
