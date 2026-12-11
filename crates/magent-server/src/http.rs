@@ -221,7 +221,7 @@ fn check_csrf(parts: &Parts, expected: &str) -> Result<(), ApiError> {
         .get(CSRF_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
-    if sent == Some(expected) {
+    if sent.is_some_and(|sent| same_secret(sent.as_bytes(), expected.as_bytes())) {
         Ok(())
     } else {
         Err(ApiError::new(
@@ -230,6 +230,12 @@ fn check_csrf(parts: &Parts, expected: &str) -> Result<(), ApiError> {
             "a signed-in write must send the session's CSRF token in X-CSRF-Token",
         ))
     }
+}
+
+/// Compare two secrets in time that depends only on their length, so the
+/// answer's timing says nothing about how many leading bytes matched.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
 // ---- request bodies --------------------------------------------------------
