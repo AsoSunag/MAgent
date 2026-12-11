@@ -14,7 +14,7 @@ cd MAgent
 docker compose --profile mcp up -d --wait   # the board, and the MCP server at http://127.0.0.1:7800/mcp
 ```
 
-`up` pulls the v1.2.0 images from GHCR. To run your clone's own code instead, set `MAGENT_TAG` to a tag no release uses, such as `dev`, and add `--build` to the `up` line.
+`up` pulls the v1.2.1 images from GHCR. To run your clone's own code instead, set `MAGENT_TAG` to a tag no release uses, such as `dev`, and add `--build` to the `up` line.
 
 ## 2. Register your copilot
 
