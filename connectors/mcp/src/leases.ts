@@ -18,6 +18,8 @@ export interface Held {
   /** The lease's length as the board granted it. */
   leaseMs: number;
   expiresAt: string;
+  /** The claim's `traceparent`, when the board traces: the parent of this claim's tool spans. */
+  traceparent?: string;
 }
 
 /** The lease length the board granted, by its clock: the claim event to the expiry. */
@@ -140,6 +142,11 @@ export class Leases {
     await keeper.beat();
     keeper.start();
     return keeper.lost;
+  }
+
+  /** The claim's `traceparent` on `task`, if this server holds one and the board traces. */
+  traceOf(task: string): string | undefined {
+    return this.keepers.get(task)?.held.traceparent;
   }
 
   /** The lease this server holds on `task`, if it holds one. */

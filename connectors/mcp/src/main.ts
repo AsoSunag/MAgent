@@ -10,18 +10,29 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { BoardClient } from "./board.js";
 import { ConfigError, USAGE, loadConfig, type HttpConfig, type StdioConfig } from "./config.js";
 import { serveHttp } from "./http.js";
+import { Tracing } from "./otel.js";
 import { createServer } from "./server.js";
 
 const log = (line: string): void => {
   console.error(`magent-mcp: ${line}`);
 };
 
+/** Tool spans join their runs' traces when OTEL_EXPORTER_OTLP_ENDPOINT is set (week 6). */
+const tracing = Tracing.fromEnv(process.env, "magent-mcp");
+if (tracing.on) {
+  log("exporting traces over OTLP");
+  // Send the last batch once nothing else is left to do.
+  process.once("beforeExit", () => {
+    void tracing.shutdown();
+  });
+}
+
 function stdio(config: StdioConfig): void {
   const board = new BoardClient({ url: config.boardUrl, token: config.boardToken });
   // Claude Code starts the server in the session's directory: claims leave
   // their context there for `board transcript hook`.
   const claimDir = process.env.MAGENT_CLAIM_DIR?.trim() || process.cwd();
-  serveStdio(() => createServer(board, { log, claimDir, idleMs: config.idleMs }), {
+  serveStdio(() => createServer(board, { log, claimDir, idleMs: config.idleMs, tracing }), {
     onerror: (error) => {
       log(error.message);
     },
@@ -32,14 +43,17 @@ function stdio(config: StdioConfig): void {
 async function http(config: HttpConfig): Promise<void> {
   // No claim context over HTTP: the server may run in a container or on
   // another machine, far from the session's directory.
-  const server = await serveHttp(config, { log });
+  const server = await serveHttp(config, { log, tracing });
   log(`serving ${new URL(config.boardUrl).origin} over Streamable HTTP at ${server.url}`);
   let stopping = false;
   const stop = (): void => {
     if (stopping) return;
     stopping = true;
     log("stopping: the claims' heartbeats stop and their leases will expire");
-    void server.close().then(() => process.exit(0));
+    void server
+      .close()
+      .then(() => tracing.shutdown())
+      .then(() => process.exit(0));
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);

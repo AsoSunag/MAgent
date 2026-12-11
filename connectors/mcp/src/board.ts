@@ -4,6 +4,7 @@
 
 import { z } from "zod";
 
+import { TRACEPARENT } from "./otel.js";
 import {
   CommandBody,
   ErrorBody,
@@ -143,8 +144,9 @@ export class BoardClient {
     return this.request("/policies", z.array(PolicyInfo));
   }
 
-  async createTask(task: NewTask): Promise<CommandBody> {
-    return this.command("POST", "/tasks", { ...task, source: SOURCE });
+  /** `traceparent`: the tool's span, which a create that starts a run continues (week 6). */
+  async createTask(task: NewTask, traceparent?: string): Promise<CommandBody> {
+    return this.command("POST", "/tasks", { ...task, source: SOURCE }, traceparent);
   }
 
   async updateTask(id: string, expectedVersion: number, patch: TaskPatch): Promise<CommandBody> {
@@ -180,9 +182,17 @@ export class BoardClient {
     return this.command("POST", `/leases/${encodeURIComponent(lease)}/release`, {});
   }
 
-  /** Submit `result`, attaching the uploaded transcripts the user confirmed. */
-  async submit(lease: string, result: unknown, transcripts: readonly string[] = []): Promise<CommandBody> {
-    return this.command("POST", `/leases/${encodeURIComponent(lease)}/submit`, { result, transcripts });
+  /**
+   * Submit `result`, attaching the uploaded transcripts the user confirmed.
+   * `traceparent`, the tool's span, makes the board's submit span its child.
+   */
+  async submit(
+    lease: string,
+    result: unknown,
+    transcripts: readonly string[] = [],
+    traceparent?: string,
+  ): Promise<CommandBody> {
+    return this.command("POST", `/leases/${encodeURIComponent(lease)}/submit`, { result, transcripts }, traceparent);
   }
 
   /** The transcripts uploaded on a live claim, attached or waiting, for its holder. */
@@ -190,16 +200,17 @@ export class BoardClient {
     return this.request(`/leases/${encodeURIComponent(lease)}/transcripts`, z.array(Transcript));
   }
 
-  private async command(method: string, path: string, body: unknown): Promise<CommandBody> {
-    return this.request(path, CommandBody, { method, body });
+  private async command(method: string, path: string, body: unknown, traceparent?: string): Promise<CommandBody> {
+    return this.request(path, CommandBody, { method, body, ...(traceparent === undefined ? {} : { traceparent }) });
   }
 
   private async request<S extends z.ZodType>(
     path: string,
     schema: S,
-    send: { method: string; body: unknown } = { method: "GET", body: undefined },
+    send: { method: string; body: unknown; traceparent?: string } = { method: "GET", body: undefined },
   ): Promise<z.infer<S>> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
+    if (send.traceparent !== undefined) headers[TRACEPARENT] = send.traceparent;
     const init: RequestInit = { method: send.method, headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) };
     if (send.body !== undefined) {
       init.body = JSON.stringify(send.body);

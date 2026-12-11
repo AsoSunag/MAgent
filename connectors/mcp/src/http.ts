@@ -24,6 +24,7 @@ import { createMcpHandler } from "@modelcontextprotocol/server";
 
 import { BoardClient } from "./board.js";
 import type { HttpConfig } from "./config.js";
+import type { Tracing } from "./otel.js";
 import { Session, serverFor } from "./server.js";
 
 /** The MCP endpoint's path. */
@@ -52,6 +53,8 @@ export interface HttpServerHandle {
 
 export interface HttpOptions {
   log?: (line: string) => void;
+  /** Tool spans in their runs' traces (week 6); off when left out. */
+  tracing?: Tracing;
   /** For tests: what "now" is when sweeping idle sessions. */
   now?: () => number;
   /** For tests: the board client for a token. */
@@ -74,7 +77,7 @@ export async function serveHttp(config: HttpConfig, options: HttpOptions = {}): 
       // fetch() below passes the request's session along with its token.
       const session = ctx.authInfo?.extra?.session;
       if (!(session instanceof Session)) throw new Error("no session for this request's token");
-      return serverFor(session, { log });
+      return serverFor(session, { log, ...(options.tracing === undefined ? {} : { tracing: options.tracing }) });
     },
     {
       onerror: (error) => {

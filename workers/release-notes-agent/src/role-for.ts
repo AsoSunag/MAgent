@@ -9,6 +9,7 @@ import {
   classifierRole,
   drafterRole,
   plannerRole,
+  planRole,
   type Role,
   summariserRole,
   translatorRole,
@@ -31,6 +32,8 @@ export function roleFor(config: Config): Role {
         return translatorRole(new FakeTranslator());
       case "classifier":
         return classifierRole(new FakeClassifier(), config.threshold);
+      case "plan":
+        return planRole(FAKE_VERSION);
     }
   }
   const model = config.model === undefined ? {} : { model: config.model };
@@ -45,5 +48,7 @@ export function roleFor(config: Config): Role {
       return translatorRole(new ClaudeTranslator(model));
     case "classifier":
       return classifierRole(new ClaudeClassifier(model), config.threshold);
+    case "plan":
+      return planRole();
   }
 }

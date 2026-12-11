@@ -8,7 +8,6 @@
 import {
   CLIENT_CAPABILITIES_META_KEY,
   McpServer,
-  createRequestStateCodec,
   inputRequired,
   inputResponse,
   isInputRequiredResult,
@@ -16,12 +15,14 @@ import {
   type InputRequiredResult,
   type ServerContext,
 } from "@modelcontextprotocol/server";
-import { randomBytes } from "node:crypto";
 import { z } from "zod";
 
 import { BoardError, type BoardClient, type NewTaskType, type TaskPatch } from "./board.js";
 import { forgetClaim, writeClaim } from "./claim.js";
 import { Leases, NotHeld, leaseMsOf } from "./leases.js";
+import { attr, executeTool, type OpenSpan, Tracing } from "./otel.js";
+import { REQUEST_STATE, stateCodec } from "./request-state.js";
+import { DEFAULT_CLASSIFY_WAIT_MS, MAX_STEPS, PlanArgs, PlanError, createPlan } from "./plan.js";
 import { TaskState, type CommandBody, type Event, type Task, type Transcript, type Worker } from "./schemas.js";
 import { UNTRUSTED_INSTRUCTIONS, markDepResult, markEvent, markTask } from "./untrusted.js";
 
@@ -52,7 +53,8 @@ review, \`get_task\` to read one, and \`task_types\` for what each type expects.
 To work a task: \`claim_task\`, do the work, then \`submit_result\` with a
 result that meets the type's output schema, or \`release_task\` to give it
 back. This server keeps the claim alive while you work; a person then reviews
-the result on the board.
+the result on the board. To put a plan the user made with you on the board,
+\`create_plan\`: the user confirms its steps before anything is created.
 
 ${UNTRUSTED_INSTRUCTIONS}`;
 
@@ -82,7 +84,12 @@ export function toolError(error: unknown): ToolResult {
     if (hint !== undefined) body.hint = hint;
     return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }], isError: true };
   }
-  if (error instanceof CopilotOnly || error instanceof NotHeld || error instanceof BadArguments) {
+  if (
+    error instanceof CopilotOnly ||
+    error instanceof NotHeld ||
+    error instanceof BadArguments ||
+    error instanceof PlanError
+  ) {
     return { content: [{ type: "text", text: error.message }], isError: true };
   }
   throw error;
@@ -361,6 +368,14 @@ export interface ServerOptions {
    * connection closes.
    */
   idleMs?: number;
+  /**
+   * The server's spans (week 6, design decision 14): tools that create,
+   * claim, submit or release a task are `execute_tool` spans in the run's
+   * trace. Off when left out.
+   */
+  tracing?: Tracing;
+  /** How long create_plan waits for classify-task's suggestions; 20 seconds when left out. */
+  classifyWaitMs?: number;
 }
 
 /**
@@ -388,7 +403,7 @@ export function serverFor(session: Session, options: ServerOptions = {}): McpSer
     {
       capabilities: { tools: {} },
       instructions: INSTRUCTIONS,
-      requestState: { verify: (state, ctx) => SEEN.verify(state, ctx) },
+      requestState: { verify: (state, ctx) => REQUEST_STATE.verify(state, ctx) },
     },
   );
   const { board, identity, leases } = session;
@@ -538,8 +553,37 @@ export function serverFor(session: Session, options: ServerOptions = {}): McpSer
     }),
   );
 
-  registerWriteTools(server, board, leases, guarded, { log, claimDir: options.claimDir });
+  registerWriteTools(server, board, leases, guarded, {
+    log,
+    claimDir: options.claimDir,
+    tracing: options.tracing ?? Tracing.off,
+  });
   registerPolicyTools(server, board, guarded);
+
+  server.registerTool(
+    "create_plan",
+    {
+      title: "Turn a plan into a run of tasks",
+      description:
+        "Turn a plan the user made with you (in a doc, an artifact, an issue or this conversation) into a run " +
+        `of tasks on the board: one chore (plan.step) per step, up to ${String(MAX_STEPS)}, with deps between steps. The ` +
+        "server asks classify-task for a suggested type per step, then shows the user every step with its " +
+        "suggestion in a form; nothing is created unless they tick the box. Each step becomes a chore that a " +
+        "person does or approves, whatever was suggested. Sending the same plan again returns the same run. " +
+        "Only call this when the user asked for their plan to go on the board.",
+      inputSchema: PlanArgs,
+      annotations: ADDS,
+    },
+    guarded((args, _user, ctx) =>
+      createPlan(args, ctx, {
+        board,
+        tracing: options.tracing ?? Tracing.off,
+        canAskUser: (c) => canAskUser(server, c),
+        classifyWaitMs: options.classifyWaitMs ?? DEFAULT_CLASSIFY_WAIT_MS,
+        log,
+      }),
+    ),
+  );
   return server;
 }
 
@@ -598,6 +642,22 @@ function attachForm(task: string, waiting: readonly Transcript[]): InputRequired
 interface WriteOptions {
   log: (line: string) => void;
   claimDir: string | undefined;
+  tracing: Tracing;
+}
+
+/**
+ * Run a board call in a tool's span and end it: `accepted`, or `refused`
+ * with the board's rule (never its reason, which can quote inputs).
+ */
+async function inSpan<T>(span: OpenSpan, call: () => Promise<T>): Promise<T> {
+  try {
+    const value = await call();
+    span.end("accepted");
+    return value;
+  } catch (error) {
+    span.end("refused", error instanceof BoardError ? { rule: error.rule } : {});
+    throw error;
+  }
 }
 
 function registerWriteTools(
@@ -608,6 +668,18 @@ function registerWriteTools(
   options: WriteOptions,
 ): void {
   const taskId = z.string().min(1).describe("The task id");
+  const { tracing } = options;
+  /**
+   * The span of a tool on a claimed task: a child of the claim's span. None
+   * when the board answered the claim with no trace (tracing is off there),
+   * so a tool never starts a trace of its own beside the run's.
+   */
+  const claimSpan = (tool: string, task: string, parent: string | undefined, startTime?: Date): OpenSpan =>
+    executeTool(parent === undefined ? Tracing.off : tracing, tool, {
+      parent,
+      ...(startTime === undefined ? {} : { startTime }),
+      attributes: { [attr.TASK_ID]: task },
+    });
 
   server.registerTool(
     "create_task",
@@ -629,8 +701,18 @@ function registerWriteTools(
       annotations: ADDS,
     },
     guarded(async (task, user) => {
+      // A task with no parent starts a run: this tool's span is its trace's
+      // root, and the board's create continues it. A child joins its run's
+      // trace on the board's side, so it gets no span here.
+      const span = executeTool(task.parent === undefined ? tracing : Tracing.off, "create_task", {
+        attributes: { [attr.TASK_TYPE]: task.task_type },
+      });
       // No inputs is an empty object, as the CLI sends: the board reads a missing field as null.
-      const body = await board.createTask({ ...task, inputs: task.inputs ?? {} });
+      const body = await inSpan(span, async () => {
+        const done = await board.createTask({ ...task, inputs: task.inputs ?? {} }, span.traceparent);
+        if (done.task !== null) span.set({ [attr.TASK_ID]: done.task.id });
+        return done;
+      });
       // A repeated create writes no event and returns the task it made first.
       return { ...outcome(body, user), created: body.events.length > 0 };
     }),
@@ -713,17 +795,25 @@ function registerWriteTools(
       if ((id === undefined) === (task_type === undefined)) {
         throw new BadArguments("Give either id or task_type, not both and not neither.");
       }
+      const started = new Date();
       const body = id !== undefined ? await board.claimTask(id) : await board.claimNext(task_type ?? "");
       if (body === null) return { claimed: false, reason: `No ${task_type ?? ""} task is queued that you may claim.` };
       if (body.task === null || body.lease === undefined) {
         throw new BoardError(200, "unexpected_answer", "the board answered a claim without the task or the lease");
       }
+      // The claim's span is known only once the board answers: this tool's
+      // span is its child, back-dated to when the tool began.
+      const traceparent = body.trace?.traceparent;
+      const span = claimSpan("claim_task", body.task.id, traceparent, started);
+      span.set({ [attr.TASK_TYPE]: body.task.task_type, [attr.LEASE_ID]: body.lease.id });
       const lost = await leases.hold({
         task: body.task.id,
         lease: body.lease.id,
         leaseMs: leaseMsOf(body),
         expiresAt: body.lease.expires_at,
+        ...(traceparent === undefined ? {} : { traceparent }),
       });
+      span.end(lost === undefined ? "claimed" : "lost");
       if (lost !== undefined) {
         return { claimed: false, reason: `The board took the claim back at once: ${lost}` };
       }
@@ -819,10 +909,13 @@ function registerWriteTools(
         }
       }
       let used = "";
-      const body = await leases.end(id, (held) => {
-        used = held;
-        return board.submit(held, result, attach);
-      });
+      const span = claimSpan("submit_result", id, leases.traceOf(id));
+      const body = await inSpan(span, () =>
+        leases.end(id, (held) => {
+          used = held;
+          return board.submit(held, result, attach, span.traceparent);
+        }),
+      );
       await forget(used);
       const answer = outcome(body, user);
       if (note !== undefined) answer.transcripts = note;
@@ -842,10 +935,13 @@ function registerWriteTools(
     },
     guarded(async ({ id }, user) => {
       let used = "";
-      const body = await leases.end(id, (held) => {
-        used = held;
-        return board.release(held);
-      });
+      const span = claimSpan("release_task", id, leases.traceOf(id));
+      const body = await inSpan(span, () =>
+        leases.end(id, (held) => {
+          used = held;
+          return board.release(held);
+        }),
+      );
       await forget(used);
       return outcome(body, user);
     }),
@@ -881,12 +977,8 @@ interface Seen {
   revision: number | null;
 }
 
-/**
- * Signs the request state: it comes back through the client. The key is this
- * process's own, as one process serves both rounds of a call (stdio, or the
- * HTTP server's sessions).
- */
-const SEEN = createRequestStateCodec<Seen>({ key: randomBytes(32) });
+/** Signs the request state, which comes back through the client (request-state.ts). */
+const SEEN = stateCodec<Seen>();
 
 /** The form asking the user to confirm one policy change; nothing is ticked. */
 function confirmForm(message: string, requestState?: string): InputRequiredResult {
