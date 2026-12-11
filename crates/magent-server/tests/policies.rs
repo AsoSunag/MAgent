@@ -33,6 +33,7 @@ async fn open(dir: &TempDir, policies: &Path) -> App {
     let config = Config {
         database: dir.path().join("board.sqlite"),
         data_dir: dir.path().join("board.data"),
+        admins: Vec::new(),
         policies: policies.to_path_buf(),
     };
     App::open(&config, clock).await.unwrap()
@@ -50,7 +51,7 @@ async fn the_files_seed_a_new_board_once() {
     assert_eq!(log.len(), files.len());
     for event in &log {
         let task_type = event.policy.as_deref().expect("a policy event");
-        let EventKind::PolicyCreated { policy, source } = &event.kind else {
+        let EventKind::PolicyCreated { policy, source, .. } = &event.kind else {
             panic!("{event:?}");
         };
         assert_eq!(event.actor, Actor::System);
@@ -68,7 +69,8 @@ async fn the_files_seed_a_new_board_once() {
     }
     assert!(app.startup_notes()[0].starts_with(&format!("seeded {} task type(s)", files.len())));
     // The board runs on the log's policies: the same set as the files.
-    let served: Vec<_> = app.policies().task_types().collect();
+    let set = app.policies();
+    let served: Vec<_> = set.task_types().collect();
     assert_eq!(served, files.task_types().collect::<Vec<_>>());
     for policy in app.policies().iter() {
         assert_eq!(policy.doc(), files.get(policy.task_type()).unwrap().doc());
@@ -122,7 +124,8 @@ async fn the_log_wins_over_a_changed_file_and_says_so() {
 
     // The file still says L2: the board keeps L3 and names the file.
     let again = open(&dir, &policies).await;
-    let policy = again.policies().get("release-notes.draft").unwrap();
+    let served = again.policies();
+    let policy = served.get("release-notes.draft").unwrap();
     assert_eq!(policy.autonomy(), Autonomy::L3);
     let notes = again.startup_notes();
     assert_eq!(notes.len(), 1, "{notes:?}");

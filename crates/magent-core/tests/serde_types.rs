@@ -490,6 +490,8 @@ fn policy_events_round_trip_and_are_frozen() {
                 "transcripts": { "retain_days": 90 },
             }),
             source: Some("policies/chore.yaml".into()),
+            reason: None,
+            channel: None,
         },
         EventKind::AutonomyChanged {
             from: Autonomy::L0,
@@ -556,4 +558,64 @@ fn week_1_events_still_read() {
     let again: serde_json::Value = serde_json::to_value(&event).unwrap();
     let original: serde_json::Value = serde_json::from_str(text).unwrap();
     assert_eq!(again, original);
+}
+
+/// Week 6 day 2: a type a person created carries the reason and the
+/// channel, and the policy commands keep their shape.
+#[test]
+fn a_person_created_type_and_the_policy_commands_are_frozen() {
+    let mut event = event(
+        1,
+        EventKind::PolicyCreated {
+            policy: json!({
+                "type": "triage",
+                "description": "Sort incoming bugs",
+                "autonomy": "L0",
+                "create": { "kinds": ["human"] },
+                "claim": { "kinds": ["human"] },
+                "approve": { "kinds": ["human"] },
+                "lease_seconds": 600,
+                "input_schema": { "type": "object" },
+                "transcripts": { "retain_days": 90 },
+            }),
+            source: None,
+            reason: Some("we triage every Monday".into()),
+            channel: Some("ui".into()),
+        },
+    );
+    event.task_id = None;
+    event.policy = Some("triage".into());
+    event.actor = Actor::Human {
+        id: "gautier".into(),
+        worker: Some("gautier-cli".into()),
+    };
+    round_trip(&event);
+    insta::assert_json_snapshot!("policy_created_by_person", event);
+
+    let commands = vec![
+        Command::CreateTaskType {
+            new: magent_core::NewTaskType {
+                name: "triage".into(),
+                description: Some("Sort incoming bugs".into()),
+                autonomy: Autonomy::L0,
+                input_schema: None,
+                output_schema: Some(json!({ "type": "object" })),
+            },
+            reason: "we triage every Monday".into(),
+            channel: "ui".into(),
+        },
+        Command::SetRung {
+            task_type: "chore".into(),
+            to: Autonomy::L1,
+            reason: "every chore approved since week 5".into(),
+            channel: "mcp".into(),
+            expected_revision: Some(1),
+        },
+    ];
+    for cmd in &commands {
+        round_trip(cmd);
+        assert!(cmd.is_policy());
+        assert_eq!(cmd.task_id(), None);
+    }
+    insta::assert_json_snapshot!("policy_commands", commands);
 }

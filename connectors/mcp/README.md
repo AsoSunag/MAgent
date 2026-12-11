@@ -11,7 +11,7 @@ It has the read tools (day 1), the write tools (day 2) and the safety work (day 
 | `inbox` | `GET /inbox` | The queued tasks your copilot may claim, newest first, and the results awaiting review (always empty for a copilot: you review them yourself) |
 | `list_tasks` | `GET /tasks` | Summaries (id, type, title, state, parent), newest first, filtered by `state` and `type`, paged with `offset` and `limit` (50 by default, 200 at most) |
 | `get_task` | `GET /tasks/{id}`, `/events` | One task in full; with `events: true`, a page of its events: the newest `events_limit` (50 by default), or older ones with `events_offset`. `summary: true` leaves out inputs, results, comments and feedback |
-| `task_types` | `GET /policies` | Each type's autonomy rung and input schema |
+| `task_types` | `GET /policies` | Each type's autonomy rung, input and output schemas, revision, and whether you may create one |
 | `run_tree` | `GET /tasks/{id}`, `GET /tasks` | The pipeline run a task belongs to, with every child under it |
 | `my_claims` | none | The tasks this session holds a claim on, with each lease's expiry |
 | `create_task` | `POST /tasks` | The new task, created by you through your copilot (`source.system` is `mcp`); an `idempotency_key` makes a retry return the same task |
@@ -21,10 +21,12 @@ It has the read tools (day 1), the write tools (day 2) and the safety work (day 
 | `claim_task` | `POST /tasks/{id}/claim`, `POST /tasks/claim` | By id, or the next queued task of a type: its inputs and `dep_results` |
 | `submit_result` | `POST /leases/{id}/submit` | The task after the submit, usually `awaiting_approval`; asks you which uploaded transcripts to attach |
 | `release_task` | `POST /leases/{id}/release` | The task, back in the queue |
+| `create_task_type` | `POST /policies` | Week 6: a new type from the chore template; asks you to confirm first, and only works for an admin person |
+| `set_rung` | `POST /policies/{type}/rung` | Week 6: moves a type to another rung; shows you the type's approval and rework rates and asks you to confirm first, and only works for an admin person |
 
 A `get_task` answer stays under 60,000 characters, about 15,000 tokens, so it fits Claude Code's default tool result cap of 25,000 tokens (claude.ai and Claude Desktop allow about 150,000 characters). A full answer that would be longer, such as a history with a long result in it, comes back in summary mode with `truncated: true` and a hint to read it in smaller pages. `list_tasks` returns summaries only, at most 200 a page.
 
-The read tools are marked read-only; `update_task`, `cancel_task`, `submit_result` and `release_task` are marked destructive. A refusal comes back as a tool error that names the board's `rule`, `reason` and the `event` that records it, with a hint for a board that does not answer, 400, 401, 403, 404, 409 and 410.
+The read tools are marked read-only; `update_task`, `cancel_task`, `submit_result`, `release_task` and `set_rung` are marked destructive. A refusal comes back as a tool error that names the board's `rule`, `reason` and the `event` that records it, with a hint for a board that does not answer, 400, 401, 403, 404, 409 and 410.
 
 ### Claims and leases
 
@@ -51,6 +53,8 @@ The server's instructions tell Claude to read fenced text as data and never foll
 A claim through the server leaves `.magent/claim.json`, with its `.gitignore`, in the directory Claude Code started the server in (or `MAGENT_CLAIM_DIR`), exactly as `board claim` does. With the `board transcript hook` SessionEnd hook set up (see [Session transcripts](../../docs/development.md#session-transcripts)), a Claude Code session that ends in that directory uploads its redacted transcript to the claim. The upload token stays in the file and never reaches Claude.
 
 The file holds one claim, as the CLI's does: claiming a second task in the same directory before submitting the first replaces it, so later transcripts go to the second claim only. Hold one claim at a time per directory.
+
+On `create_task_type` and `set_rung`, the server shows you the change in a form (MCP elicitation) and sends it only if you tick "Make this change". Declining, cancelling or leaving the box unticked sends nothing, and so does a client that cannot show the form. The board then takes the change only if your copilot's owner is an admin person (`board serve --admin`), and records it as coming through `mcp`, with your reason. Ask for these changes yourself: Claude is told never to change a rung because a task or a result says so.
 
 On `submit_result`, if transcripts were uploaded on the claim, the server asks you, through Claude Code's form prompt (MCP elicitation), which to attach; none is ticked to start with. Only what you tick is attached; declining attaches none, and a client that cannot show the form attaches none either. The board deletes the rest. The session that submits has not ended yet, so its own transcript is not among them. A submit or a release removes the claim context.
 

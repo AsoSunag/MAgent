@@ -79,6 +79,7 @@ async fn api_with(extra: &str) -> Api {
         database: dir.path().join("board.sqlite"),
         policies,
         data_dir: data.clone(),
+        admins: Vec::new(),
     };
     let app = App::open(&config, clock.clone()).await.unwrap();
     let admin = app.bootstrap_admin().await.unwrap().unwrap();

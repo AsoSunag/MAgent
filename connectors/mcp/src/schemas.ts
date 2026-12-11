@@ -65,8 +65,34 @@ export const PolicyInfo = z.looseObject({
   task_type: z.string(),
   autonomy: z.string(),
   input_schema: z.unknown(),
+  /** Since week 6: the policy stream's revision, for `set_rung`'s expected_revision. */
+  revision: z.number().int().optional(),
 });
 export type PolicyInfo = z.infer<typeof PolicyInfo>;
+
+/** What a policy command answers (week 6, design decision 16): the type's policy after it, and the event. */
+export const PolicyCommandBody = z.looseObject({
+  policy: z.looseObject({
+    task_type: z.string(),
+    autonomy: z.string(),
+    revision: z.number().int(),
+    policy: z.unknown(),
+  }),
+  events: z.array(Event),
+});
+export type PolicyCommandBody = z.infer<typeof PolicyCommandBody>;
+
+/** One row of `GET /metrics/ladder`: a type's counts and rates. */
+export const LadderRow = z.looseObject({
+  task_type: z.string(),
+  submitted: z.number(),
+  approved: z.number(),
+  rejected: z.number(),
+  approval_rate: z.number().nullable(),
+  rework_rate: z.number().nullable(),
+});
+export const Ladder = z.looseObject({ by_type: z.array(LadderRow) });
+export type Ladder = z.infer<typeof Ladder>;
 
 /** A live lease, as a claim or a heartbeat reports it. */
 export const Lease = z.looseObject({

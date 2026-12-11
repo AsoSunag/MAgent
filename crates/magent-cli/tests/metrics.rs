@@ -321,6 +321,7 @@ async fn the_ladder_route_serves_what_board_metrics_prints() {
     let config = Config {
         database: db.clone(),
         data_dir: dir.path().join("board.data"),
+        admins: Vec::new(),
         policies: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies"),
     };
     let app = App::open(&config, std::sync::Arc::new(SystemClock))

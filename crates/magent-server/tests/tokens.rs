@@ -18,6 +18,7 @@ fn config(dir: &TempDir) -> Config {
     Config {
         database: dir.path().join("board.sqlite"),
         data_dir: dir.path().join("board.data"),
+        admins: Vec::new(),
         policies: repo("policies"),
     }
 }

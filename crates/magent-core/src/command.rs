@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::{LeaseId, TaskId, TranscriptId, WorkerId};
-use crate::task::{NewTask, TaskPatch};
+use crate::task::{Autonomy, NewTask, TaskPatch};
 use crate::worker::NewWorker;
 
 /// Something an actor asks the board to do. [`crate::decide`] answers it with
@@ -100,6 +100,49 @@ pub enum Command {
     RotateToken {
         worker: WorkerId,
     },
+    /// Add a task type to the board, built from the chore template (week 6,
+    /// design decision 16). Policy commands act on the type's policy stream
+    /// and only an admin person may issue them.
+    CreateTaskType {
+        #[serde(rename = "task_type")]
+        new: NewTaskType,
+        /// Why, for the type's history.
+        reason: String,
+        /// Where the person made the change: `cli`, `ui` or `mcp`.
+        channel: String,
+    },
+    /// Move a task type to another rung of the ladder.
+    SetRung {
+        task_type: String,
+        to: Autonomy,
+        reason: String,
+        channel: String,
+        /// The policy's revision when the person read it. With one, a change
+        /// based on a stale read is refused as a version conflict.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+}
+
+/// A task type a person creates on the board (week 6, design decision 16):
+/// what the form asks for. Everything else comes from the chore template:
+/// people create it, a person or their copilot claims it, and another
+/// person approves its results.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewTaskType {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub autonomy: Autonomy,
+    /// The JSON Schema of a task's inputs; an object with any properties if
+    /// left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    /// The JSON Schema of a result. A type above L2 needs one, because its
+    /// results apply without a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
 }
 
 /// Which task a claim is for.
@@ -134,6 +177,8 @@ impl Command {
             Command::DisableWorker { .. } => "worker.disable",
             Command::EnableWorker { .. } => "worker.enable",
             Command::RotateToken { .. } => "worker.rotate_token",
+            Command::CreateTaskType { .. } => "policy.create",
+            Command::SetRung { .. } => "policy.set_rung",
         }
     }
 
@@ -163,6 +208,7 @@ impl Command {
             | Command::DisableWorker { .. }
             | Command::EnableWorker { .. }
             | Command::RotateToken { .. } => None,
+            Command::CreateTaskType { .. } | Command::SetRung { .. } => None,
         }
     }
 
@@ -181,6 +227,21 @@ impl Command {
     /// A registry command, on a worker's stream.
     pub fn is_registry(&self) -> bool {
         self.worker_id().is_some()
+    }
+
+    /// The task type a policy command acts on; `None` for the rest.
+    pub fn policy_type(&self) -> Option<&str> {
+        match self {
+            Command::CreateTaskType { new, .. } => Some(&new.name),
+            Command::SetRung { task_type, .. } => Some(task_type),
+            _ => None,
+        }
+    }
+
+    /// A policy command, on a task type's policy stream (week 6, design
+    /// decision 16).
+    pub fn is_policy(&self) -> bool {
+        self.policy_type().is_some()
     }
 
     /// The lease a lease command acts on.

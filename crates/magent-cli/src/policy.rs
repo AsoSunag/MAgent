@@ -18,6 +18,8 @@ use crate::args::{PolicyArgs, PolicyCommand, PolicyExportArgs};
 pub async fn policy(args: PolicyArgs) -> anyhow::Result<ExitCode> {
     match args.command {
         PolicyCommand::Export(args) => export(args).await,
+        PolicyCommand::Create(args) => crate::client::policy_create(args).await,
+        PolicyCommand::Rung(args) => crate::client::policy_rung(args).await,
     }
 }
 

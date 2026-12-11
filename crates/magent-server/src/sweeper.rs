@@ -59,8 +59,11 @@ impl App {
                 // end this way.
                 Outcome::Existing { .. }
                 | Outcome::NothingToClaim
-                | Outcome::WorkerAccepted { .. } => {
-                    unreachable!("ExpireLease is not a create, a claim or a registry command")
+                | Outcome::WorkerAccepted { .. }
+                | Outcome::PolicyAccepted { .. } => {
+                    unreachable!(
+                        "ExpireLease is not a create, a claim, a registry or a policy command"
+                    )
                 }
             }
         }
@@ -84,10 +87,13 @@ impl App {
             };
             // A type whose policy is gone keeps its transcripts: the board
             // refuses every command on it, this one included.
-            let Some(policy) = self.policies().get(&task_type) else {
+            let Some(retain_days) = self
+                .policies()
+                .get(&task_type)
+                .map(|policy| policy.transcripts().retain_days)
+            else {
                 continue;
             };
-            let retain_days = policy.transcripts().retain_days;
             if now <= attached_at + Days::days(i64::from(retain_days)) {
                 continue;
             }
@@ -105,8 +111,11 @@ impl App {
                 }
                 Outcome::Existing { .. }
                 | Outcome::NothingToClaim
-                | Outcome::WorkerAccepted { .. } => {
-                    unreachable!("ExpireTranscript is not a create, a claim or a registry command")
+                | Outcome::WorkerAccepted { .. }
+                | Outcome::PolicyAccepted { .. } => {
+                    unreachable!(
+                        "ExpireTranscript is not a create, a claim, a registry or a policy command"
+                    )
                 }
             }
         }

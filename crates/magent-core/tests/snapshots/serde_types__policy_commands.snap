@@ -1,0 +1,27 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: commands
+---
+[
+  {
+    "type": "create_task_type",
+    "task_type": {
+      "name": "triage",
+      "description": "Sort incoming bugs",
+      "autonomy": "L0",
+      "output_schema": {
+        "type": "object"
+      }
+    },
+    "reason": "we triage every Monday",
+    "channel": "ui"
+  },
+  {
+    "type": "set_rung",
+    "task_type": "chore",
+    "to": "L1",
+    "reason": "every chore approved since week 5",
+    "channel": "mcp",
+    "expected_revision": 1
+  }
+]

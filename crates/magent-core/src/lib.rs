@@ -19,7 +19,7 @@ mod task;
 mod worker;
 
 pub use actor::{ADMIN_ID, Actor, ActorKind};
-pub use command::{ClaimTarget, Command};
+pub use command::{ClaimTarget, Command, NewTaskType};
 pub use event::{EVENT_SCHEMA_VERSION, Event, EventKind, Stream};
 pub use ids::{LeaseId, TaskId, TokenId, TranscriptId, WorkerId};
 pub use machine::{

@@ -25,7 +25,10 @@
 //! | `GET /leases/{id}/transcripts`  | the claim's uploads, for its holder     |
 //! | `GET /tasks/{id}/transcripts`   | the transcripts attached to a task, for its readers |
 //! | `GET /transcripts/{id}`         | one attached transcript, as JSON lines, for its readers |
-//! | `GET /policies`              | each task type's autonomy, intake and input schema |
+//! | `GET /policies`              | each task type's autonomy, intake, schemas, revision and whether the caller `can_create` it |
+//! | `POST /policies`             | create a task type from the chore template; admin people only; 201 |
+//! | `GET /policies/{type}`       | one task type's policy document and its policy events |
+//! | `POST /policies/{type}/rung` | move the type to another rung, with a `reason`; admin people only |
 //! | `GET /metrics/ladder`        | the ladder's counts and rates, as `board metrics --json`; `?type=` keeps one type |
 //! | `POST /session`              | sign a person in with their human worker's token; 201 with a session cookie |
 //! | `GET /session`               | the signed-in person and the session's CSRF token |
@@ -69,6 +72,8 @@
 //! state forbids the command, or a lease that is not live, and 410 for a lease
 //! whose task was cancelled. A refused command also names its `command_rejected` event.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
@@ -76,14 +81,15 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::Method;
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use magent_core::{
-    Autonomy, ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask, NewWorker,
-    Rejection, Task, TaskId, TaskPatch, TaskState, TranscriptId, Worker, WorkerId,
+    Autonomy, ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask, NewTaskType,
+    NewWorker, PolicyRecord, Rejection, Task, TaskId, TaskPatch, TaskState, TranscriptId, Worker,
+    WorkerId,
 };
-use magent_policy::IntakeRule;
+use magent_policy::{IntakeRule, Policy, check_type_name};
 use magent_store::{StoreError, StoredTranscript};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -127,7 +133,9 @@ pub fn router(app: App) -> Router {
         )
         .route("/tasks/{id}/transcripts", get(task_transcripts))
         .route("/transcripts/{id}", get(download_transcript))
-        .route("/policies", get(list_policies))
+        .route("/policies", get(list_policies).post(create_task_type))
+        .route("/policies/{type}", get(show_policy))
+        .route("/policies/{type}/rung", post(set_rung))
         .route("/metrics/ladder", get(ladder_metrics))
         .route("/session", post(sign_in).get(show_session).delete(sign_out))
         .route("/workers", get(list_workers).post(register_worker))
@@ -565,6 +573,11 @@ impl From<StoreError> for ApiError {
                 "version_conflict",
                 format!("{err}; read it again and retry"),
             ),
+            StoreError::PolicyConflict { .. } => ApiError::new(
+                StatusCode::CONFLICT,
+                "version_conflict",
+                format!("{err}; read it again and retry"),
+            ),
             StoreError::LeaseTaken { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "lease_taken", err.to_string())
             }
@@ -663,6 +676,10 @@ async fn run(
         )
             .into_response()),
         Outcome::Refused { refusal, event } => Err(ApiError::refused(&refusal, &event)),
+        Outcome::PolicyAccepted { events, policy } => {
+            let body = PolicyCommandBody { policy, events };
+            Ok((success, Json(body)).into_response())
+        }
         Outcome::NothingToClaim => Ok(StatusCode::NO_CONTENT.into_response()),
         Outcome::WorkerAccepted {
             events,
@@ -1026,31 +1043,218 @@ async fn download_transcript(
 // ---- registry ----------------------------------------------------------------
 
 /// One task type as a client sees it: enough for a connector to map
-/// outside work onto it (week 3, T4.2). Who may create, claim or approve
-/// stays on the board.
+/// outside work onto it (week 3, T4.2), for Claude to know what a result
+/// must hold, and for the UI's New task form (week 6). Who may create,
+/// claim or approve stays on the board; `can_create` says only whether the
+/// caller may create one.
 #[derive(Serialize)]
 struct PolicyBody {
     task_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
     autonomy: Autonomy,
     intake: IntakeRule,
     input_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_schema: Option<Value>,
+    /// The number of events in the type's policy stream: send it back as
+    /// `expected_revision` to change the rung only if nobody did since.
+    revision: u64,
+    /// Whether the caller may create a task of the type, by the checks a
+    /// create would meet, computed like `/inbox`.
+    can_create: bool,
+}
+
+impl PolicyBody {
+    fn new(policy: &Policy, revision: u64, can_create: bool) -> Self {
+        PolicyBody {
+            task_type: policy.task_type().to_owned(),
+            description: policy.description().map(str::to_owned),
+            autonomy: policy.autonomy(),
+            intake: policy.intake().clone(),
+            input_schema: policy.input_schema().source().clone(),
+            output_schema: policy.output_schema().map(|s| s.source().clone()),
+            revision,
+            can_create,
+        }
+    }
 }
 
 /// Every task type, in name order, for any valid token.
-async fn list_policies(State(state): State<ApiState>, Caller(_): Caller) -> Json<Vec<PolicyBody>> {
+async fn list_policies(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+) -> Result<Json<Vec<PolicyBody>>, ApiError> {
     let policies = state.app.policies();
-    Json(
+    let revisions: BTreeMap<String, u64> = state
+        .app
+        .store()
+        .policies()
+        .await?
+        .into_iter()
+        .map(|r| (r.task_type, r.revision))
+        .collect();
+    let can_create = state.app.can_create(&principal).await?;
+    Ok(Json(
         policies
-            .task_types()
-            .filter_map(|t| policies.get(t))
-            .map(|p| PolicyBody {
-                task_type: p.task_type().to_owned(),
-                autonomy: p.autonomy(),
-                intake: p.intake().clone(),
-                input_schema: p.input_schema().source().clone(),
+            .iter()
+            .map(|p| {
+                PolicyBody::new(
+                    p,
+                    revisions.get(p.task_type()).copied().unwrap_or_default(),
+                    can_create.iter().any(|t| t == p.task_type()),
+                )
             })
             .collect(),
-    )
+    ))
+}
+
+/// One task type: the policy document as the log holds it, every default
+/// filled in, and the events of its policy stream, refusals included, so
+/// the ladder's history shows who moved it, when and why.
+#[derive(Serialize)]
+struct PolicyDetailBody {
+    policy: PolicyRecord,
+    events: Vec<Event>,
+}
+
+async fn show_policy(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+    Path(task_type): Path<String>,
+) -> Result<Json<PolicyDetailBody>, ApiError> {
+    let Some(policy) = state.app.store().policy(&task_type).await? else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "policy.unknown_task_type",
+            format!("no policy for task type {task_type:?}"),
+        ));
+    };
+    let events = state.app.store().policy_events(&task_type).await?;
+    Ok(Json(PolicyDetailBody { policy, events }))
+}
+
+/// What an accepted policy command returns: the type's policy after it,
+/// and the event it wrote.
+#[derive(Serialize)]
+struct PolicyCommandBody {
+    policy: PolicyRecord,
+    events: Vec<Event>,
+}
+
+/// `POST /policies`: the New type form, or `board policy create`, or
+/// Claude's `create_task_type`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTypeBody {
+    #[serde(rename = "type")]
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    autonomy: Autonomy,
+    #[serde(default)]
+    input_schema: Option<Value>,
+    #[serde(default)]
+    output_schema: Option<Value>,
+    reason: String,
+    #[serde(default)]
+    channel: Option<String>,
+}
+
+/// `POST /policies/{type}/rung`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetRungBody {
+    to: Autonomy,
+    reason: String,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+/// Where a policy change came from: `ui` for a signed-in session, whatever
+/// the body says; otherwise the body's `channel` (`cli` or `mcp`), `cli` if
+/// it names none.
+fn channel_of(headers: &HeaderMap, sent: Option<String>) -> String {
+    if headers.get(header::AUTHORIZATION).is_none() && cookie_in(headers, SESSION_COOKIE) {
+        "ui".to_owned()
+    } else {
+        sent.unwrap_or_else(|| "cli".to_owned())
+    }
+}
+
+fn cookie_in(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .any(|(key, _)| key == name)
+}
+
+async fn create_task_type(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let CreateTypeBody {
+        name,
+        description,
+        autonomy,
+        input_schema,
+        output_schema,
+        reason,
+        channel,
+    } = parse(&body)?;
+    // A name that could not name a stream or a file is malformed, not a
+    // decision to record.
+    check_type_name(&name)
+        .map_err(|reason| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", reason))?;
+    let command = Command::CreateTaskType {
+        new: NewTaskType {
+            name,
+            description,
+            autonomy,
+            input_schema,
+            output_schema,
+        },
+        reason,
+        channel: channel_of(&headers, channel),
+    };
+    run(&state, principal, command, StatusCode::CREATED).await
+}
+
+async fn set_rung(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(task_type): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let SetRungBody {
+        to,
+        reason,
+        channel,
+        expected_revision,
+    } = parse(&body)?;
+    if state.app.store().policy(&task_type).await?.is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "policy.unknown_task_type",
+            format!("no policy for task type {task_type:?}"),
+        ));
+    }
+    let command = Command::SetRung {
+        task_type,
+        to,
+        reason,
+        channel: channel_of(&headers, channel),
+        expected_revision,
+    };
+    run(&state, principal, command, StatusCode::OK).await
 }
 
 #[derive(Deserialize)]
