@@ -95,10 +95,15 @@ async fn the_board_keeps_only_hashes() {
             .count(),
         3
     );
-    assert!(log.iter().all(|e| e.actor == Actor::human(ADMIN_ACTOR_ID)));
+    assert!(
+        log.iter()
+            .filter(|e| e.worker_id.is_some())
+            .all(|e| e.actor == Actor::human(ADMIN_ACTOR_ID))
+    );
     app.store().close().await;
 
-    // A restart registers and issues nothing: there is no fixture to read.
+    // A restart registers and issues nothing: there is no fixture to read,
+    // and the policies were seeded on the first start.
     let again = open(&dir).await;
     assert_eq!(again.store().log().await.unwrap().len(), log.len());
     again.store().close().await;

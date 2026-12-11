@@ -2,7 +2,8 @@
 //!
 //! `board serve` runs the board: the HTTP API and the lease sweeper on one
 //! SQLite file. `board replay` checks or rebuilds that file's projection,
-//! and `board metrics` reads the ladder's rates from its event log.
+//! `board metrics` reads the ladder's rates from its event log, and
+//! `board policy export` writes the policies it holds back to files.
 //! `board redact` masks secrets in whatever text is piped through it.
 //! `board health` asks a board whether it is up, with no token.
 //! Every other command is a client of the HTTP API and nothing more: it goes
@@ -14,6 +15,7 @@ mod claim;
 mod client;
 mod metrics;
 mod output;
+mod policy;
 mod redact;
 mod replay;
 mod serve;
@@ -51,6 +53,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Top::Serve(args) => serve::serve(args).await,
         Top::Replay(args) => replay::replay(args).await,
         Top::Metrics(args) => metrics::metrics(args).await,
+        Top::Policy(args) => policy::policy(args).await,
         Top::Task(args) => client::task(args).await,
         Top::Inbox(remote) => client::inbox(remote).await,
         Top::Claim(args) => client::claim(args).await,

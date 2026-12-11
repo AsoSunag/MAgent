@@ -42,9 +42,11 @@ pub enum Top {
     Redact(RedactStdinArgs),
     /// Register workers and change them: the admin token's commands.
     Worker(WorkerArgs),
-    /// Check the tasks and workers tables against the event log, or rebuild
-    /// them.
+    /// Check the tasks, workers and policies tables against the event log,
+    /// or rebuild them.
     Replay(ReplayArgs),
+    /// The task types' policies, as the board's event log holds them.
+    Policy(PolicyArgs),
     /// Approval and rework rates per task type and worker version, read
     /// from the event log.
     Metrics(MetricsArgs),
@@ -404,6 +406,34 @@ pub struct ReplayArgs {
     /// Throw the tasks table away and fold it again from the log.
     #[arg(long)]
     pub rebuild: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyArgs {
+    #[command(subcommand)]
+    pub command: PolicyCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Write the board's policies as policy files, one per task type, so
+    /// git keeps a copy of what the log holds. Reads the database
+    /// read-only, so it runs beside the server.
+    Export(PolicyExportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyExportArgs {
+    /// The SQLite database file.
+    #[arg(long, default_value = "board.sqlite")]
+    pub db: PathBuf,
+    /// Where to write `<type>.yaml`, replacing a file of that name; `-`
+    /// prints every policy to stdout instead, as YAML documents.
+    #[arg(long, default_value = "policies")]
+    pub dir: PathBuf,
+    /// Only this task type.
+    #[arg(long = "type", value_name = "TYPE")]
+    pub task_type: Option<String>,
 }
 
 #[derive(Debug, Args)]

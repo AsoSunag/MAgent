@@ -330,6 +330,7 @@ impl Store {
                 id: new.id,
                 task_id,
                 worker_id: None,
+                policy: None,
                 version,
                 at: new.at,
                 actor: new.actor,
@@ -362,6 +363,7 @@ impl Store {
                 id: child.event.id,
                 task_id: Some(child.id),
                 worker_id: None,
+                policy: None,
                 version: Some(1),
                 at: child.event.at,
                 actor: child.event.actor,
@@ -499,14 +501,14 @@ impl Store {
             .collect()
     }
 
-    /// The whole log, task and worker streams together, in append order,
-    /// one event at a time (week 4, T1.4): rows come through one cursor, so
+    /// The whole log, task, worker and policy streams together, in append
+    /// order, one event at a time (week 4, T1.4): rows come through one cursor, so
     /// a fold over it holds what it folds into, never the whole log.
     pub fn log_stream(&self) -> impl Stream<Item = Result<Event, StoreError>> + Send + '_ {
         event_stream(&self.read)
     }
 
-    /// The whole log, task and worker streams together, in append order.
+    /// The whole log, every stream together, in append order.
     pub async fn log(&self) -> Result<Vec<Event>, StoreError> {
         sqlx::query_as::<_, EventRow>(select_events!("ORDER BY seq"))
             .fetch_all(&self.read)
@@ -756,6 +758,7 @@ async fn write_system(
         id: mint(),
         task_id: Some(task.id),
         worker_id: None,
+        policy: None,
         version: Some(task.version + 1),
         at,
         actor: Actor::System,
@@ -963,7 +966,10 @@ pub(crate) async fn sync_lease(
         | EventKind::WorkerDisabled { .. }
         | EventKind::WorkerEnabled
         | EventKind::WorkerVersionChanged { .. }
-        | EventKind::WorkerTokenRotated { .. } => {}
+        | EventKind::WorkerTokenRotated { .. }
+        // Nor does it take policy events.
+        | EventKind::PolicyCreated { .. }
+        | EventKind::AutonomyChanged { .. } => {}
     }
     Ok(())
 }

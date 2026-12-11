@@ -252,4 +252,40 @@ describe("claims", () => {
     expect(task.state).toBe("queued");
     expect(await events(id)).toContain("lease_expired");
   });
+
+  it("lets the claims go once the session calls no tool for the idle cap, and says why on submit", async () => {
+    const id = await board.create(board.humanToken, { task_type: "quick", title: "Left open" });
+    const lines: string[] = [];
+    const client = await connect(board.url, board.copilotToken, undefined, {
+      idleMs: 500,
+      log: (line) => lines.push(line),
+    });
+    clients.push(client);
+    expect((await call(client, "claim_task", { id })).isError).toBe(false);
+
+    // The session stays open, but calls nothing: past the 2-second lease,
+    // the heartbeats have stopped and the sweeper has put the task back.
+    await sleep(3_500);
+    const task = (await board.call(board.humanToken, "GET", `/tasks/${id}`)) as TaskJson;
+    expect(task.state).toBe("queued");
+    expect(await events(id)).toContain("lease_expired");
+    expect(lines.some((l) => l.includes("idle: stopped the heartbeats of 1 claim"))).toBe(true);
+
+    const late = await call(client, "submit_result", { id, result: { summary: "done" } });
+    expect(late.isError).toBe(true);
+    expect(JSON.stringify(late.json)).toMatch(/called no tool for/);
+  });
+
+  it("keeps a claim alive past the idle cap while the session keeps calling tools", async () => {
+    const id = await board.create(board.humanToken, { task_type: "quick", title: "Busy" });
+    const client = await connect(board.url, board.copilotToken, undefined, { idleMs: 1_000 });
+    clients.push(client);
+    await call(client, "claim_task", { id });
+    for (let n = 0; n < 6; n++) {
+      await sleep(500);
+      await call(client, "my_claims");
+    }
+    const done = await call(client, "submit_result", { id, result: { summary: "done" } });
+    expect(done.isError, JSON.stringify(done.json)).toBe(false);
+  });
 });

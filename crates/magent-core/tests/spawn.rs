@@ -191,6 +191,7 @@ fn task_unblocked_moves_a_blocked_task_to_the_queue() {
         id: ulid(9_000 + u128::from(version)),
         task_id: Some(board.id),
         worker_id: None,
+        policy: None,
         version: Some(version),
         at: T0,
         actor: Actor::System,

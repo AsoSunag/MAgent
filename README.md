@@ -167,7 +167,7 @@ board approve <task>                         # or: board reject <task> --feedbac
 
 ## Defining a task type
 
-One YAML file per type in `policies/`, named after it. The board checks every file at startup and refuses to start on an unknown key, a bad value or a schema that does not compile. `policies/release-notes.draft.yaml`, trimmed:
+One YAML file per type in `policies/`, named after it. The board checks every file at startup and refuses to start on an unknown key, a bad value or a schema that does not compile. The files seed a new board: each type the board's event log does not know yet is written to it as a `policy_created` event, and from then on the log is the policy. `board policy export` writes the board's policies back to the files for git. `policies/release-notes.draft.yaml`, trimmed:
 
 ```yaml
 type: release-notes.draft
@@ -193,7 +193,7 @@ output_schema:                # checked on submit
   required: [markdown]
 ```
 
-Moving the type up the ladder is a one-line change to `autonomy`, made by a person when `board metrics` justifies it. An `intake` block (`intake: { github: { label: "task:release-notes" } }`) lets labelled issues create the type, and a `spawn` block makes it a pipeline whose result is a plan of child tasks.
+Moving the type up the ladder is a person's decision, made when `board metrics` justifies it, and recorded as an `autonomy_changed` event with the reason and the type's counts at that moment (from week 6; until the routes for it land, a changed file only affects a new board). An `intake` block (`intake: { github: { label: "task:release-notes" } }`) lets labelled issues create the type, and a `spawn` block makes it a pipeline whose result is a plan of child tasks.
 
 ## Security model
 
@@ -212,10 +212,9 @@ MAgent v1 is a working, tested single-node system, not a hosted product. Be awar
 - **Simple tokens.** No SSO, OAuth or fine-grained roles beyond admin, worker and connector.
 - **One tracker.** GitHub Issues only; GitLab and then Jira follow the same adapter interface.
 - **Little live data.** The metrics above come from five live runs with real models. They show the mechanism; no task type has the record to earn a promotion yet.
-- **Policy changes are not events.** They are tracked in git, and the board must be restarted to read them.
 - **Tools per claim.** Tool limits live in the reference worker; policies do not declare them yet.
 
-After v1: the read-only web board, the GitLab adapter, policy changes in the event log, and `classify-task`, a model that proposes a task's type, itself on the ladder at L2, once there is labelled history to evaluate it against.
+After v1: the read-only web board, the GitLab adapter, and `classify-task`, a model that proposes a task's type, itself on the ladder at L2, once there is labelled history to evaluate it against.
 
 ## Related
 

@@ -11,6 +11,7 @@ mod app;
 mod clock;
 mod http;
 mod inbox;
+mod sessions;
 mod sweeper;
 mod tokens;
 mod transcripts;
@@ -22,6 +23,10 @@ pub use app::{
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use http::{ApiError, refusal_status, router};
 pub use inbox::Inbox;
+pub use sessions::{
+    CSRF_HEADER, LiveSession, SESSION_COOKIE, SESSION_HOURS, SESSION_PREFIX, SignInRefusal,
+    SignedIn, csrf_for,
+};
 pub use sweeper::{Sweep, spawn_sweeper};
 pub use tokens::{NewToken, TOKEN_PREFIX, hash_token};
 pub use transcripts::{

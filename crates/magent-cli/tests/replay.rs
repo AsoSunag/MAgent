@@ -118,6 +118,7 @@ async fn read_only_commands_leave_the_file_unchanged() {
         &["metrics", "--db", path][..],
         &["metrics", "--db", path, "--json"],
         &["replay", "--db", path, "--check"],
+        &["policy", "export", "--db", path, "--dir", "-"],
     ] {
         let out = board(args);
         assert!(
@@ -137,6 +138,7 @@ async fn read_only_commands_leave_the_file_unchanged() {
         &["metrics", "--db", old_path][..],
         &["replay", "--db", old_path, "--check"],
         &["replay", "--db", old_path, "--rebuild"],
+        &["policy", "export", "--db", old_path, "--dir", "-"],
     ] {
         let out = board(args);
         let stderr = String::from_utf8_lossy(&out.stderr);

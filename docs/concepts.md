@@ -25,7 +25,7 @@ The task row is a projection: it is rebuilt exactly by replaying the task's even
 
 ## Task type
 
-A YAML file in `policies/`, one per type. It is the policy for every task of that type: who may create it, who may claim it, its autonomy level, who may approve its results, its lease length, how long attached transcripts are kept, and the JSON Schemas its inputs and results must match. The board reads the files at startup and refuses to start if one is broken. See [Defining a task type](../README.md#defining-a-task-type).
+A YAML file in `policies/`, one per type. It is the policy for every task of that type: who may create it, who may claim it, its autonomy level, who may approve its results, its lease length, how long attached transcripts are kept, and the JSON Schemas its inputs and results must match. The board reads the files at startup and refuses to start if one is broken. The files seed a new board: each type is written to the event log as `policy_created`, and from then on the log, not the file, is the type's policy (`board policy export` writes it back to the files). See [Defining a task type](../README.md#defining-a-task-type).
 
 ## Worker
 
@@ -54,7 +54,7 @@ Each task type sits on one rung. The rung says who is accountable for the result
 | L3 | An agent | Applied on submit, except a deterministic sample a person reviews: the type's first result, then one in every `review.sample_every` | `translate` |
 | L4 | An agent | Applied on submit | `summarise-pr`, `release-notes.run` |
 
-A type moves up the ladder when a person edits its policy, on the evidence of its metrics.
+A type moves up the ladder when a person decides, on the evidence of its metrics. The change is an `autonomy_changed` event on the type's policy, with who made it, why and the type's counts at that moment.
 
 ## Approval gate
 

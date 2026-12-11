@@ -174,6 +174,7 @@ impl Board {
             id: ulid(10_000 + self.events.len() as u128),
             task_id,
             worker_id: None,
+            policy: None,
             version,
             at,
             actor,

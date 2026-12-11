@@ -3,13 +3,18 @@
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 
 import { BoardClient } from "../src/board.js";
-import { createServer } from "../src/server.js";
+import { createServer, type ServerOptions } from "../src/server.js";
 
 /** An MCP client connected to a fresh server holding `token`. */
-export async function connect(url: string, token: string, fetch?: typeof globalThis.fetch): Promise<Client> {
+export async function connect(
+  url: string,
+  token: string,
+  fetch?: typeof globalThis.fetch,
+  serverOptions: ServerOptions = {},
+): Promise<Client> {
   const options: ConstructorParameters<typeof BoardClient>[0] = { url, token };
   if (fetch !== undefined) options.fetch = fetch;
-  const server = createServer(new BoardClient(options));
+  const server = createServer(new BoardClient(options), serverOptions);
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   await server.connect(serverSide);
   const client = new Client({ name: "test", version: "0.0.0" });

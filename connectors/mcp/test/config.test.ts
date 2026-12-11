@@ -10,7 +10,13 @@ describe("loadConfig", () => {
       transport: "stdio",
       boardUrl: "http://127.0.0.1:7700",
       boardToken: "t0ken",
+      idleMs: 60 * 60_000,
     });
+  });
+
+  it("takes --idle-minutes over stdio too", () => {
+    expect(loadConfig(env, ["--idle-minutes", "15"])).toMatchObject({ transport: "stdio", idleMs: 15 * 60_000 });
+    expect(() => loadConfig(env, ["--idle-minutes", "0"])).toThrow(/--idle-minutes must be a whole number/);
   });
 
   it("answers help for --help", () => {

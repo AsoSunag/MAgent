@@ -29,7 +29,10 @@ pub const MAX_ATTEMPTS: usize = 5;
 pub struct Config {
     /// The SQLite database file, created if missing.
     pub database: PathBuf,
-    /// The directory of policy files, one per task type.
+    /// The directory of policy files, one per task type. They seed the
+    /// board: a type the log does not know yet is written to it as
+    /// `policy_created` at startup, and from then on the log is the policy
+    /// (week 6, design decision 16).
     pub policies: PathBuf,
     /// Where uploaded session transcripts are kept (D8), created on the
     /// first upload. `board serve` defaults it to the database's name with
@@ -42,6 +45,10 @@ pub struct Config {
 pub enum StartError {
     #[error(transparent)]
     Policies(#[from] LoadError),
+    /// The policies in the board's log do not load. Only a log written by a
+    /// newer board, or a damaged one, gives this.
+    #[error("the board's policies: {0}")]
+    BoardPolicies(LoadError),
     #[error("database: {0}")]
     Store(#[from] StoreError),
 }
@@ -161,6 +168,9 @@ pub struct App {
     /// keep creation order even within one millisecond: "newest first"
     /// (the inbox) and "oldest first" (the GitHub intake) sort by id.
     task_ids: Arc<Mutex<ulid::Generator>>,
+    /// What startup found worth saying: the types it seeded and the files
+    /// that differ from the board's policies.
+    notes: Arc<Vec<String>>,
 }
 
 impl std::fmt::Debug for App {
@@ -173,13 +183,93 @@ impl std::fmt::Debug for App {
 }
 
 impl App {
-    /// Start up: load and check every policy (failing fast, before the
-    /// database is touched), then open the database. Workers are registered
-    /// through the registry commands, with the admin token.
+    /// Start up: load and check every policy file (failing fast, before
+    /// the database is touched), open the database, seed the log with each
+    /// type it does not know yet, then run on the policies the log holds
+    /// (week 6, design decision 16). A file that differs from the log's
+    /// policy of its type changes nothing: the log wins, and
+    /// [`App::startup_notes`] says which files are behind. Workers are
+    /// registered through the registry commands, with the admin token.
     pub async fn open(config: &Config, clock: Arc<dyn Clock>) -> Result<App, StartError> {
-        let policies = PolicySet::load_dir(&config.policies)?;
+        let files = PolicySet::load_dir(&config.policies)?;
         let store = Store::open(&config.database).await?;
-        Ok(App::new(store, policies, clock, config.data_dir.clone()))
+        let mut notes = Vec::new();
+        let mut seeded = Vec::new();
+        for policy in files.iter() {
+            let task_type = policy.task_type();
+            let source = files
+                .source(task_type)
+                .map(|path| path.display().to_string());
+            let on_board = match store.policy(task_type).await? {
+                Some(record) => Some(record),
+                None => {
+                    let event = NewEvent {
+                        id: Ulid::generate(),
+                        at: clock.now(),
+                        actor: Actor::System,
+                        kind: EventKind::PolicyCreated {
+                            policy: policy.doc().clone(),
+                            source: source.clone(),
+                        },
+                    };
+                    match store.append_policy(task_type, None, vec![event]).await {
+                        Ok(_) => {
+                            seeded.push(task_type.to_owned());
+                            None
+                        }
+                        // Another board on the same file seeded it first.
+                        Err(StoreError::PolicyConflict { .. }) => store.policy(task_type).await?,
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            };
+            if let Some(record) = on_board
+                && record.policy != *policy.doc()
+            {
+                let file = source.unwrap_or_else(|| task_type.to_owned());
+                let what = if record.autonomy == policy.autonomy() {
+                    "other keys differ".to_owned()
+                } else {
+                    format!(
+                        "{:?} in the file, {:?} on the board",
+                        policy.autonomy(),
+                        record.autonomy
+                    )
+                };
+                notes.push(format!(
+                    "{file} differs from the board's policy of {task_type} ({what}); \
+                     the board keeps its own. `board policy export` writes the board's \
+                     policies back to the files"
+                ));
+            }
+        }
+        if !seeded.is_empty() {
+            notes.insert(
+                0,
+                format!(
+                    "seeded {} task type(s) from {}: {}",
+                    seeded.len(),
+                    config.policies.display(),
+                    seeded.join(", ")
+                ),
+            );
+        }
+        let records = store.policies().await?;
+        let policies = PolicySet::from_docs(
+            records
+                .iter()
+                .map(|record| (record.task_type.as_str(), &record.policy)),
+        )
+        .map_err(StartError::BoardPolicies)?;
+        let mut app = App::new(store, policies, clock, config.data_dir.clone());
+        app.notes = Arc::new(notes);
+        Ok(app)
+    }
+
+    /// What startup found worth saying, one line each: the types it seeded
+    /// into the log, and the policy files that differ from the board's.
+    pub fn startup_notes(&self) -> &[String] {
+        &self.notes
     }
 
     /// Issue the bootstrap admin token if the board has no admin token yet.
@@ -223,6 +313,7 @@ impl App {
             clock,
             data_dir: Arc::new(data_dir),
             task_ids: Arc::new(Mutex::new(ulid::Generator::new())),
+            notes: Arc::new(Vec::new()),
         }
     }
 

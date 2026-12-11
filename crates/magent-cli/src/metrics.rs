@@ -8,15 +8,14 @@
 //! is refused, naming `board serve` as the way to migrate it. The log is
 //! read through one cursor and folded one event at a time (T1.4), so memory
 //! stays flat as the log grows. The numbers come from the log alone
-//! ([`magent_core::MetricsFold`]), so a rebuilt projection changes nothing.
+//! ([`Store::ladder_metrics`], the same function `GET /metrics/ladder`
+//! serves since week 6), so a rebuilt projection changes nothing.
 
-use std::pin::pin;
 use std::process::ExitCode;
 
 use anyhow::{Context, bail};
-use futures_util::TryStreamExt;
-use magent_core::{Metrics, MetricsFold, MetricsRow};
-use magent_store::{Store, StoreError};
+use magent_core::{Metrics, MetricsRow};
+use magent_store::Store;
 
 use crate::args::MetricsArgs;
 
@@ -28,12 +27,11 @@ pub async fn metrics(args: MetricsArgs) -> anyhow::Result<ExitCode> {
     let store = Store::open_read_only(&args.db)
         .await
         .with_context(|| format!("{}: could not open", args.db.display()))?;
-    let folded = fold(&store).await;
+    let folded = store.ladder_metrics().await;
     store.close().await;
     let mut report = folded?;
     if let Some(only) = &args.task_type {
-        report.by_type.retain(|row| &row.task_type == only);
-        report.by_version.retain(|row| &row.task_type == only);
+        report.retain_type(only);
     }
     if args.json {
         println!("{}", serde_json::to_string(&report)?);
@@ -44,16 +42,6 @@ pub async fn metrics(args: MetricsArgs) -> anyhow::Result<ExitCode> {
         print!("{}", table(&report));
     }
     Ok(ExitCode::SUCCESS)
-}
-
-/// The report, folded over the log as it streams.
-async fn fold(store: &Store) -> Result<Metrics, StoreError> {
-    let mut fold = MetricsFold::default();
-    let mut log = pin!(store.log_stream());
-    while let Some(event) = log.try_next().await? {
-        fold.push(&event);
-    }
-    Ok(fold.finish())
 }
 
 /// One table: each type's total row, then its versions indented under it.

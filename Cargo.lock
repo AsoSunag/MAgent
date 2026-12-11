@@ -1250,7 +1250,9 @@ dependencies = [
  "axum",
  "clap",
  "futures-util",
+ "http-body-util",
  "magent-core",
+ "magent-policy",
  "magent-server",
  "magent-store",
  "regex",
@@ -1261,6 +1263,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tower",
  "tracing-subscriber",
  "ulid",
 ]

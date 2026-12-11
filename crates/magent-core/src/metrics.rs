@@ -95,6 +95,15 @@ pub struct Metrics {
     pub by_version: Vec<MetricsRow>,
 }
 
+impl Metrics {
+    /// Keep one task type's rows only: `board metrics --type` and
+    /// `GET /metrics/ladder?type=` (week 6).
+    pub fn retain_type(&mut self, task_type: &str) {
+        self.by_type.retain(|row| row.task_type == task_type);
+        self.by_version.retain(|row| row.task_type == task_type);
+    }
+}
+
 /// Fold the log, in append order, into the report. Events of other kinds,
 /// worker events and refusals are skipped; a result event for a task whose
 /// `task_created` is not in `events` is skipped too, since its type is not

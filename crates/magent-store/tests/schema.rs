@@ -54,6 +54,8 @@ async fn migrations_run_on_a_fresh_file() {
         [
             "events",
             "leases",
+            "policies",
+            "sessions",
             "tasks",
             "tokens",
             "transcripts",
@@ -133,6 +135,8 @@ async fn a_stream_event_needs_a_version_and_a_refusal_has_none() {
         ("ok2", "task", None, None, "command_rejected"),
         ("ok3", "worker", Some("W"), Some(1), "worker_registered"),
         ("ok4", "worker", Some("W"), None, "command_rejected"),
+        ("ok5", "policy", Some("chore"), Some(1), "policy_created"),
+        ("ok6", "policy", Some("chore"), None, "command_rejected"),
     ];
     let refused = [
         ("a", "task", Some("T"), None, "task_created"),
@@ -142,6 +146,8 @@ async fn a_stream_event_needs_a_version_and_a_refusal_has_none() {
         ("e", "robot", Some("R"), Some(1), "task_created"),
         // The same stream version twice.
         ("f", "worker", Some("W"), Some(1), "worker_enabled"),
+        ("g", "policy", None, None, "command_rejected"),
+        ("h", "policy", Some("chore"), Some(1), "autonomy_changed"),
     ];
     for (id, stream, stream_id, version, kind) in ok.into_iter().chain(refused) {
         let result = sqlx::query(insert)

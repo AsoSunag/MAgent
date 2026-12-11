@@ -5,8 +5,8 @@
 //! `check_projection` compare rows as stored.
 
 use magent_core::{
-    Event, LeaseId, LiveLease, Stream, Task, TaskId, TaskState, Worker, WorkerId, WorkerKind,
-    WorkerStatus,
+    Autonomy, Event, LeaseId, LiveLease, PolicyRecord, Stream, Task, TaskId, TaskState, Worker,
+    WorkerId, WorkerKind, WorkerStatus,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -186,9 +186,14 @@ pub(crate) struct EventInsert {
 
 impl EventInsert {
     pub fn new(event: &Event) -> Result<Self, StoreError> {
-        if event.task_id.is_some() && event.worker_id.is_some() {
+        let named = [
+            event.task_id.is_some(),
+            event.worker_id.is_some(),
+            event.policy.is_some(),
+        ];
+        if named.into_iter().filter(|n| *n).count() > 1 {
             return Err(StoreError::InvalidAppend(
-                "an event names a task or a worker, not both",
+                "an event names one task, worker or policy, not more",
             ));
         }
         if event.kind.stream().is_some_and(|s| s != event.stream()) {
@@ -202,6 +207,7 @@ impl EventInsert {
             stream_id: match event.stream() {
                 Stream::Task => event.task_id.map(|t| t.to_string()),
                 Stream::Worker => event.worker_id.as_ref().map(ToString::to_string),
+                Stream::Policy => event.policy.clone(),
             },
             version: event.version.map(version_to_db),
             kind: event.kind.name(),
@@ -230,9 +236,14 @@ impl TryFrom<EventRow> for Event {
                 ),
             ));
         }
-        let (task_id, worker_id) = match (row.stream.as_str(), row.stream_id.as_deref()) {
-            ("task", id) => (id.map(|t| parse_id::<TaskId>(T, t)).transpose()?, None),
-            ("worker", Some(id)) => (None, Some(WorkerId(id.to_owned()))),
+        let (task_id, worker_id, policy) = match (row.stream.as_str(), row.stream_id.as_deref()) {
+            ("task", id) => (
+                id.map(|t| parse_id::<TaskId>(T, t)).transpose()?,
+                None,
+                None,
+            ),
+            ("worker", Some(id)) => (None, Some(WorkerId(id.to_owned())), None),
+            ("policy", Some(id)) => (None, None, Some(id.to_owned())),
             (stream, _) => {
                 return Err(StoreError::corrupt(
                     T,
@@ -248,6 +259,7 @@ impl TryFrom<EventRow> for Event {
             id: parse_id::<Ulid>(T, &row.id)?,
             task_id,
             worker_id,
+            policy,
             version: row.version.map(|v| version_from_db(T, v)).transpose()?,
             at: OffsetDateTime::parse(&row.at, &Rfc3339)
                 .map_err(|e| StoreError::corrupt(T, format!("at {:?}: {e}", row.at)))?,
@@ -332,4 +344,46 @@ pub(crate) struct TokenRow {
     pub id: String,
     pub role: String,
     pub worker_id: Option<String>,
+}
+
+/// One row of `policies`, column for column.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct PolicyRow {
+    pub task_type: String,
+    pub autonomy: String,
+    pub policy: String,
+    pub revision: i64,
+}
+
+fn autonomy_text(autonomy: Autonomy) -> String {
+    match serde_json::to_value(autonomy) {
+        Ok(serde_json::Value::String(text)) => text,
+        _ => unreachable!("a rung serialises to its name"),
+    }
+}
+
+impl From<&PolicyRecord> for PolicyRow {
+    fn from(record: &PolicyRecord) -> Self {
+        PolicyRow {
+            task_type: record.task_type.clone(),
+            autonomy: autonomy_text(record.autonomy),
+            policy: json(&record.policy),
+            revision: version_to_db(record.revision),
+        }
+    }
+}
+
+impl TryFrom<PolicyRow> for PolicyRecord {
+    type Error = StoreError;
+
+    fn try_from(row: PolicyRow) -> Result<Self, StoreError> {
+        const T: &str = "policies";
+        Ok(PolicyRecord {
+            autonomy: serde_json::from_value(serde_json::Value::String(row.autonomy.clone()))
+                .map_err(|_| StoreError::corrupt(T, format!("autonomy {:?}", row.autonomy)))?,
+            policy: from_json(T, "policy", &row.policy)?,
+            task_type: row.task_type,
+            revision: version_from_db(T, row.revision)?,
+        })
+    }
 }

@@ -26,6 +26,10 @@
 //! | `GET /tasks/{id}/transcripts`   | the transcripts attached to a task, for its readers |
 //! | `GET /transcripts/{id}`         | one attached transcript, as JSON lines, for its readers |
 //! | `GET /policies`              | each task type's autonomy, intake and input schema |
+//! | `GET /metrics/ladder`        | the ladder's counts and rates, as `board metrics --json`; `?type=` keeps one type |
+//! | `POST /session`              | sign a person in with their human worker's token; 201 with a session cookie |
+//! | `GET /session`               | the signed-in person and the session's CSRF token |
+//! | `DELETE /session`            | sign out; 204 |
 //! | `POST /workers`              | register a worker; 201 with its token     |
 //! | `GET /workers`               | every worker                              |
 //! | `GET /workers/{id}`          | one worker, with its events               |
@@ -48,6 +52,12 @@
 //! take an optional `version`: the version the worker runs. One that differs
 //! from the registry's writes `worker_version_changed` before the command.
 //!
+//! A web UI session (week 6, design decision 13) stands in for a bearer
+//! token: a request with no `Authorization` header and a live session
+//! cookie acts as the person who signed in. Every such request other than a
+//! `GET` or `HEAD` must also send the session's CSRF token in
+//! `X-CSRF-Token`, or it is refused 403 `csrf` before anything runs.
+//!
 //! The registry routes need the admin token. Register and rotate-token answer
 //! with the new `token` once: the board keeps only its hash.
 //!
@@ -64,6 +74,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::http::Method;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -82,6 +93,7 @@ use ulid::Ulid;
 
 use crate::app::{App, DepResult, HandleError, Outcome, Principal, Refusal};
 use crate::inbox::Inbox;
+use crate::sessions::{CSRF_HEADER, SESSION_COOKIE, SESSION_HOURS, SignInRefusal};
 use crate::transcripts::{MAX_TRANSCRIPT_BYTES, UploadRefusal, UploadToken};
 
 #[derive(Clone)]
@@ -116,6 +128,8 @@ pub fn router(app: App) -> Router {
         .route("/tasks/{id}/transcripts", get(task_transcripts))
         .route("/transcripts/{id}", get(download_transcript))
         .route("/policies", get(list_policies))
+        .route("/metrics/ladder", get(ladder_metrics))
+        .route("/session", post(sign_in).get(show_session).delete(sign_out))
         .route("/workers", get(list_workers).post(register_worker))
         .route("/workers/{id}", get(show_worker))
         .route("/workers/{id}/disable", post(disable_worker))
@@ -134,9 +148,30 @@ async fn health() -> Json<Value> {
 
 // ---- auth ----------------------------------------------------------------
 
-/// Who the request's bearer token speaks for. An unknown or revoked token,
-/// or none, is a 401 before any command runs.
+/// Who the request speaks for: its bearer token, or else its web UI session
+/// cookie (week 6, design decision 13). An unknown or revoked token, an
+/// expired session, or neither, is a 401 before any command runs; a
+/// session's write without its CSRF token is a 403.
 struct Caller(Principal);
+
+/// The value of one cookie in the request's `Cookie` headers.
+fn cookie<'a>(parts: &'a Parts, name: &str) -> Option<&'a str> {
+    parts
+        .headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
+/// Whether the method changes nothing, so a session needs no CSRF token.
+fn is_read(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+}
 
 impl FromRequestParts<ApiState> for Caller {
     type Rejection = ApiError;
@@ -153,17 +188,54 @@ impl FromRequestParts<ApiState> for Caller {
             .map(str::trim);
         let principal = match token {
             Some(token) if !token.is_empty() => state.app.authenticate(token).await?,
-            _ => None,
+            Some(_) => None,
+            None => match cookie(parts, SESSION_COOKIE) {
+                Some(secret) => match state.app.session(secret).await? {
+                    Some(session) => {
+                        if !is_read(&parts.method) {
+                            check_csrf(parts, &session.csrf)?;
+                        }
+                        Some(session.principal)
+                    }
+                    None => None,
+                },
+                None => None,
+            },
         };
         match principal {
             Some(principal) => Ok(Caller(principal)),
             None => Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
-                "a valid bearer token is required",
+                "a valid bearer token or a signed-in session is required",
             )),
         }
     }
+}
+
+/// A session's write must name its CSRF token: another site can make the
+/// browser send the cookie, but cannot read the token to send with it.
+fn check_csrf(parts: &Parts, expected: &str) -> Result<(), ApiError> {
+    let sent = parts
+        .headers
+        .get(CSRF_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    if sent.is_some_and(|sent| same_secret(sent.as_bytes(), expected.as_bytes())) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "csrf",
+            "a signed-in write must send the session's CSRF token in X-CSRF-Token",
+        ))
+    }
+}
+
+/// Compare two secrets in time that depends only on their length, so the
+/// answer's timing says nothing about how many leading bytes matched.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
 // ---- request bodies --------------------------------------------------------
@@ -954,9 +1026,6 @@ async fn download_transcript(
 // ---- registry ----------------------------------------------------------------
 
 /// One task type as a client sees it: enough for a connector to map
-/// outside work onto it (week 3, T4.2). Read-only; who may create, claim or
-/// approve stays on the board.
-/// One task type as a client sees it: enough for a connector to map
 /// outside work onto it (week 3, T4.2). Who may create, claim or approve
 /// stays on the board.
 #[derive(Serialize)]
@@ -982,6 +1051,177 @@ async fn list_policies(State(state): State<ApiState>, Caller(_): Caller) -> Json
             })
             .collect(),
     )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LadderQuery {
+    #[serde(default, rename = "type")]
+    task_type: Option<String>,
+}
+
+/// The ladder's counts and rates per task type and worker version, for any
+/// valid token (week 6, design decision 13): what `board metrics --json`
+/// prints, from the same function, so the UI and the CLI never disagree.
+async fn ladder_metrics(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+    query: Result<Query<LadderQuery>, QueryRejection>,
+) -> Result<Json<magent_core::Metrics>, ApiError> {
+    let Query(LadderQuery { task_type }) = query
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_query", e.body_text()))?;
+    let mut report = state.app.store().ladder_metrics().await?;
+    if let Some(only) = &task_type {
+        report.retain_type(only);
+    }
+    Ok(Json(report))
+}
+
+// ---- web UI sessions (week 6, design decision 13) --------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignInBody {
+    token: String,
+}
+
+/// What the page learns about its session: who, until when, and the CSRF
+/// token for its writes. Never the session's secret, which stays in the
+/// cookie.
+#[derive(Serialize)]
+struct SessionBody {
+    worker: Worker,
+    csrf_token: String,
+    #[serde(with = "time::serde::rfc3339")]
+    expires_at: OffsetDateTime,
+}
+
+/// The `Set-Cookie` value for a session's secret, or for removing it. The
+/// cookie is `Secure` when the request came through TLS at a proxy that
+/// says so (Caddy sets `X-Forwarded-Proto`); a board on loopback serves
+/// plain HTTP, where browsers would drop a `Secure` cookie.
+fn session_cookie(parts_secure: bool, value: &str, max_age: i64) -> HeaderValue {
+    let secure = if parts_secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
+    ))
+    .expect("a session cookie is a valid header value")
+}
+
+fn behind_tls(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+}
+
+/// Sign a person in: their `human` worker's token, sent once as JSON, is
+/// swapped for a session cookie. Every other token is refused 403
+/// `session.people_only`; an unknown or revoked one 401. The body must be
+/// `application/json`, so a cross-site form cannot sign anyone in.
+async fn sign_in(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if !json {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_body",
+            "sign in with a JSON body: Content-Type: application/json",
+        ));
+    }
+    let SignInBody { token } = parse(&body)?;
+    let signed_in = match state.app.sign_in(token.trim()).await? {
+        Ok(signed_in) => signed_in,
+        Err(SignInRefusal::UnknownToken) => {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "the board does not know this token, or it was revoked",
+            ));
+        }
+        Err(SignInRefusal::NotAPerson(what)) => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "session.people_only",
+                format!(
+                    "only a person signs in, with the token of their own human worker; this is {what}"
+                ),
+            ));
+        }
+    };
+    let cookie = session_cookie(
+        behind_tls(&headers),
+        &signed_in.secret,
+        SESSION_HOURS * 3600,
+    );
+    let body = SessionBody {
+        worker: signed_in.worker,
+        csrf_token: signed_in.csrf,
+        expires_at: signed_in.expires_at,
+    };
+    Ok((
+        StatusCode::CREATED,
+        [(header::SET_COOKIE, cookie), no_store()],
+        Json(body),
+    )
+        .into_response())
+}
+
+fn no_store() -> (header::HeaderName, HeaderValue) {
+    (header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+}
+
+/// The live session a request's cookie names, or 401.
+async fn session_of(
+    state: &ApiState,
+    parts: &Parts,
+) -> Result<(String, crate::sessions::LiveSession), ApiError> {
+    let unauthorized = || {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "no signed-in session: sign in with POST /session",
+        )
+    };
+    let secret = cookie(parts, SESSION_COOKIE).ok_or_else(unauthorized)?;
+    let session = state.app.session(secret).await?.ok_or_else(unauthorized)?;
+    Ok((secret.to_owned(), session))
+}
+
+/// Who is signed in, and the CSRF token the page sends with its writes.
+async fn show_session(
+    State(state): State<ApiState>,
+    request: axum::extract::Request,
+) -> Result<Response, ApiError> {
+    let (parts, _) = request.into_parts();
+    let (_, session) = session_of(&state, &parts).await?;
+    let body = SessionBody {
+        worker: session.worker,
+        csrf_token: session.csrf,
+        expires_at: session.expires_at,
+    };
+    Ok(([no_store()], Json(body)).into_response())
+}
+
+/// Sign out: the session ends on the board and the cookie is cleared. Needs
+/// the CSRF token, like every other write.
+async fn sign_out(
+    State(state): State<ApiState>,
+    request: axum::extract::Request,
+) -> Result<Response, ApiError> {
+    let (parts, _) = request.into_parts();
+    let (secret, session) = session_of(&state, &parts).await?;
+    check_csrf(&parts, &session.csrf)?;
+    state.app.sign_out(&secret).await?;
+    let cookie = session_cookie(behind_tls(&parts.headers), "", 0);
+    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }
 
 fn worker_id(raw: &str) -> WorkerId {
