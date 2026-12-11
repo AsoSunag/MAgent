@@ -20,6 +20,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use axum::extract::ConnectInfo;
@@ -107,6 +108,9 @@ fn canonical(ip: IpAddr) -> IpAddr {
 pub fn client_address(parts: &Parts, trusted: &[Cidr]) -> Option<IpAddr> {
     let peer = canonical(parts.extensions.get::<ConnectInfo<SocketAddr>>()?.0.ip());
     if !trusted.iter().any(|net| net.contains(peer)) {
+        if parts.headers.contains_key("x-forwarded-for") {
+            warn_untrusted_forwarder(peer);
+        }
         return Some(peer);
     }
     // The proxy appends the address it saw last; anything before it came
@@ -120,6 +124,23 @@ pub fn client_address(parts: &Parts, trusted: &[Cidr]) -> Option<IpAddr> {
         .filter_map(|a| a.trim().parse::<IpAddr>().ok())
         .next_back();
     Some(forwarded.map_or(peer, canonical))
+}
+
+/// Say once per process that a peer the board does not trust sent
+/// `X-Forwarded-For`. If that peer is the TLS proxy, every client behind it
+/// shares the proxy's address, so one client's bad tokens get all of them
+/// 429; the fix is `--trusted-proxy`. A client can send the header itself,
+/// so this is a hint, never acted on.
+fn warn_untrusted_forwarder(peer: IpAddr) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            %peer,
+            "X-Forwarded-For from a peer that is not a --trusted-proxy; it is ignored and the \
+             limits count the peer's address. If this peer is the board's TLS proxy, pass \
+             --trusted-proxy {peer}, or all clients behind it share one limit"
+        );
+    }
 }
 
 /// One sliding-window limit per address.
