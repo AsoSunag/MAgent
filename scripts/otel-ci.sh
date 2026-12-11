@@ -29,7 +29,12 @@ git tag v0.0.1 "${merges[2]}"
 git tag v0.0.2 "${merges[0]}"
 
 docker compose --profile demo --profile otel down -v >/dev/null 2>&1 || true
-docker compose --profile otel up -d --wait
+docker compose --profile otel up -d --wait || {
+  echo "otel-ci: the board did not come up under --profile otel" >&2
+  docker compose --profile otel ps -a >&2 || true
+  docker compose --profile otel logs board >&2 || true
+  exit 1
+}
 docker compose logs board 2>&1 | grep -q 'exporting traces over OTLP' || {
   echo "otel-ci: the board did not turn tracing on under --profile otel" >&2
   docker compose logs board >&2
