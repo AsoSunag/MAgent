@@ -150,9 +150,10 @@ services:
 
   # HTTPS for workers on other machines (week 6, design decision 17). Only
   # `--profile remote` starts it. It publishes ports 443 and 80 on every
-  # interface of this machine and proxies to the board, which itself is
-  # published on this machine's loopback only. docker/Caddyfile says what MAGENT_SITE and MAGENT_TLS
-  # mean; docs/remote-workers.md has the steps.
+  # interface of this machine and proxies to the board over the edge
+  # network; the board's own port is published on this machine's loopback
+  # only. docker/Caddyfile says what MAGENT_SITE and MAGENT_TLS mean;
+  # docs/remote-workers.md has the steps.
   caddy:
     image: caddy:2
     depends_on:
