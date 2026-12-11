@@ -44,7 +44,8 @@
 //! | `GET /workers/{id}/tasks`    | the worker's claims: `current` ones and `past` ones with their outcome, from the event log |
 //! | `POST /join`                 | trade a join code for the worker's new token; no token needed, 5 tries a minute per address; 201 |
 //! | `GET /tls/root.pem`          | the TLS proxy's certificate authority, when `--tls-root` names one; no token |
-//! | `GET /health`                | `{"status": "ok"}`; the one route with no token |
+//! | `GET /health`                | `{"status": "ok"}`; no token              |
+//! | `GET /ui/…`                  | the web UI's static files, under a strict CSP ([`crate::ui`]); no token |
 //!
 //! A person's claim also answers with an `upload` token (D8): scoped to that
 //! one claim, it uploads transcripts and does nothing else. An upload is not
@@ -164,6 +165,7 @@ pub fn router(app: App) -> Router {
         .route("/join", post(join))
         .route("/tls/root.pem", get(tls_root))
         .route("/health", get(health))
+        .merge(crate::ui::routes())
         .with_state(state)
 }
 

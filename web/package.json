@@ -1,0 +1,30 @@
+{
+  "name": "@magent/web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MAgent's web UI: a person's window on the board, served by `board serve` at /ui. A client of the task API like the CLI.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@playwright/test": "1.66.0",
+    "@types/node": "22.20.7",
+    "eslint": "10.16.0",
+    "jsdom": "31.2.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.75.0",
+    "vite": "8.4.2",
+    "vitest": "5.1.2"
+  }
+}

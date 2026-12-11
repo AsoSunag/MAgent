@@ -18,6 +18,7 @@ mod sessions;
 mod sweeper;
 mod tokens;
 mod transcripts;
+mod ui;
 
 pub use app::{
     ADMIN_ACTOR_ID, App, Config, DepResult, HandleError, MAX_ATTEMPTS, Outcome, Principal, Refusal,
@@ -41,3 +42,4 @@ pub use tokens::{NewToken, TOKEN_PREFIX, hash_token};
 pub use transcripts::{
     MAX_TRANSCRIPT_BYTES, UPLOAD_TOKEN_HOURS, UPLOAD_TOKEN_PREFIX, UploadRefusal, UploadToken,
 };
+pub use ui::{UI_CSP, UI_PATH, ui_asset, ui_built};
