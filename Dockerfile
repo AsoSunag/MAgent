@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # The images of the Compose Quickstart (week 4, T4.1), from one file:
 #
-#   board  the `board` binary and the policies; runs `board serve`
+#   board  the `board` binary, with the web UI inside, and the policies;
+#          runs `board serve`
 #   demo   both TypeScript packages built, git, and the `board` binary;
 #          runs scripts/demo.sh against the board service
 #   mcp    the MCP server (week 5), serving Streamable HTTP on port 7800
@@ -20,11 +21,22 @@
 ARG RUST_VERSION=1
 ARG NODE_VERSION=22
 
+# ---- the web UI, built ----------------------------------------------------
+# Static files the board binary embeds and serves at /ui (week 6, design
+# decision 13), so the board image stays one process.
+FROM node:${NODE_VERSION}-bookworm-slim AS web-build
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web ./
+RUN npm run build
+
 # ---- the release binary --------------------------------------------------
 FROM rust:${RUST_VERSION}-bookworm AS rust-build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY crates crates
+COPY --from=web-build /web/dist web/dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p magent-cli \

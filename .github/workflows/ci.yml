@@ -18,9 +18,55 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # The board embeds the web UI's build (crates/magent-server/build.rs),
+      # so the tests of /ui run over the real files.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: web
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  # The web UI (week 6, design decision 13): types, lint, unit tests and the
+  # build, then the browser tests in Chromium against a real `board serve`
+  # that embeds that build. Ubuntu only: Windows keeps the CLI and MCP e2e.
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx eslint .
+      - run: npx vitest run
+      - run: npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p magent-cli
+        working-directory: .
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test
+      - name: the browser tests' report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            web/playwright-report/
+            web/test-results/
+          retention-days: 7
 
   # The TypeScript packages: the reference worker and the GitHub intake. The
   # MCP server has its own job below, on Ubuntu and Windows.
