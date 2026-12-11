@@ -43,7 +43,7 @@ pub async fn start() -> anyhow::Result<Option<(Otel, SdkTracer)>> {
         let exporter = SpanExporter::builder()
             .with_http()
             .build()
-            .context("could not set up the OTLP span exporter (no system certificates? install ca-certificates)")?;
+            .context("could not set up the OTLP span exporter")?;
         let mut resource = Resource::builder();
         if std::env::var_os("OTEL_SERVICE_NAME").is_none() {
             resource = resource.with_service_name(attr::SERVICE);
