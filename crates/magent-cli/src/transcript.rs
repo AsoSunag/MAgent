@@ -152,7 +152,9 @@ async fn upload(
     );
     let redactions = redacted.total().to_string();
     let summary = redacted.summary();
-    let response = reqwest::Client::new()
+    // The claim's board was checked when it was claimed; its TLS is
+    // checked here as for any command, with BOARD_CA_CERT if set.
+    let response = crate::net::client(&claim.board, crate::net::ca_from_env().as_deref())?
         .post(&url)
         .bearer_auth(&claim.upload_token)
         .query(&[("session", session), ("redactions", redactions.as_str())])

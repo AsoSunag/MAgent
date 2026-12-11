@@ -40,8 +40,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive", "env"] }
-# Plain HTTP JSON client: the CLI talks to a local board, so no TLS in week 1.
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "query"] }
+# HTTP JSON client. Since week 6 it speaks TLS to a remote board (design
+# decision 17): rustls with the aws-lc-rs provider (rustls's default, with
+# post-quantum key exchange), verifying against the operating system's roots
+# or a pinned certificate authority.
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# PEM certificates: the board fingerprints its TLS proxy's root for invites.
+rustls-pki-types = { version = "1.12", features = ["std"] }
 
 # Transcript redaction in the CLI (D8).
 regex = "1.13"
@@ -53,6 +59,9 @@ tempfile = "3.27"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1.5"
 assert_cmd = "2.2"
+# A TLS proxy in the remote-worker test, with its own certificate authority.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

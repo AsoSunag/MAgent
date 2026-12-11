@@ -25,7 +25,8 @@ describe("loadConfig", () => {
 
   it.each([
     [{ BOARD_TOKEN: "t" }, /BOARD_URL is not set/],
-    [{ BOARD_URL: "http://x" }, /BOARD_TOKEN is not set/],
+    [{ BOARD_URL: "http://127.0.0.1:7700" }, /BOARD_TOKEN is not set/],
+    [{ ...env, BOARD_URL: "http://192.168.1.20:7700" }, /refusing plain http:\/\/ to 192.168.1.20/],
     [{ ...env, BOARD_URL: "not a url" }, /not a URL/],
     [{ ...env, BOARD_URL: "file:///tmp/board" }, /http or https/],
     [{ ...env, BOARD_URL: "http://me:secret@127.0.0.1:7700" }, /user name or password/],

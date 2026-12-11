@@ -40,6 +40,10 @@
 //! | `POST /workers/{id}/enable`  | enable a disabled worker                  |
 //! | `POST /workers/{id}/capabilities` | replace its capabilities             |
 //! | `POST /workers/{id}/rotate-token` | issue a new token, revoking the old  |
+//! | `POST /workers/{id}/invite`  | a one-time join code for the worker, registering it if the body describes a new one; 201 |
+//! | `GET /workers/{id}/tasks`    | the worker's claims: `current` ones and `past` ones with their outcome, from the event log |
+//! | `POST /join`                 | trade a join code for the worker's new token; no token needed, 5 tries a minute per address; 201 |
+//! | `GET /tls/root.pem`          | the TLS proxy's certificate authority, when `--tls-root` names one; no token |
 //! | `GET /health`                | `{"status": "ok"}`; the one route with no token |
 //!
 //! A person's claim also answers with an `upload` token (D8): scoped to that
@@ -61,6 +65,14 @@
 //! `GET` or `HEAD` must also send the session's CSRF token in
 //! `X-CSRF-Token`, or it is refused 403 `csrf` before anything runs.
 //!
+//! Week 6, design decision 17: an address that sends
+//! [`crate::FAILED_TOKENS_PER_MINUTE`] unknown tokens in a minute (to any
+//! route, or to `POST /session`) is answered 429 `rate_limited`, with
+//! `Retry-After`, on every request that sends a token until the minute is
+//! up; loopback is exempt. `POST /join` allows
+//! [`crate::JOIN_TRIES_PER_MINUTE`] tries a minute per address, whatever
+//! their outcome.
+//!
 //! The registry routes need the admin token. Register and rotate-token answer
 //! with the new `token` once: the board keeps only its hash.
 //!
@@ -73,6 +85,7 @@
 //! whose task was cancelled. A refused command also names its `command_rejected` event.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use axum::Json;
 use axum::Router;
@@ -99,6 +112,8 @@ use ulid::Ulid;
 
 use crate::app::{App, DepResult, HandleError, Outcome, Principal, Refusal};
 use crate::inbox::Inbox;
+use crate::join::{InviteRefusal, JOIN_CODE_PREFIX, JoinRefusal};
+use crate::limits::{client_address, counts_failures};
 use crate::sessions::{CSRF_HEADER, SESSION_COOKIE, SESSION_HOURS, SignInRefusal};
 use crate::transcripts::{MAX_TRANSCRIPT_BYTES, UploadRefusal, UploadToken};
 
@@ -144,6 +159,10 @@ pub fn router(app: App) -> Router {
         .route("/workers/{id}/enable", post(enable_worker))
         .route("/workers/{id}/capabilities", post(change_capabilities))
         .route("/workers/{id}/rotate-token", post(rotate_token))
+        .route("/workers/{id}/invite", post(invite_worker))
+        .route("/workers/{id}/tasks", get(worker_tasks))
+        .route("/join", post(join))
+        .route("/tls/root.pem", get(tls_root))
         .route("/health", get(health))
         .with_state(state)
 }
@@ -195,7 +214,21 @@ impl FromRequestParts<ApiState> for Caller {
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim);
         let principal = match token {
-            Some(token) if !token.is_empty() => state.app.authenticate(token).await?,
+            Some(token) if !token.is_empty() => {
+                let ip =
+                    counts_failures(client_address(parts, &state.app.limits().trusted_proxies));
+                let now = state.app.now();
+                if let Some(ip) = ip
+                    && let Some(wait) = state.app.limits().failed_tokens.blocked(ip, now)
+                {
+                    return Err(ApiError::rate_limited(wait));
+                }
+                let principal = state.app.authenticate(token).await?;
+                if let (None, Some(ip)) = (&principal, ip) {
+                    state.app.limits().failed_tokens.record(ip, now);
+                }
+                principal
+            }
             Some(_) => None,
             None => match cookie(parts, SESSION_COOKIE) {
                 Some(secret) => match state.app.session(secret).await? {
@@ -218,6 +251,24 @@ impl FromRequestParts<ApiState> for Caller {
                 "a valid bearer token or a signed-in session is required",
             )),
         }
+    }
+}
+
+/// The client's address, for the rate limits: the TCP peer, or what a
+/// trusted proxy says in `X-Forwarded-For`; `None` in-process.
+struct ClientIp(Option<IpAddr>);
+
+impl FromRequestParts<ApiState> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ApiState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(ClientIp(client_address(
+            parts,
+            &state.app.limits().trusted_proxies,
+        )))
     }
 }
 
@@ -494,6 +545,8 @@ pub struct ApiError {
     rule: String,
     reason: String,
     event: Option<Ulid>,
+    /// For a 429: how many seconds to wait, sent as `Retry-After`.
+    retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -503,6 +556,19 @@ impl ApiError {
             rule: rule.to_owned(),
             reason: reason.into(),
             event: None,
+            retry_after: None,
+        }
+    }
+
+    /// Too many tries from one address: wait `secs` seconds.
+    fn rate_limited(secs: u64) -> Self {
+        ApiError {
+            retry_after: Some(secs),
+            ..ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                format!("too many tries from this address; try again in {secs} s"),
+            )
         }
     }
 
@@ -524,6 +590,7 @@ impl ApiError {
             rule: refusal.rule().to_owned(),
             reason,
             event: Some(event.id),
+            retry_after: None,
         }
     }
 }
@@ -542,6 +609,11 @@ impl IntoResponse for ApiError {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        if let Some(secs) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         }
         response
     }
@@ -1325,9 +1397,19 @@ fn behind_tls(headers: &axum::http::HeaderMap) -> bool {
 /// `application/json`, so a cross-site form cannot sign anyone in.
 async fn sign_in(
     State(state): State<ApiState>,
+    ClientIp(ip): ClientIp,
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    // Unknown tokens count against the address here as on any route, so
+    // the sign-in page is no way around the limit.
+    let ip = counts_failures(ip);
+    let now = state.app.now();
+    if let Some(ip) = ip
+        && let Some(wait) = state.app.limits().failed_tokens.blocked(ip, now)
+    {
+        return Err(ApiError::rate_limited(wait));
+    }
     let json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -1344,6 +1426,9 @@ async fn sign_in(
     let signed_in = match state.app.sign_in(token.trim()).await? {
         Ok(signed_in) => signed_in,
         Err(SignInRefusal::UnknownToken) => {
+            if let Some(ip) = ip {
+                state.app.limits().failed_tokens.record(ip, now);
+            }
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -1519,4 +1604,216 @@ async fn rotate_token(
         worker: worker_id(&id),
     };
     run(&state, principal, command, StatusCode::OK).await
+}
+
+// ---- remote workers (week 6, design decision 17) ---------------------------
+
+/// `POST /workers/{id}/invite`: empty for a worker that exists, or the rest
+/// of a register's body to register a new one first.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteBody {
+    kind: magent_core::WorkerKind,
+    owner: String,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default = "default_version")]
+    version: String,
+}
+
+fn default_version() -> String {
+    "0.1.0".to_owned()
+}
+
+/// What an invite answers, once: the code, never a token.
+#[derive(Serialize)]
+struct InviteAnswer {
+    worker: Worker,
+    code: String,
+    #[serde(with = "time::serde::rfc3339")]
+    expires_at: OffsetDateTime,
+    /// What registering a new worker wrote.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    events: Vec<Event>,
+    /// The SHA-256 of the TLS proxy's certificate authority, for
+    /// `board worker join --fingerprint`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ca_fingerprint: Option<String>,
+}
+
+async fn invite_worker(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let id = worker_id(&id);
+    let register = if body.is_empty() {
+        None
+    } else {
+        let InviteBody {
+            kind,
+            owner,
+            capabilities,
+            version,
+        } = parse(&body)?;
+        Some(NewWorker {
+            id: id.clone(),
+            kind,
+            owner,
+            capabilities,
+            version,
+        })
+    };
+    let invite = match state.app.invite(principal, &id, register).await? {
+        Ok(invite) => invite,
+        Err(InviteRefusal::NotAdmin) => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "scope",
+                "only the admin token invites a worker",
+            ));
+        }
+        Err(InviteRefusal::UnknownWorker) => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                Rejection::WorkerNotFound.rule(),
+                format!("worker {id} not found; send its kind and owner to register it"),
+            ));
+        }
+        Err(InviteRefusal::Exists) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "already_exists",
+                format!("worker {id} exists; invite it with an empty body"),
+            ));
+        }
+        Err(InviteRefusal::Disabled) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "invalid_state",
+                format!("worker {id} is disabled; enable it before inviting it"),
+            ));
+        }
+        Err(InviteRefusal::Refused { refusal, event }) => {
+            return Err(ApiError::refused(&refusal, &event));
+        }
+    };
+    let body = InviteAnswer {
+        worker: invite.worker,
+        code: invite.code,
+        expires_at: invite.expires_at,
+        events: invite.events,
+        ca_fingerprint: invite.ca_fingerprint,
+    };
+    Ok((StatusCode::CREATED, [no_store()], Json(body)).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JoinBody {
+    code: String,
+}
+
+/// What a join answers, once: the worker and its new token.
+#[derive(Serialize)]
+struct JoinAnswer {
+    worker: Worker,
+    token: String,
+    events: Vec<Event>,
+}
+
+/// `POST /join`: trade a join code for the worker's token. No token is
+/// needed, so every try counts against the address, and an unknown, used
+/// or expired code gets the same answer.
+async fn join(
+    State(state): State<ApiState>,
+    ClientIp(ip): ClientIp,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    // In-process callers (the tests) share one bucket rather than none.
+    let key = ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    if let Err(wait) = state.app.limits().join.try_hit(key, state.app.now()) {
+        return Err(ApiError::rate_limited(wait));
+    }
+    let JoinBody { code } = parse(&body)?;
+    let code = code.trim();
+    let joined = if code.starts_with(JOIN_CODE_PREFIX) {
+        state.app.join(code).await?
+    } else {
+        Err(JoinRefusal::UnknownCode)
+    };
+    match joined {
+        Ok(joined) => {
+            let body = JoinAnswer {
+                worker: joined.worker,
+                token: joined.token,
+                events: joined.events,
+            };
+            Ok((StatusCode::CREATED, [no_store()], Json(body)).into_response())
+        }
+        Err(JoinRefusal::UnknownCode) => Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "join.invalid_code",
+            "the board does not know this join code, or it was used or expired; ask for a new invite",
+        )),
+        Err(JoinRefusal::Disabled) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "invalid_state",
+            "the worker was disabled after the invite; the code is used up",
+        )),
+    }
+}
+
+/// The TLS proxy's certificate authority, as PEM, for `board worker join`
+/// to check against the fingerprint the invite showed. Public: it is the
+/// certificate every TLS client of the board is sent anyway.
+async fn tls_root(State(state): State<ApiState>) -> Result<Response, ApiError> {
+    match state.app.tls_root() {
+        Some(pem) => Ok(([(header::CONTENT_TYPE, "application/x-pem-file")], pem).into_response()),
+        None => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "tls.no_root",
+            "this board names no certificate authority of its own (board serve --tls-root)",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerTasksQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// How many past claims `GET /workers/{id}/tasks` answers with at most,
+/// unless `?limit=` says fewer.
+const MAX_PAST_CLAIMS: usize = 500;
+const DEFAULT_PAST_CLAIMS: usize = 50;
+
+/// `GET /workers/{id}/tasks`: the claims a worker holds now and the ones it
+/// held before, newest first, each with how it ended, folded from the
+/// events of the tasks it claimed. For any valid token, like the worker.
+async fn worker_tasks(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+    Path(id): Path<String>,
+    query: Result<Query<WorkerTasksQuery>, QueryRejection>,
+) -> Result<Json<magent_core::WorkerHistory>, ApiError> {
+    let Query(WorkerTasksQuery { limit }) = query
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_query", e.body_text()))?;
+    let id = worker_id(&id);
+    if state.app.store().worker(&id).await?.is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            Rejection::WorkerNotFound.rule(),
+            format!("worker {id} not found"),
+        ));
+    }
+    let events = state.app.store().worker_task_events(&id).await?;
+    let mut history = magent_core::worker_history(&id, &events);
+    history
+        .past
+        .truncate(limit.unwrap_or(DEFAULT_PAST_CLAIMS).min(MAX_PAST_CLAIMS));
+    Ok(Json(history))
 }

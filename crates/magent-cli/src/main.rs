@@ -14,10 +14,13 @@ mod args;
 mod claim;
 mod client;
 mod metrics;
+mod net;
 mod output;
 mod policy;
 mod redact;
+mod remote;
 mod replay;
+mod secret_file;
 mod serve;
 mod transcript;
 
@@ -29,6 +32,7 @@ use crate::args::{Cli, Top};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    net::install_crypto();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

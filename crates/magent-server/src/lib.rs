@@ -11,6 +11,8 @@ mod app;
 mod clock;
 mod http;
 mod inbox;
+mod join;
+mod limits;
 mod policies;
 mod sessions;
 mod sweeper;
@@ -24,6 +26,11 @@ pub use app::{
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use http::{ApiError, refusal_status, router};
 pub use inbox::Inbox;
+pub use join::{
+    Invite, InviteRefusal, JOIN_CODE_MINUTES, JOIN_CODE_PREFIX, JoinRefusal, Joined,
+    pem_fingerprint,
+};
+pub use limits::{Cidr, FAILED_TOKENS_PER_MINUTE, JOIN_TRIES_PER_MINUTE, Limiter, Limits};
 pub use policies::CHANNELS;
 pub use sessions::{
     CSRF_HEADER, LiveSession, SESSION_COOKIE, SESSION_HOURS, SESSION_PREFIX, SignInRefusal,

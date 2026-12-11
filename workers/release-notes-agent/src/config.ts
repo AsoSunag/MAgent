@@ -4,6 +4,7 @@
 import { DEFAULT_SUMMARY_MODEL } from "./claude.js";
 import { DEFAULT_MODEL } from "./claude-drafter.js";
 import { fakeModelsOn } from "./fakes.js";
+import { boardUrlProblem, tokenFrom, truthy } from "./board-url.js";
 import { ROLE_NAMES, type RoleName } from "./roles.js";
 
 export interface Config {
@@ -35,7 +36,11 @@ Run each role as its own registered worker, with its own token.
 
 Environment:
   BOARD_URL            the board's base URL, such as http://127.0.0.1:7700 (required)
-  BOARD_TOKEN          this worker's token, from board worker register (required)
+  BOARD_TOKEN          this worker's token, from board worker register (required,
+                       unless BOARD_TOKEN_FILE is set)
+  BOARD_TOKEN_FILE     a file holding the token, as board worker join writes it
+  BOARD_INSECURE       1: allow a plain http:// BOARD_URL that is not this machine
+  NODE_EXTRA_CA_CERTS  the board's certificate authority, as board worker join pinned it
   RELEASE_NOTES_MODEL  the drafter's model (default ${DEFAULT_MODEL})
   SUMMARY_MODEL        the summariser's model (default ${DEFAULT_SUMMARY_MODEL})
   TRANSLATION_MODEL    the translator's model (default: the drafter's)
@@ -45,6 +50,7 @@ Environment:
 Options:
   --role ROLE   drafter, planner, summariser or translator (default drafter)
   --once        work one task (or find none) and exit
+  --insecure    same as BOARD_INSECURE=1
   --poll-ms N   wait N ms between claims when nothing is queued (default 5000)
   --repo DIR    same as RELEASE_NOTES_REPO`;
 
@@ -58,14 +64,17 @@ export function loadConfig(
   cwd: string,
 ): Config {
   const boardUrl = env.BOARD_URL?.trim();
-  const boardToken = env.BOARD_TOKEN?.trim();
   if (!boardUrl) throw new ConfigError("BOARD_URL is not set");
-  if (!boardToken) throw new ConfigError("BOARD_TOKEN is not set");
+  let boardToken: string | undefined;
   try {
-    new URL(boardUrl);
-  } catch {
-    throw new ConfigError(`BOARD_URL is not a URL: ${boardUrl}`);
+    boardToken = tokenFrom(env);
+  } catch (err) {
+    throw new ConfigError((err as Error).message);
   }
+  if (!boardToken) throw new ConfigError("BOARD_TOKEN is not set (nor BOARD_TOKEN_FILE)");
+  const insecure = truthy(env.BOARD_INSECURE) || argv.includes("--insecure");
+  const problem = boardUrlProblem(boardUrl, insecure);
+  if (problem) throw new ConfigError(problem);
 
   const config: Config = {
     boardUrl,
@@ -86,6 +95,8 @@ export function loadConfig(
     switch (arg) {
       case "--once":
         config.once = true;
+        break;
+      case "--insecure":
         break;
       case "--poll-ms": {
         const ms = Number(value());

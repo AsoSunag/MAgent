@@ -1,0 +1,33 @@
+# The TLS proxy of `docker compose --profile remote` (week 6, design
+# decision 17): HTTPS in front of the board, for workers on other machines.
+#
+#   MAGENT_SITE  the name or address workers reach this machine by:
+#                board.example.com, or a LAN address such as 192.168.1.20
+#                (default localhost)
+#   MAGENT_TLS   "internal" (the default): Caddy's own certificate
+#                authority, for a LAN; workers pin it with
+#                `board worker join --fingerprint`. Or an email address:
+#                a public certificate from Let's Encrypt, for a public name
+#                whose ports 80 and 443 reach this machine.
+#
+# docs/remote-workers.md has the steps.
+{
+	# The local authority is pinned by each worker, not installed in any
+	# trust store, and the admin API stays off.
+	skip_install_trust
+	admin off
+}
+
+{$MAGENT_SITE:localhost} {
+	tls {$MAGENT_TLS:internal}
+	reverse_proxy board:7700 {
+		# Set, never appended to: whatever a client sends in these two
+		# headers is replaced. The board trusts them from this proxy only
+		# (BOARD_TRUSTED_PROXIES): X-Forwarded-For names the client for
+		# the rate limits, and X-Forwarded-Proto marks the web UI's session
+		# cookie Secure. A proxy that passed the client's values on would
+		# let anyone pick their address, and dodge the limits.
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

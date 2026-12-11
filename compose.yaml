@@ -5,6 +5,9 @@
 #   docker compose run --rm demo      # one release-notes run; you approve each review
 #   docker compose --profile mcp up -d  # also the MCP server, for Claude Code
 #                                       # at http://127.0.0.1:7800/mcp
+#   docker compose --profile remote up -d  # also Caddy, for workers on other
+#                                       # machines over HTTPS: see
+#                                       # docs/remote-workers.md
 #   docker compose down -v            # stop, and delete the board's data
 #
 # The images are pulled from GHCR (published by a version tag); without
@@ -31,6 +34,17 @@ services:
     # --admin-token-file), readable by uid 1000 only: the board and the demo.
     volumes:
       - board-data:/var/lib/magent
+      # Caddy's local certificate authority, once --profile remote has run:
+      # served at /tls/root.pem, and its fingerprint shown with each invite.
+      - caddy-root:/caddy-root:ro
+    environment:
+      BOARD_TLS_ROOT: /caddy-root/root.crt
+      # Only Caddy, at its fixed address on the edge network, may name the
+      # client in X-Forwarded-For (for the rate limits on joins and tokens).
+      BOARD_TRUSTED_PROXIES: 172.31.77.2
+    networks:
+      - default
+      - edge
     healthcheck:
       test: ["CMD", "board", "health"]
       interval: 2s
@@ -60,6 +74,9 @@ services:
         required: false
     environment:
       BOARD_URL: http://board:7700
+      # The Compose network never leaves this machine, so plain HTTP to
+      # `board` is allowed; anywhere else, clients refuse it.
+      BOARD_INSECURE: "1"
     volumes:
       - board-data:/var/lib/magent
       # This clone's git history, read-only: the range's tags and merged PRs
@@ -92,6 +109,7 @@ services:
     profiles: [mcp]
     environment:
       BOARD_URL: http://board:7700
+      BOARD_INSECURE: "1"
     # Published on this machine's loopback only: anyone who can reach the
     # port can try tokens against the board.
     ports:
@@ -101,6 +119,54 @@ services:
     init: true
     restart: unless-stopped
 
+  # HTTPS for workers on other machines (week 6, design decision 17). Only
+  # `--profile remote` starts it. It publishes ports 443 and 80 on every
+  # interface of this machine and proxies to the board, which itself is
+  # never published. docker/Caddyfile says what MAGENT_SITE and MAGENT_TLS
+  # mean; docs/remote-workers.md has the steps.
+  caddy:
+    image: caddy:2
+    depends_on:
+      board:
+        condition: service_healthy
+    profiles: [remote]
+    environment:
+      MAGENT_SITE: ${MAGENT_SITE:-localhost}
+      MAGENT_TLS: ${MAGENT_TLS:-internal}
+    ports:
+      - "${MAGENT_HTTPS_PORT:-443}:443"
+      - "${MAGENT_HTTP_PORT:-80}:80"
+    # Caddy keeps its files readable by root only. Once its local
+    # authority exists, a copy of the public root certificate goes to a
+    # volume the board reads; the authority's key stays in caddy-data.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        (root=/data/caddy/pki/authorities/local/root.crt
+         until [ -f "$$root" ]; do sleep 2; done
+         cp "$$root" /caddy-root/root.crt && chmod 644 /caddy-root/root.crt) &
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+      - caddy-root:/caddy-root
+    networks:
+      edge:
+        ipv4_address: 172.31.77.2
+    restart: unless-stopped
+
+networks:
+  # Caddy and the board only, with a fixed address for Caddy so the board
+  # trusts its X-Forwarded-For and nobody else's.
+  edge:
+    ipam:
+      config:
+        - subnet: 172.31.77.0/24
+
 volumes:
   board-data:
   demo-state:
+  caddy-data:
+  caddy-config:
+  caddy-root:

@@ -18,6 +18,7 @@ use crate::args::{
     TaskCommand, UpdateArgs, WorkerArgs, WorkerCommand,
 };
 use crate::claim::{self, ClaimFile};
+use crate::net;
 use crate::output::{
     self, CommandReply, InboxView, Lease, TranscriptView, WorkerReply, WorkerView,
 };
@@ -64,7 +65,24 @@ impl ApiFailure {
     }
 }
 
-struct Client {
+/// The token `--token` gives, or else the one in `--token-file`.
+fn token_of(remote: &Remote) -> anyhow::Result<String> {
+    if let Some(token) = remote.token.as_deref().filter(|t| !t.trim().is_empty()) {
+        return Ok(token.trim().to_owned());
+    }
+    if let Some(path) = &remote.token_file {
+        let token = std::fs::read_to_string(path)
+            .with_context(|| format!("could not read the token file {}", path.display()))?;
+        let token = token.trim();
+        if token.is_empty() {
+            bail!("the token file {} is empty", path.display());
+        }
+        return Ok(token.to_owned());
+    }
+    bail!("no token: pass --token or --token-file, or set BOARD_TOKEN or BOARD_TOKEN_FILE")
+}
+
+pub(crate) struct Client {
     http: reqwest::Client,
     base: String,
     token: String,
@@ -73,13 +91,10 @@ struct Client {
 
 impl Client {
     fn new(remote: &Remote) -> anyhow::Result<Client> {
-        let token = remote
-            .token
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .ok_or_else(|| anyhow!("no token: pass --token or set BOARD_TOKEN"))?;
+        net::check_url(&remote.url, remote.insecure)?;
+        let token = token_of(remote)?;
         Ok(Client {
-            http: reqwest::Client::new(),
+            http: net::client(&remote.url, remote.ca_cert.as_deref())?,
             base: remote.url.trim_end_matches('/').to_owned(),
             token,
             json: remote.json,
@@ -580,8 +595,9 @@ pub async fn inbox(remote: Remote) -> anyhow::Result<ExitCode> {
 /// `board health`: `GET /health`, which needs no token. Exits 0 on a 200,
 /// 1 otherwise, with the reason on stderr.
 pub async fn health(args: HealthArgs) -> anyhow::Result<ExitCode> {
+    net::check_url(&args.url, args.insecure)?;
     let base = args.url.trim_end_matches('/');
-    let response = reqwest::Client::new()
+    let response = net::client(&args.url, args.ca_cert.as_deref())?
         .get(format!("{base}/health"))
         .timeout(Duration::from_secs(5))
         .send()
@@ -619,8 +635,31 @@ fn worker_path(id: impl fmt::Display, action: &str) -> String {
 }
 
 pub async fn worker(args: WorkerArgs) -> anyhow::Result<ExitCode> {
+    // A join has no token yet: it is how the worker gets one.
+    if let WorkerCommand::Join(join) = args.command {
+        return crate::remote::join(&args.remote, join).await;
+    }
     let client = Client::new(&args.remote)?;
     match args.command {
+        WorkerCommand::Join(_) => unreachable!("handled above"),
+        WorkerCommand::Invite(invite) => {
+            let (path, body) = crate::remote::invite_request(&invite);
+            let reply = client.fetch(Method::POST, &path, &[], body).await?;
+            let join_url = invite.join_url.as_deref().unwrap_or(&client.base);
+            client.print(&reply, |r: crate::remote::InviteReply| {
+                crate::remote::invite_summary(&r, join_url)
+            })?;
+        }
+        WorkerCommand::Tasks { id, limit } => {
+            let limit = limit.to_string();
+            let path = format!("/workers/{id}/tasks");
+            let reply = client
+                .fetch(Method::GET, &path, &[("limit", limit.as_str())], None)
+                .await?;
+            client.print(&reply, |h: magent_core::WorkerHistory| {
+                crate::remote::history_table(&h)
+            })?;
+        }
         WorkerCommand::Register(register) => worker_register(&client, register).await?,
         WorkerCommand::List => {
             let workers = client.fetch(Method::GET, "/workers", &[], None).await?;
