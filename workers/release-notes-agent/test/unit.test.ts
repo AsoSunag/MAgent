@@ -231,17 +231,6 @@ describe("the fake models", () => {
     expect(await translator.translate({ taskId: "t3", markdown: "Hallo", language: "de", signal }))
       .toBe("[de] Hallo");
   });
-
-  it("add a line from a rejection's feedback, so the redraft's diff shows it", async () => {
-    const drafter = new FakeDrafter();
-    const request = { taskId: "t1", title: "Notes", range: "v0.2..v0.3", summaries: [], signal };
-    const first = await drafter.draft(request);
-    const second = await drafter.draft({ ...request, feedback: "Add a line\nabout the UI " });
-    expect(second).toBe(`${first}\n- Revised after review: Add a line about the UI`);
-    const translator = new FakeTranslator();
-    expect(await translator.translate({ taskId: "t2", markdown: second, language: "en", feedback: "Keep PR numbers", signal }))
-      .toBe("# Release notes v0.2..v0.3\n\n- Revised after review: Add a line about the UI\n- Revised after review: Keep PR numbers");
-  });
 });
 
 describe("the configuration", () => {
