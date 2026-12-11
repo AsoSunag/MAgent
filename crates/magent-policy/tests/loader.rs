@@ -25,6 +25,7 @@ fn repo_policies_load() {
         set.task_types().collect::<Vec<_>>(),
         [
             "chore",
+            "classify-task",
             "release-notes.draft",
             "release-notes.run",
             "sign-off",

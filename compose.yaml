@@ -8,6 +8,9 @@
 #   docker compose --profile remote up -d  # also Caddy, for workers on other
 #                                       # machines over HTTPS: see
 #                                       # docs/remote-workers.md
+#   docker compose --profile otel up -d # also Jaeger, and the board's traces
+#                                       # in it at http://127.0.0.1:16686:
+#                                       # see docs/tracing.md
 #   docker compose down -v            # stop, and delete the board's data
 #
 # The images are pulled from GHCR (published by a version tag); without
@@ -42,6 +45,16 @@ services:
       # Only Caddy, at its fixed address on the edge network, may name the
       # client in X-Forwarded-For (for the rate limits on joins and tokens).
       BOARD_TRUSTED_PROXIES: 172.31.77.2
+      # Under --profile otel, Jaeger runs as `jaeger` and the image's
+      # entrypoint exports the board's traces to it; without the profile
+      # the name does not resolve and tracing stays off (design decision 14).
+      # An OTEL_EXPORTER_OTLP_ENDPOINT set here instead wins.
+      MAGENT_OTEL_COLLECTOR: jaeger
+    depends_on:
+      # Started first when the profile is on; ignored when it is off.
+      jaeger:
+        condition: service_started
+        required: false
     networks:
       - default
       - edge
@@ -154,6 +167,23 @@ services:
     networks:
       edge:
         ipv4_address: 172.31.77.2
+    restart: unless-stopped
+
+  # Traces (week 6, design decision 14). Only `--profile otel` starts it:
+  # Jaeger, in memory, with its UI on this machine's loopback at
+  # http://127.0.0.1:16686 and its OTLP HTTP port at 127.0.0.1:4318 for
+  # workers and the MCP server run outside Compose. The board reaches it on
+  # the Compose network. Spans hold ids, types and states, never content.
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    profiles: [otel]
+    environment:
+      # Jaeger listens on localhost by default; the board is another
+      # container on the Compose network.
+      JAEGER_LISTEN_HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4318:4318"
     restart: unless-stopped
 
 networks:

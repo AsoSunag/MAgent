@@ -237,6 +237,9 @@ jobs:
           cache-from: type=gha,scope=quickstart-mcp
           cache-to: type=gha,scope=quickstart-mcp,mode=max
       - run: scripts/quickstart-ci.sh
+      # Week 6, design decision 14: under --profile otel the same run is
+      # one trace in Jaeger.
+      - run: scripts/otel-ci.sh
 
   # T6.2: the publish gate's scans over the full history, on both shells.
   # gitleaks is pinned and its archive checked against the release checksum.

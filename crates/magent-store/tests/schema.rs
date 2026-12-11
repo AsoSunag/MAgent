@@ -59,6 +59,7 @@ async fn migrations_run_on_a_fresh_file() {
             "sessions",
             "tasks",
             "tokens",
+            "trace_contexts",
             "transcripts",
             "upload_tokens",
             "workers"

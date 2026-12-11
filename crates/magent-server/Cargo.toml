@@ -9,6 +9,8 @@ description = "The command handler, the HTTP API, the Clock and the lease sweepe
 [dependencies]
 axum.workspace = true
 getrandom.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
 magent-core.workspace = true
 magent-policy.workspace = true
 magent-store.workspace = true
@@ -25,6 +27,7 @@ ulid.workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 insta.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 sqlx.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }

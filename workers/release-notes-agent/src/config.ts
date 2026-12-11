@@ -1,6 +1,7 @@
 // The worker's configuration. It needs only the board's URL and its own
 // token; the rest has defaults.
 
+import { DEFAULT_CLASSIFY_MODEL, DEFAULT_THRESHOLD } from "./classifier.js";
 import { DEFAULT_SUMMARY_MODEL } from "./claude.js";
 import { DEFAULT_MODEL } from "./claude-drafter.js";
 import { fakeModelsOn } from "./fakes.js";
@@ -20,6 +21,8 @@ export interface Config {
   repo: string;
   pollMs: number;
   once: boolean;
+  /** The classifier's threshold: below it, a step stays a chore. */
+  threshold: number;
 }
 
 export const USAGE = `Usage: release-notes-agent [--role ROLE] [--once] [--poll-ms N] [--repo DIR]
@@ -31,6 +34,8 @@ Stop it with Ctrl-C: a task in hand is released. Roles:
   planner     release-notes.run: lists the merged PRs and returns the plan (no model)
   summariser  summarise-pr: one PR's summary, with Claude
   translator  translate: the draft in one language, with Claude
+  classifier  classify-task: the type a plan step should be, with Claude; a chore
+              when it is unsure
 
 Run each role as its own registered worker, with its own token.
 
@@ -44,11 +49,14 @@ Environment:
   RELEASE_NOTES_MODEL  the drafter's model (default ${DEFAULT_MODEL})
   SUMMARY_MODEL        the summariser's model (default ${DEFAULT_SUMMARY_MODEL})
   TRANSLATION_MODEL    the translator's model (default: the drafter's)
+  CLASSIFY_MODEL       the classifier's model (default ${DEFAULT_CLASSIFY_MODEL})
+  MAGENT_CLASSIFY_THRESHOLD  below this confidence, from 0 to 1, a step stays a
+                       chore (default ${DEFAULT_THRESHOLD})
   RELEASE_NOTES_REPO   the git repository to read (default: the current directory)
   MAGENT_FAKE_MODELS   1: answer with fakes instead of Claude, as version <version>+fake
 
 Options:
-  --role ROLE   drafter, planner, summariser or translator (default drafter)
+  --role ROLE   drafter, planner, summariser, translator or classifier (default drafter)
   --once        work one task (or find none) and exit
   --insecure    same as BOARD_INSECURE=1
   --poll-ms N   wait N ms between claims when nothing is queued (default 5000)
@@ -84,6 +92,7 @@ export function loadConfig(
     pollMs: 5000,
     once: false,
     fakeModels: fakeModelsOn(env),
+    threshold: thresholdFrom(env),
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -140,5 +149,18 @@ function modelFor(role: RoleName, env: Record<string, string | undefined>): stri
       return env.SUMMARY_MODEL?.trim() || DEFAULT_SUMMARY_MODEL;
     case "translator":
       return env.TRANSLATION_MODEL?.trim() || drafter;
+    case "classifier":
+      return env.CLASSIFY_MODEL?.trim() || DEFAULT_CLASSIFY_MODEL;
   }
+}
+
+/** MAGENT_CLASSIFY_THRESHOLD, a number from 0 to 1. */
+function thresholdFrom(env: Record<string, string | undefined>): number {
+  const raw = env.MAGENT_CLASSIFY_THRESHOLD?.trim();
+  if (!raw) return DEFAULT_THRESHOLD;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > 1) {
+    throw new ConfigError("MAGENT_CLASSIFY_THRESHOLD must be a number from 0 to 1");
+  }
+  return n;
 }

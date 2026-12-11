@@ -63,6 +63,7 @@ mod replay;
 mod rows;
 mod sessions;
 mod store;
+mod traces;
 mod transcripts;
 mod workers;
 

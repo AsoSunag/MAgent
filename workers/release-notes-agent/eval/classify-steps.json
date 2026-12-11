@@ -1,0 +1,33 @@
+{
+  "about": "Twenty plan steps from the MAgent week 1 to 6 plans, each labelled by hand with the task type it should become. classify-task is scored against them: npm run eval:classify. Most plan steps are chores; the others are the release-notes pipeline's own types, and two steps (the clip and the posts) mention a release without being one of its types.",
+  "candidates": [
+    { "type": "chore", "description": "a job a person does: code, docs, tests, a fix, a review, a post or a recording" },
+    { "type": "release-notes.run", "description": "start the release-notes pipeline for a version range; it plans the summaries, the draft, the translations and the sign-off" },
+    { "type": "summarise-pr", "description": "a short summary of one merged pull request, for the release notes" },
+    { "type": "release-notes.draft", "description": "the release notes of a version range, written from its merged pull requests" },
+    { "type": "translate", "description": "release notes translated into another language" },
+    { "type": "sign-off", "description": "a person decides whether a release ships or is held" }
+  ],
+  "steps": [
+    { "week": 1, "title": "Workspace, domain types and the task state machine", "label": "chore" },
+    { "week": 1, "title": "SQLite event store, projection and replay", "label": "chore" },
+    { "week": 1, "title": "Claims, leases and the lease sweeper", "label": "chore" },
+    { "week": 2, "title": "Worker registry with scoped tokens and actor binding", "label": "chore" },
+    { "week": 2, "title": "Approval gate: a person other than the submitter approves a result", "label": "chore" },
+    { "week": 2, "title": "Draft the v0.2.0 release notes from the merged PRs", "label": "release-notes.draft" },
+    { "week": 3, "title": "Summarise PR #17 for the notes", "description": "Retries, dep results, the L3 and L4 ladder, transcript retention.", "label": "summarise-pr" },
+    { "week": 3, "title": "Translate the French release notes into English", "label": "translate" },
+    { "week": 3, "title": "Run the release-notes pipeline for v0.2.0..v0.3.0", "label": "release-notes.run" },
+    { "week": 3, "title": "GitHub intake poller and its mapping of issues to tasks", "label": "chore" },
+    { "week": 4, "title": "Docker Compose Quickstart", "description": "A board and the release-notes demo with one command, on PowerShell and sh.", "label": "chore" },
+    { "week": 4, "title": "Write the v1.0.0 release notes", "label": "release-notes.draft" },
+    { "week": 4, "title": "Decide whether v1.0.0 ships or is held after the publish gate", "label": "sign-off" },
+    { "week": 5, "title": "MCP server with the board's read tools", "label": "chore" },
+    { "week": 5, "title": "Record the clip for the v1.1.0 release notes", "label": "chore" },
+    { "week": 5, "title": "Summarise PR #47, the Claude Code plugin", "label": "summarise-pr" },
+    { "week": 6, "title": "Write design decisions 13 to 17", "label": "chore" },
+    { "week": 6, "title": "Blog and LinkedIn posts about v1.2.0", "label": "chore" },
+    { "week": 6, "title": "Translate the v1.2.0 notes into French", "label": "translate" },
+    { "week": 6, "title": "Sign off v1.2.0 before the tag is pushed", "label": "sign-off" }
+  ]
+}

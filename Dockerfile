@@ -50,13 +50,16 @@ LABEL org.opencontainers.image.source="https://github.com/AsoSunag/MAgent" \
 RUN useradd --uid 1000 --user-group --home-dir /var/lib/magent --create-home --shell /usr/sbin/nologin magent
 COPY --from=rust-build /usr/local/bin/board /usr/local/bin/board
 COPY policies /etc/magent/policies
+COPY --chmod=755 docker/board-entrypoint.sh /usr/local/bin/board-entrypoint.sh
 USER magent
 WORKDIR /var/lib/magent
 VOLUME /var/lib/magent
 EXPOSE 7700
 HEALTHCHECK --interval=2s --timeout=5s --start-period=30s --retries=3 \
     CMD ["board", "health"]
-ENTRYPOINT ["board"]
+# `board` with these arguments; it also points the board at Compose's
+# Jaeger under `--profile otel` (docker/board-entrypoint.sh).
+ENTRYPOINT ["/usr/local/bin/board-entrypoint.sh"]
 CMD ["serve", "--addr", "0.0.0.0:7700", "--db", "/var/lib/magent/board.sqlite", \
      "--policies", "/etc/magent/policies", "--admin-token-file", "/var/lib/magent/admin.token"]
 

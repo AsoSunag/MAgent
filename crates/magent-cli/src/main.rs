@@ -15,6 +15,7 @@ mod claim;
 mod client;
 mod metrics;
 mod net;
+mod otel;
 mod output;
 mod policy;
 mod redact;
