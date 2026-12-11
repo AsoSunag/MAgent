@@ -59,7 +59,7 @@ The board serves a web UI at <http://127.0.0.1:7700/ui>, on this machine's loopb
 docker compose exec board sh -c 'board worker register --token $(cat /var/lib/magent/admin.token) --id me --kind human --owner me --can chore'
 ```
 
-Then run the demo without answering in the terminal (`s` skips a review for now) and approve or reject on the task's page. [web-ui.md](web-ui.md) covers the views, admin people (`MAGENT_ADMINS` in `.env`) and task types. With `docker compose --profile otel up -d`, each task page also links to its run's trace in Jaeger ([tracing.md](tracing.md)).
+Use an id other than `gautier`, the person the demo signs off as: the demo rotates that worker's token at every start, which would sign you out. Then run the demo without answering in the terminal (`s` skips a review for now) and approve or reject on the task's page. [web-ui.md](web-ui.md) covers the views, admin people (`MAGENT_ADMINS` in `.env`) and task types. With `docker compose --profile otel up -d`, each task page also links to its run's trace in Jaeger ([tracing.md](tracing.md)).
 
 ## Workers on other machines
 

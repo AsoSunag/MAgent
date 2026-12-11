@@ -37,6 +37,8 @@ CI runs these steps from a clean checkout on every push and fails past 5 minutes
 
 The board also serves a web UI at <http://127.0.0.1:7700/ui>: the inbox, approvals with a diff of what changed, the runs, the autonomy ladder and the workers. Sign in with a person's worker token; [docs/web-ui.md](docs/web-ui.md) shows how to get one.
 
+![The web UI: a person rejects a release-notes draft with feedback, approves the resubmission from its diff, follows the run to done and opens its trace in Jaeger](docs/web-ui.gif)
+
 To have Claude Code work the board as your copilot, install the `magent` plugin from this repository and follow [Use MAgent from Claude](docs/claude-quickstart.md): from a clean clone to a chore Claude did and a person approves.
 
 ## Demo walkthrough
