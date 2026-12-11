@@ -150,7 +150,7 @@ describe("create_plan", () => {
     expect(first.isError).toBe(false);
     expect(asked[0]).toContain("Ship v1.2.0");
     expect(asked[0]).toContain("notes: Draft the release notes for v1.2.0 [suggested: release-notes.draft, 92%]");
-    expect(asked[0]).toContain("post: Write the LinkedIn post [suggested: chore");
+    expect(asked[0]).toContain("post: Write the LinkedIn post [suggested: chore, 81%]");
     expect(asked[0]).toContain("(after notes)");
     expect(first.json).toMatchObject({ created: true, state: "queued" });
     const run = first.json.run as string;

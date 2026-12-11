@@ -369,7 +369,7 @@ function formMessage(
     const hint =
       found === undefined
         ? ""
-        : found.type === FALLBACK_TYPE
+        : found.type === FALLBACK_TYPE && found.suggested !== FALLBACK_TYPE
           ? ` [suggested: chore; ${found.suggested} at ${pct(found.confidence)} was under the threshold]`
           : ` [suggested: ${found.type}, ${pct(found.confidence)}]`;
     const after = s.deps === undefined ? "" : ` (after ${s.deps.join(", ")})`;

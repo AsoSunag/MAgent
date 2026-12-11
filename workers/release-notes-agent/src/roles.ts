@@ -66,7 +66,8 @@ export function planRole(version: string = VERSION): Role {
     taskType: PLAN_TYPE,
     version,
     perform({ task }) {
-      return Promise.resolve(planSteps(PlanInputs.parse(task.inputs)));
+      // Parsed inside the promise, so bad inputs fail the work, not the call.
+      return Promise.resolve().then(() => planSteps(PlanInputs.parse(task.inputs)));
     },
   };
 }

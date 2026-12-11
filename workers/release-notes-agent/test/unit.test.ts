@@ -9,7 +9,8 @@ import { ConfigError, loadConfig } from "../src/config.js";
 import { FAKE_VERSION, FakeDrafter, FakeTranslator, fakeModelsOn } from "../src/fakes.js";
 import { roleFor } from "../src/role-for.js";
 import { MAX_CHILDREN, planFor, RunInputs } from "../src/planner.js";
-import { ROLE_NAMES, summariesOf } from "../src/roles.js";
+import { planSteps } from "../src/plan.js";
+import { planRole, ROLE_NAMES, summariesOf } from "../src/roles.js";
 import { summaryPrompt } from "../src/summariser.js";
 import { translatePrompt } from "../src/translator.js";
 import { VERSION } from "../src/version.js";
@@ -349,5 +350,45 @@ describe("the package", () => {
       "@opentelemetry/sdk-trace",
       "zod",
     ]);
+  });
+});
+
+describe("the plan role", () => {
+  it("returns the confirmed steps as plan.step children, with their deps and suggestions", async () => {
+    const inputs = {
+      goal: "Ship v1.2.0",
+      source: "https://claude.ai/artifact/example",
+      steps: [
+        { step: "notes", title: "Draft the notes", suggested_type: "release-notes.draft", confidence: 0.9, classify_task: "01C" },
+        { step: "post", title: "Write the post", description: "Short", deps: ["notes"] },
+      ],
+    };
+    const role = planRole("1.0.0");
+    expect(role.taskType).toBe("plan");
+    const task = { inputs } as unknown as Parameters<typeof role.perform>[0]["task"];
+    const plan = await role.perform({ task, depResults: [], signal: new AbortController().signal });
+    expect(plan).toEqual({
+      children: [
+        {
+          step: "notes",
+          type: "plan.step",
+          title: "Draft the notes",
+          inputs: { goal: "Ship v1.2.0", suggested_type: "release-notes.draft", confidence: 0.9, classify_task: "01C" },
+        },
+        {
+          step: "post",
+          type: "plan.step",
+          title: "Write the post",
+          inputs: { goal: "Ship v1.2.0", description: "Short" },
+          deps: ["notes"],
+        },
+      ],
+    });
+    expect(planSteps({ goal: "g", steps: [{ step: "a", title: "A", deps: [] }] }).children[0]).not.toHaveProperty("deps");
+  });
+
+  it("refuses inputs that are not a plan", async () => {
+    const task = { inputs: { goal: "g", steps: [] } } as unknown as Parameters<ReturnType<typeof planRole>["perform"]>[0]["task"];
+    await expect(planRole().perform({ task, depResults: [], signal: new AbortController().signal })).rejects.toThrow();
   });
 });
