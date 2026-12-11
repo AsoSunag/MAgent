@@ -141,3 +141,13 @@ export type SummaryResult = z.infer<typeof SummaryResult>;
 
 /** The inputs of a `translate` task. */
 export const TranslateInputs = z.object({ language: z.string().regex(/^[a-z]{2}$/) });
+
+/** A classify-task's inputs (policies/classify-task.yaml). */
+export const ClassifyInputs = z.object({
+  title: z.string().min(1),
+  description: z.string().optional(),
+  candidates: z
+    .array(z.object({ type: z.string().min(1), description: z.string().optional() }))
+    .min(1),
+});
+export type ClassifyInputs = z.infer<typeof ClassifyInputs>;

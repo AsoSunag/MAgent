@@ -1,0 +1,38 @@
+# Which task type a plan step should be (week 6, design decision 16): a
+# model suggests one, with a confidence, and a step below the threshold
+# stays a chore. L2: a person approves each suggestion, never the worker
+# that made it, and the type's approval rate on the ladder is the evidence
+# for trusting it more. The worker is release-notes-agent --role classifier.
+type: classify-task
+autonomy: L2
+create:
+  kinds: [human, pipeline]   # a person, or a plan run asking about its steps
+claim:
+  kinds: [agent]
+approve:
+  kinds: [human]
+lease_seconds: 120
+input_schema:
+  type: object
+  required: [title, candidates]
+  properties:
+    title: { type: string, minLength: 1 }       # the step; untrusted text
+    description: { type: string }
+    candidates:                                  # the types the step may become
+      type: array
+      minItems: 1
+      items:
+        type: object
+        required: [type]
+        properties:
+          type: { type: string, minLength: 1 }
+          description: { type: string }
+output_schema:
+  type: object
+  required: [type, suggested, confidence, threshold]
+  properties:
+    type: { type: string, minLength: 1 }         # what the step becomes: the suggestion, or chore
+    suggested: { type: string, minLength: 1 }    # what the model suggested
+    confidence: { type: number, minimum: 0, maximum: 1 }
+    threshold: { type: number, minimum: 0, maximum: 1 }
+    reason: { type: string }

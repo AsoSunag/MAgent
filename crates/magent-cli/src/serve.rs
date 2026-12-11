@@ -39,11 +39,24 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
             .filter(|a| !a.is_empty())
             .collect(),
     };
-    let app = App::open(&config, Arc::new(SystemClock))
+    let mut app = App::open(&config, Arc::new(SystemClock))
         .await
         .context("could not start the board")?
         .with_trusted_proxies(args.trusted_proxies.clone())
         .with_tls_root(args.tls_root.clone());
+    // Traces only when OTEL_EXPORTER_OTLP_ENDPOINT is set (week 6, design
+    // decision 14); otherwise no span is ever recorded.
+    let otel = match crate::otel::start().await? {
+        Some((otel, tracer)) => {
+            app = app.with_tracer(tracer);
+            eprintln!(
+                "board: exporting traces over OTLP to the endpoint in {}",
+                crate::otel::ENDPOINT_VAR
+            );
+            Some(otel)
+        }
+        None => None,
+    };
     // The types seeded into the log, and the files that differ from it: the
     // log is the policy, so a changed file needs saying (week 6, DD 16).
     for note in app.startup_notes() {
@@ -105,6 +118,9 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
         })
         .await;
     sweeper.abort();
+    if let Some(otel) = otel {
+        otel.shutdown().await;
+    }
     app.store().close().await;
     served.context("server error")?;
     eprintln!("board: stopped");

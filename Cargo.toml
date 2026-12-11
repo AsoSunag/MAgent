@@ -36,6 +36,14 @@ sha2 = "0.11"
 tokio = { version = "1.54", features = ["rt", "macros", "sync"] }
 # HTTP/1 JSON API only: no WebSockets, forms or multipart.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+# OpenTelemetry traces from the board (week 6, design decision 14): the API
+# and the SDK in the server, the OTLP exporter (HTTP and protobuf, through
+# the reqwest blocking client the SDK's batch thread calls) in `board serve`
+# only, and only when OTEL_EXPORTER_OTLP_ENDPOINT is set. Traces only: no
+# metrics or logs over OTLP.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 anyhow = "1.0"

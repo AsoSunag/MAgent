@@ -9,7 +9,7 @@ import { ConfigError, loadConfig } from "../src/config.js";
 import { FAKE_VERSION, FakeDrafter, FakeTranslator, fakeModelsOn } from "../src/fakes.js";
 import { roleFor } from "../src/role-for.js";
 import { MAX_CHILDREN, planFor, RunInputs } from "../src/planner.js";
-import { summariesOf } from "../src/roles.js";
+import { ROLE_NAMES, summariesOf } from "../src/roles.js";
 import { summaryPrompt } from "../src/summariser.js";
 import { translatePrompt } from "../src/translator.js";
 import { VERSION } from "../src/version.js";
@@ -245,6 +245,7 @@ describe("the configuration", () => {
       pollMs: 5000,
       once: false,
       fakeModels: false,
+      threshold: 0.7,
     });
     expect(DEFAULT_MODEL).toBe("claude-opus-5-5");
   });
@@ -278,14 +279,14 @@ describe("the configuration", () => {
     }
     const fake = { ...env, MAGENT_FAKE_MODELS: "1" };
     expect(FAKE_VERSION).toBe(`${VERSION}+fake`);
-    for (const role of ["planner", "summariser", "drafter", "translator"]) {
+    for (const role of ROLE_NAMES) {
       const config = loadConfig(fake, ["--role", role], "/repo");
       expect(config.fakeModels).toBe(true);
       expect(config).not.toHaveProperty("model");
       expect(roleFor(config).version).toBe(FAKE_VERSION);
     }
     // Without it, no role reports a fake version.
-    for (const role of ["planner", "summariser", "drafter", "translator"]) {
+    for (const role of ROLE_NAMES) {
       expect(roleFor(loadConfig(env, ["--role", role], "/repo")).version).not.toContain("+fake");
     }
   });

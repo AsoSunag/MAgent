@@ -15,6 +15,7 @@
 //! | `POST /tasks/{id}/approve`   | accept a result awaiting approval; done   |
 //! | `POST /tasks/{id}/reject`    | send it back to the queue with `feedback` |
 //! | `GET /tasks/{id}/events`     | the task's events, refusals included      |
+//! | `GET /tasks/{id}/trace`      | the task's run and its trace id, once tracing has one |
 //! | `GET /inbox`                 | what the token may `claim` and `review`, newest first |
 //! | `POST /tasks/claim`          | claim the next queued task of a type; 201, or 204 if none |
 //! | `POST /tasks/{id}/claim`     | claim one task; 201                       |
@@ -54,6 +55,10 @@
 //!
 //! A claim of a task with deps also answers with `dep_results`: each dep's
 //! step name (for a pipeline child) and its applied result (week 3, T2.2).
+//!
+//! When tracing is on (design decision 14, [`crate::trace`]), a claim also
+//! answers with `trace`: the run's `trace_id` and the claim's
+//! `traceparent`. A create or a submit may send a `traceparent` header.
 //!
 //! A claim and a heartbeat also answer with the live `lease` (id, worker,
 //! expiry), so a worker knows its lease id and when to heartbeat next. Both
@@ -114,6 +119,7 @@ use magent_core::{
 };
 use magent_policy::{IntakeRule, Policy, check_type_name};
 use magent_store::{StoreError, StoredTranscript};
+use opentelemetry::trace::SpanContext;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -123,9 +129,10 @@ use ulid::Ulid;
 use crate::app::{App, DepResult, HandleError, Outcome, Principal, Refusal};
 use crate::inbox::Inbox;
 use crate::join::{InviteRefusal, JOIN_CODE_PREFIX, JoinRefusal};
-use crate::limits::{client_address, counts_failures};
+use crate::limits::{client_address, counts_failures, from_trusted_proxy};
 use crate::presence::Seen;
 use crate::sessions::{CSRF_HEADER, SESSION_COOKIE, SESSION_HOURS, SignInRefusal};
+use crate::trace::{ClaimTrace, TRACEPARENT, parse_traceparent};
 use crate::transcripts::{MAX_TRANSCRIPT_BYTES, UploadRefusal, UploadToken};
 
 #[derive(Clone)]
@@ -141,6 +148,7 @@ pub fn router(app: App) -> Router {
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(show_task).patch(update_task))
         .route("/tasks/{id}/events", get(task_events))
+        .route("/tasks/{id}/trace", get(task_trace))
         .route("/tasks/{id}/cancel", post(cancel_task))
         .route("/tasks/{id}/comments", post(comment_task))
         .route("/tasks/{id}/approve", post(approve_task))
@@ -257,13 +265,15 @@ impl FromRequestParts<ApiState> for Caller {
         };
         match principal {
             Some(principal) => {
-                let address = client_address(parts, &state.app.limits().trusted_proxies);
-                state.app.presence().note(
-                    &principal.actor,
-                    state.app.now(),
-                    address,
-                    behind_tls(&parts.headers),
-                );
+                let trusted = &state.app.limits().trusted_proxies;
+                let address = client_address(parts, trusted);
+                // Any client can send `X-Forwarded-Proto`; the Workers tab
+                // shows `tls` as a fact, so only a trusted proxy's counts.
+                let tls = behind_tls(&parts.headers) && from_trusted_proxy(parts, trusted);
+                state
+                    .app
+                    .presence()
+                    .note(&principal.actor, state.app.now(), address, tls);
                 Ok(Caller(principal))
             }
             None => Err(ApiError::new(
@@ -567,6 +577,11 @@ struct CommandBody {
     /// the cancels of a cancelled run's open children, `task_unblocked`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cascade: Vec<Event>,
+    /// After a claim, when tracing is on: the run's `trace_id` and the
+    /// claim's `traceparent`, so the worker's spans join the run's trace
+    /// (design decision 14).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace: Option<ClaimTrace>,
 }
 
 /// What an accepted registry command returns.
@@ -797,8 +812,23 @@ async fn run(
     command: Command,
     success: StatusCode,
 ) -> Result<Response, ApiError> {
+    run_with(state, principal, command, success, None).await
+}
+
+/// [`run`] for a request that may carry its own W3C trace context.
+async fn run_with(
+    state: &ApiState,
+    principal: Principal,
+    command: Command,
+    success: StatusCode,
+    incoming: Option<SpanContext>,
+) -> Result<Response, ApiError> {
     let kind = principal.actor.kind();
-    match state.app.handle_as(principal, command.clone()).await? {
+    let (outcome, trace) = state
+        .app
+        .handle_traced(principal, command.clone(), incoming)
+        .await?;
+    match outcome {
         Outcome::Accepted {
             events,
             task,
@@ -832,6 +862,7 @@ async fn run(
                 upload,
                 dep_results,
                 cascade,
+                trace,
             };
             Ok((success, Json(body)).into_response())
         }
@@ -844,6 +875,7 @@ async fn run(
                 upload: None,
                 dep_results: Vec::new(),
                 cascade: Vec::new(),
+                trace: None,
             }),
         )
             .into_response()),
@@ -887,10 +919,27 @@ fn live_lease_of(command: &Command, events: &[Event]) -> Option<LeaseId> {
 async fn create_task(
     State(state): State<ApiState>,
     Caller(principal): Caller,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let new: NewTask = parse(&body)?;
-    run(&state, principal, Command::Create(new), StatusCode::CREATED).await
+    let command = Command::Create(new);
+    run_with(
+        &state,
+        principal,
+        command,
+        StatusCode::CREATED,
+        incoming_trace(&headers),
+    )
+    .await
+}
+
+/// The caller's own trace context, from a valid `traceparent` header.
+fn incoming_trace(headers: &HeaderMap) -> Option<SpanContext> {
+    headers
+        .get(TRACEPARENT)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_traceparent)
 }
 
 async fn update_task(
@@ -1021,6 +1070,27 @@ async fn show_task(
     }
 }
 
+/// `GET /tasks/{id}/trace`: the run the task belongs to and its trace id,
+/// `null` while tracing is off or before the run's first traced command.
+#[derive(Serialize)]
+struct TraceBody {
+    run: TaskId,
+    trace_id: Option<String>,
+}
+
+async fn task_trace(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+    Path(id): Path<String>,
+) -> Result<Json<TraceBody>, ApiError> {
+    let id = task_id(&id)?;
+    let Some(task) = state.app.store().task(id).await? else {
+        return Err(ApiError::not_found(id));
+    };
+    let (run, trace_id) = state.app.run_trace(&task).await?;
+    Ok(Json(TraceBody { run, trace_id }))
+}
+
 async fn task_events(
     State(state): State<ApiState>,
     Caller(_): Caller,
@@ -1100,6 +1170,7 @@ async fn submit(
     State(state): State<ApiState>,
     Caller(principal): Caller,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let lease = lease_id(&id)?;
@@ -1107,7 +1178,7 @@ async fn submit(
         result,
         transcripts,
     } = parse(&body)?;
-    run(
+    run_with(
         &state,
         principal,
         Command::Submit {
@@ -1116,6 +1187,7 @@ async fn submit(
             transcripts,
         },
         StatusCode::OK,
+        incoming_trace(&headers),
     )
     .await
 }
@@ -1731,13 +1803,16 @@ async fn rotate_token(
     // From the web UI, a new token is never shown (design decision 17):
     // the old one stops working now, the new one is dropped unseen, and
     // the answer is a join code that the worker's machine trades for a
-    // token of its own, as for an invite.
-    let rotated = match state.app.handle_as(principal.clone(), command).await? {
+    // token of its own, as for an invite. The code is issued first: if the
+    // invite is refused (an unknown or disabled worker) or fails, nothing
+    // was revoked, so the worker is never left with neither a token nor a
+    // code. A rotate does not touch the waiting code.
+    let mut response = invite_answer(&state, principal.clone(), &id, None).await?;
+    let rotated = match state.app.handle_as(principal, command).await? {
         Outcome::WorkerAccepted { events, .. } => events,
         Outcome::Refused { refusal, event } => return Err(ApiError::refused(&refusal, &event)),
         other => unreachable!("a rotate answers {other:?}"),
     };
-    let mut response = invite_answer(&state, principal, &id, None).await?;
     response.events.splice(0..0, rotated);
     Ok((StatusCode::OK, [no_store()], Json(response)).into_response())
 }

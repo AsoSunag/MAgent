@@ -16,7 +16,8 @@
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "eval:classify": "npm run build && node dist/eval-classify.js"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.337",

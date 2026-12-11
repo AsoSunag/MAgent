@@ -1,6 +1,6 @@
 # release-notes-agent
 
-MAgent's reference worker, in TypeScript. By default it claims `release-notes.draft` tasks from the board, drafts the notes for the task's git range with the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk), and submits them for a person to approve or reject. With `--role` it works the other steps of the release-notes pipeline (week 3, D11): the planner, the PR summariser and the translator. It talks to the board over HTTP only: no database, no shared files.
+MAgent's reference worker, in TypeScript. By default it claims `release-notes.draft` tasks from the board, drafts the notes for the task's git range with the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk), and submits them for a person to approve or reject. With `--role` it works the other steps of the release-notes pipeline (week 3, D11): the planner, the PR summariser and the translator; and since week 6 it suggests a type for a plan step (`classify-task`). It talks to the board over HTTP only: no database, no shared files.
 
 ## The demo roles
 
@@ -12,6 +12,7 @@ A `release-notes.run` is a pipeline: the board turns its result, a plan, into ch
 | `summariser` | `summarise-pr` | L4 | Reads the PR's merge message, commit subjects and diffstat from git itself, and asks the model, which has no tools, for one or two sentences. Returns `{summary, pr, title}` | `SUMMARY_MODEL`, default `claude-haiku-5-5` | package version `+` model `.` prompt hash |
 | `drafter` (default) | `release-notes.draft` | L2 | In a run, builds the notes from the summaries the claim's `dep_results` carry, in the task's `language` (French in the demo). On its own, with no deps, reads the range's history itself as in week 2. Same read-only tools either way | `RELEASE_NOTES_MODEL`, default `claude-opus-5-5` | same form |
 | `translator` | `translate` | L3 | Translates the draft from its dep's result into the task's `language`; the model has no tools. Most results apply on submit; the type's first result, then one in every `review.sample_every`, waits for a person | `TRANSLATION_MODEL`, default the drafter's | same form |
+| `classifier` | `classify-task` | L2 | Asks the model, which has no tools, which of the task's `candidates` a plan step (`title`, `description`) is, with a confidence from 0 to 1. Returns `{type, suggested, confidence, threshold, reason}`: `type` is the suggestion, or `chore` when the confidence is below the threshold or the suggestion names no candidate. Not part of a release-notes run: `create_plan` uses it from day 7 | `CLASSIFY_MODEL`, default `claude-haiku-5-5` | same form |
 
 The `sign-off` (L0) is a person's: they claim it with their `human` worker record and submit `{"decision": "ship"}`; since nobody approves their own result, the admin token approves it (an admin may approve their own work).
 
@@ -37,6 +38,18 @@ BOARD_TOKEN=<gautier's token> board task create --type release-notes.run \
   --title "Release notes for v0.2" --input range=v0.1..v0.2 --input-json 'languages=["en"]'
 ```
 
+## Scoring classify-task
+
+`eval/classify-steps.json` holds 20 steps from the MAgent week 1 to 6 plans, each labelled by hand with the type it should become: 11 chores, and 9 steps of the release-notes pipeline's types, with two chores that name a release to catch a classifier that matches on words. Score the classifier against them, after the threshold's fallback:
+
+```sh
+npm run eval:classify                          # with Claude; prints a table and "N of 20 right"
+MAGENT_FAKE_MODELS=1 npm run eval:classify     # the keyword fakes: no model, no cost
+npm run eval:classify -- --min-accuracy 0.8    # exits 1 below 80%
+```
+
+`CLASSIFY_MODEL` and `MAGENT_CLASSIFY_THRESHOLD` work as for the worker. The report counts the steps that fell back to `chore` and, apart, those put in a wrong type other than `chore`: the costly mistake, since a chore waits for a person anyway.
+
 ## Running it
 
 Node 22 or later. From this folder:
@@ -59,10 +72,12 @@ node dist/main.js --repo /path/to/repo      # or run it from the repo, or set RE
 |---|---|---|
 | `BOARD_URL` | required | the board's base URL |
 | `BOARD_TOKEN` | required | this worker's token |
-| `--role` | `drafter` | `planner`, `summariser`, `drafter` or `translator` |
+| `--role` | `drafter` | `planner`, `summariser`, `drafter`, `translator` or `classifier` |
 | `RELEASE_NOTES_MODEL` | `claude-opus-5-5` | the Claude model that drafts |
 | `SUMMARY_MODEL` | `claude-haiku-5-5` | the summariser's model |
 | `TRANSLATION_MODEL` | the drafter's | the translator's model |
+| `CLASSIFY_MODEL` | `claude-haiku-5-5` | the classifier's model |
+| `MAGENT_CLASSIFY_THRESHOLD` | 0.7 | below this confidence, a plan step stays a `chore` |
 | `RELEASE_NOTES_REPO`, `--repo` | the current directory | the git repository to read |
 | `MAGENT_FAKE_MODELS` | off | `1`: every role answers with the fakes in `src/fakes.ts` instead of Claude and reports `<version>+fake`; for CI and a Quickstart with no API key |
 | `--poll-ms` | 5000 | wait between claims when nothing is queued |

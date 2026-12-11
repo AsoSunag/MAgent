@@ -357,6 +357,56 @@ async fn an_admin_persons_session_never_takes_another_persons_worker() {
 }
 
 #[tokio::test]
+async fn a_refused_rotate_from_the_ui_revokes_nothing() {
+    let board = board().await;
+    let (cookie, csrf, _) = board.sign_in(&board.tokens.human).await;
+    let session = || As::Session {
+        cookie: &cookie,
+        csrf: &csrf,
+    };
+    // A worker the registry does not know gets no code, and no rotate.
+    let (status, body) = board
+        .call(
+            Method::POST,
+            "/workers/nobody/rotate-token",
+            session(),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // The code is issued before the token is revoked: when the invite is
+    // refused (here, a disabled worker), no rotate runs at all.
+    let (status, body) = board
+        .call(
+            Method::POST,
+            &format!("/workers/{AGENT}/disable"),
+            session(),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = board
+        .call(
+            Method::POST,
+            &format!("/workers/{AGENT}/rotate-token"),
+            session(),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (_, worker) = board
+        .call(
+            Method::GET,
+            &format!("/workers/{AGENT}"),
+            As::Bearer(&board.admin),
+            None,
+        )
+        .await;
+    let last = worker["events"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["kind"]["type"], "worker_disabled", "{worker}");
+}
+
+#[tokio::test]
 async fn a_rotate_from_the_ui_answers_with_a_join_code_not_a_token() {
     let board = board().await;
     let (cookie, csrf, _) = board.sign_in(&board.tokens.human).await;

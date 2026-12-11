@@ -3,10 +3,12 @@
 // in worker.ts is the same for all of them; only `perform` differs. Each
 // role runs as its own registered worker, with its own token and version.
 
+import { CLASSIFY_TYPE, type Classifier, decide, DEFAULT_THRESHOLD } from "./classifier.js";
 import type { Drafter, PrSummary } from "./drafter.js";
 import { mergedPrs, type MergedPr } from "./git.js";
 import { planFor, RUN_TYPE, RunInputs } from "./planner.js";
 import {
+  ClassifyInputs,
   type DepResult,
   ReleaseNotesInputs,
   ReleaseNotesResult,
@@ -38,7 +40,7 @@ export interface Role {
   perform(job: Job): Promise<unknown>;
 }
 
-export const ROLE_NAMES = ["planner", "summariser", "drafter", "translator"] as const;
+export const ROLE_NAMES = ["planner", "summariser", "drafter", "translator", "classifier"] as const;
 export type RoleName = (typeof ROLE_NAMES)[number];
 
 /** T3.1: plans a release-notes.run from the PRs merged in its range. Code, so L4. */
@@ -125,6 +127,28 @@ export function translatorRole(translator: Translator): Role {
         signal,
       });
       return { markdown: translated };
+    },
+  };
+}
+
+/**
+ * classify-task (L2): the type a plan step should be, or `chore` when the
+ * model is unsure (design decision 16). A person approves each result.
+ */
+export function classifierRole(classifier: Classifier, threshold: number = DEFAULT_THRESHOLD): Role {
+  return {
+    taskType: CLASSIFY_TYPE,
+    version: classifier.version ?? VERSION,
+    async perform({ task, signal }) {
+      const inputs = ClassifyInputs.parse(task.inputs);
+      const suggestion = await classifier.suggest({
+        taskId: task.id,
+        title: inputs.title,
+        ...(inputs.description === undefined ? {} : { description: inputs.description }),
+        candidates: inputs.candidates,
+        signal,
+      });
+      return decide(suggestion, inputs.candidates, threshold);
     },
   };
 }

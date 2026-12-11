@@ -19,6 +19,10 @@ use crate::clock::Clock;
 use crate::limits::{Cidr, Limits};
 use crate::presence::Presence;
 use crate::tokens::{NewToken, hash_token};
+use crate::trace::ClaimTrace;
+use opentelemetry::trace::SpanContext;
+use opentelemetry_sdk::trace::SdkTracer;
+use std::time::SystemTime;
 
 /// How many times [`App::handle`] runs a command that keeps losing races to
 /// other writers on the same task. A lost race is decided again against the
@@ -201,6 +205,9 @@ pub struct App {
     /// When each worker last reached the board, and from where: for the
     /// Workers tab, kept in memory only (week 6, day 5).
     presence: Arc<Presence>,
+    /// The tracer of `board serve`, when `OTEL_EXPORTER_OTLP_ENDPOINT` is
+    /// set (week 6, design decision 14); `None`, tracing is off.
+    pub(crate) tracer: Option<SdkTracer>,
 }
 
 impl std::fmt::Debug for App {
@@ -352,6 +359,7 @@ impl App {
             limits: Arc::new(Limits::default()),
             tls_root: None,
             presence: Arc::new(Presence::default()),
+            tracer: None,
         }
     }
 
@@ -372,6 +380,19 @@ impl App {
     pub fn with_tls_root(mut self, path: Option<PathBuf>) -> App {
         self.tls_root = path.map(Arc::new);
         self
+    }
+
+    /// Record a span for each task command with this tracer (design
+    /// decision 14, [`crate::trace`]). Without one, tracing is off.
+    #[must_use]
+    pub fn with_tracer(mut self, tracer: SdkTracer) -> App {
+        self.tracer = Some(tracer);
+        self
+    }
+
+    /// Whether the board records spans.
+    pub fn tracing(&self) -> bool {
+        self.tracer.is_some()
     }
 
     /// The rate limits and the trusted proxies.
@@ -467,6 +488,35 @@ impl App {
     /// [`App::handle`] for the holder of a token: the scope is checked
     /// first, then the policy and the state machine as for any command.
     pub async fn handle_as(
+        &self,
+        principal: Principal,
+        command: Command,
+    ) -> Result<Outcome, HandleError> {
+        Ok(self.handle_traced(principal, command, None).await?.0)
+    }
+
+    /// [`App::handle_as`], recording the command's span when tracing is on
+    /// ([`crate::trace`]): `incoming` is the caller's own trace context, if
+    /// it sent one. A claim also answers with its trace context.
+    pub(crate) async fn handle_traced(
+        &self,
+        principal: Principal,
+        command: Command,
+        incoming: Option<SpanContext>,
+    ) -> Result<(Outcome, Option<ClaimTrace>), HandleError> {
+        if self.tracer.is_none() {
+            return Ok((self.handle_untraced(principal, command).await?, None));
+        }
+        let start = SystemTime::now();
+        let actor = principal.actor.clone();
+        let outcome = self.handle_untraced(principal, command.clone()).await?;
+        let trace = self
+            .trace_command(&command, &outcome, &actor, start, incoming)
+            .await;
+        Ok((outcome, trace))
+    }
+
+    async fn handle_untraced(
         &self,
         principal: Principal,
         command: Command,

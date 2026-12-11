@@ -18,6 +18,7 @@ mod presence;
 mod sessions;
 mod sweeper;
 mod tokens;
+mod trace;
 mod transcripts;
 mod ui;
 
@@ -41,6 +42,7 @@ pub use sessions::{
 };
 pub use sweeper::{Sweep, spawn_sweeper};
 pub use tokens::{NewToken, TOKEN_PREFIX, hash_token};
+pub use trace::{ClaimTrace, TRACEPARENT, attr, parse_traceparent, traceparent};
 pub use transcripts::{
     MAX_TRANSCRIPT_BYTES, UPLOAD_TOKEN_HOURS, UPLOAD_TOKEN_PREFIX, UploadRefusal, UploadToken,
 };
