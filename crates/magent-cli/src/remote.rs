@@ -148,7 +148,7 @@ pub async fn join(remote: &Remote, args: JoinArgs) -> anyhow::Result<ExitCode> {
                 format!("could not read the certificate authority {}", ca.display())
             })?;
             let got = magent_server::pem_fingerprint(&pem)
-                .ok_or_else(|| anyhow!("{}: not a PEM certificate", ca.display()))?;
+                .ok_or_else(|| anyhow!("{}: not exactly one PEM certificate", ca.display()))?;
             if got != *want {
                 bail!(
                     "the certificate authority {} has the fingerprint\n  {got}\nnot the one you \
@@ -163,7 +163,11 @@ pub async fn join(remote: &Remote, args: JoinArgs) -> anyhow::Result<ExitCode> {
         (None, Some(want)) => {
             let pem = net::fetch_root(&url).await?;
             let got = magent_server::pem_fingerprint(&pem).ok_or_else(|| {
-                anyhow!("the board's certificate authority is not a PEM certificate")
+                anyhow!(
+                    "the board's certificate authority is not exactly one PEM certificate. \
+                     Someone may be in the way: do not join, and check with the admin. The \
+                     code was not used."
+                )
             })?;
             if got != *want {
                 bail!(

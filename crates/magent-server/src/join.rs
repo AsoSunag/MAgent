@@ -16,7 +16,6 @@ use std::path::Path;
 use magent_core::{Command, Event, NewWorker, Worker, WorkerId, WorkerStatus};
 use magent_policy::Scope;
 use rustls_pki_types::CertificateDer;
-use rustls_pki_types::pem::PemObject;
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 
@@ -95,9 +94,23 @@ pub enum JoinRefusal {
     Disabled,
 }
 
-/// The SHA-256 of the first certificate in a PEM file, as lowercase hex.
+/// The SHA-256 of the certificate in a PEM file, as lowercase hex, if the
+/// file holds exactly one certificate and nothing else.
+///
+/// One and only one: a joining worker writes this PEM where its Node
+/// workers read it (`NODE_EXTRA_CA_CERTS`), and Node trusts every
+/// certificate in the file. A fingerprint of only the first one would let
+/// someone on the path append a CA of their own behind the real root.
 pub fn pem_fingerprint(pem: &[u8]) -> Option<String> {
-    let der = CertificateDer::from_pem_slice(pem).ok()?;
+    let mut rest: &[u8] = pem;
+    let mut der = None;
+    while let Some((kind, body)) = rustls_pki_types::pem::from_buf(&mut rest).ok()? {
+        if kind != rustls_pki_types::pem::SectionKind::Certificate || der.is_some() {
+            return None;
+        }
+        der = Some(CertificateDer::from(body));
+    }
+    let der = der?;
     Some(
         Sha256::digest(der.as_ref())
             .iter()
