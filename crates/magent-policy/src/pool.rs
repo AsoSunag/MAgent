@@ -43,7 +43,10 @@ struct PoolFile {
     /// `docker`, `fake`, or an external provider.
     provider: String,
     /// What the provider needs to start one instance, such as an image and
-    /// a command. The board keeps it as it is; the provider reads it.
+    /// a command. The board keeps it as it is; the provider reads it. It is
+    /// in the log for good and any valid token reads it (`GET /pools`), so
+    /// it must never hold a secret: name an environment variable or a file
+    /// the provider reads instead.
     #[serde(default)]
     start: Map<String, Value>,
     worker: WorkerTemplate,
