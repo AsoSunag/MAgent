@@ -4,7 +4,8 @@
 #   board  the `board` binary, with the web UI inside, and the policies;
 #          runs `board serve`
 #   demo   both TypeScript packages built, git, and the `board` binary;
-#          runs scripts/demo.sh against the board service
+#          runs scripts/demo.sh against the board service, or, as Compose's
+#          `agents` service, the plan and classifier workers
 #   mcp    the MCP server (week 5), serving Streamable HTTP on port 7800
 #
 # A version tag publishes them to GHCR (.github/workflows/images.yml), so a
@@ -91,7 +92,7 @@ WORKDIR /magent
 COPY --from=node-build /magent/workers workers
 COPY --from=node-build /magent/connectors connectors
 COPY --from=rust-build /usr/local/bin/board target/release/board
-COPY --chmod=755 scripts/demo.sh docker/demo-entrypoint.sh scripts/
+COPY --chmod=755 scripts/demo.sh docker/demo-entrypoint.sh docker/agents-entrypoint.sh scripts/
 # demo.sh keeps the workers' tokens and logs in .magent/, a volume in Compose.
 # /repo, the drafter's working directory, holds only a .git file that points
 # git at the clone's .git, which Compose mounts at /clone/.git. The git

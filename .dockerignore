@@ -11,6 +11,7 @@
 !web/
 !scripts/demo.sh
 !docker/demo-entrypoint.sh
+!docker/agents-entrypoint.sh
 !docker/board-entrypoint.sh
 **/node_modules
 **/dist

@@ -11,10 +11,10 @@ The commands are the same in Windows PowerShell 5.1 and in sh, except where a st
 ```sh
 git clone https://github.com/AsoSunag/MAgent.git
 cd MAgent
-docker compose --profile mcp up -d --wait   # the board, and the MCP server at http://127.0.0.1:7800/mcp
+docker compose --profile mcp up -d --wait   # the board, the MCP server at http://127.0.0.1:7800/mcp, and the plan and classifier workers
 ```
 
-`up` pulls the v1.2.1 images from GHCR. To run your clone's own code instead, set `MAGENT_TAG` to a tag no release uses, such as `dev`, and add `--build` to the `up` line.
+`up` pulls the v1.2.1 images from GHCR. The `agents` service runs the two workers that `create_plan` needs: `plan-agent` turns a plan you confirmed into its tasks, and `task-classifier` suggests a type for each step. Without an `ANTHROPIC_API_KEY` in `.env` the classifier uses keyword fakes and costs nothing; with one, each suggestion is a Haiku call billed to that key. To run your clone's own code instead, set `MAGENT_TAG` to a tag no release uses, such as `dev`, and add `--build` to the `up` line.
 
 ## 2. Register your copilot
 
