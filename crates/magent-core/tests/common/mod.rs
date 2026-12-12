@@ -14,6 +14,7 @@ use ulid::Ulid;
 pub const T0: OffsetDateTime = datetime!(2026-12-08 09:00 UTC);
 pub const LEASE_SECONDS: i64 = 300;
 pub const POLICY: TypePolicy = TypePolicy {
+    requires: magent_core::Selector::EMPTY,
     lease_seconds: LEASE_SECONDS,
     autonomy: magent_core::Autonomy::L2,
 };
@@ -45,6 +46,7 @@ pub const WORKER: &str = "release-notes-agent";
 
 pub fn new_task() -> NewTask {
     NewTask {
+        requires: Default::default(),
         task_type: "release-notes.draft".into(),
         title: "Draft release notes for v1.3".into(),
         inputs: json!({ "range": "v1.2..v1.3" }),

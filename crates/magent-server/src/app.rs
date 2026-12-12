@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use magent_core::{
-    ADMIN_ID, Actor, Autonomy, ClaimTarget, Command, Ctx, Event, EventKind, LeaseId, NewTask,
-    PolicyRecord, Rejection, Task, TaskId, TaskState, TokenId, Worker, WorkerId, WorkerKind,
-    child_key, decide, decide_worker, plan_children,
+    ADMIN_ID, Actor, Autonomy, ClaimTarget, Command, Ctx, Event, EventKind, Labels, LeaseId,
+    NewTask, PolicyRecord, Rejection, Task, TaskId, TaskState, TokenId, Worker, WorkerId,
+    WorkerKind, child_key, decide, decide_worker, plan_children,
 };
 use magent_policy::{
     Decision, Denial, LoadError, Policy, PolicySet, Scope, authorize_as, check_scope,
@@ -604,8 +604,15 @@ impl App {
         // The policies as they are now, for the whole command.
         let policies = self.policies();
 
+        // The worker behind the actor, if any: a claim of the next task
+        // looks for one its labels match.
+        let worker = match actor.worker() {
+            Some(id) => self.store.worker(id).await?,
+            None => None,
+        };
+
         // 1. The task the command acts on.
-        let (task_id, task_type, task) = match self.load_task(&command).await? {
+        let (task_id, task_type, task) = match self.load_task(&command, worker.as_ref()).await? {
             Loaded::Create { task_type } => (self.mint_task_id(), task_type, None),
             Loaded::Task(task) => (task.id, task.task_type.clone(), Some(*task)),
             Loaded::Missing { task_id, rejection } => {
@@ -616,8 +623,10 @@ impl App {
             }
             // An empty queue of a type the board does not know is a mistake
             // to report, not a queue to poll forever.
-            Loaded::NothingQueued { task_type } if policies.get(&task_type).is_none() => {
-                let refusal = Refusal::Policy(Denial::unknown_task_type(&task_type));
+            Loaded::NothingQueued { ref task_types }
+                if let Some(unknown) = task_types.iter().find(|t| policies.get(t).is_none()) =>
+            {
+                let refusal = Refusal::Policy(Denial::unknown_task_type(unknown));
                 return self
                     .refuse(None, None, &actor, &command, refusal, now)
                     .await;
@@ -641,10 +650,6 @@ impl App {
                 .refuse(id, task.as_ref(), &actor, &command, refusal, now)
                 .await;
         };
-        let worker = match actor.worker() {
-            Some(id) => self.store.worker(id).await?,
-            None => None,
-        };
         if let Decision::Deny(denial) = authorize_as(
             &command,
             &actor,
@@ -658,7 +663,7 @@ impl App {
             // task, so its history should not fill with their refusals.
             let task = match command {
                 Command::Claim {
-                    target: ClaimTarget::Next { .. },
+                    target: ClaimTarget::Next { .. } | ClaimTarget::Any { .. },
                 } => None,
                 _ => task.as_ref(),
             };
@@ -816,22 +821,33 @@ impl App {
         Ok(outcome)
     }
 
-    async fn load_task(&self, command: &Command) -> Result<Loaded, StoreError> {
+    async fn load_task(
+        &self,
+        command: &Command,
+        worker: Option<&Worker>,
+    ) -> Result<Loaded, StoreError> {
         if let Command::Create(new) = command {
             return Ok(Loaded::Create {
                 task_type: new.task_type.clone(),
             });
         }
+        // Week 7: the next task is the first in the queue's order that the
+        // worker's labels match; tasks it could never claim are skipped.
         if let Command::Claim {
-            target: ClaimTarget::Next { task_type },
+            target: target @ (ClaimTarget::Next { .. } | ClaimTarget::Any { .. }),
         } = command
         {
-            return Ok(match self.store.next_queued(task_type).await? {
-                Some(task) => Loaded::Task(Box::new(task)),
-                None => Loaded::NothingQueued {
-                    task_type: task_type.clone(),
+            let task_types = target.task_types();
+            let none = Labels::new();
+            let labels = worker.map_or(&none, |w| &w.labels);
+            return Ok(
+                match self.store.next_queued_matching(task_types, labels).await? {
+                    Some(task) => Loaded::Task(Box::new(task)),
+                    None => Loaded::NothingQueued {
+                        task_types: task_types.to_vec(),
+                    },
                 },
-            });
+            );
         }
         if let Some(id) = command.task_id() {
             return Ok(match self.store.task(id).await? {
@@ -888,6 +904,11 @@ impl App {
         // Claims and results record the version the registry holds for the
         // worker, as its last report left it.
         ctx.worker_version = worker.map(|w| w.version.clone());
+        // A claim meets the task's requirements with the labels the
+        // registry holds for the worker (week 7).
+        if let Some(worker) = worker {
+            ctx.labels = worker.labels.clone();
+        }
         if let Command::Create(new) = command {
             ctx.deps_met = self.deps_done(&new.deps).await?;
         }
@@ -970,12 +991,12 @@ impl App {
         let depth = self.depth(run).await?;
         // Monotonic ids, so the children sort in plan order.
         let mint = || self.mint_task_id();
-        let children = match plan_children(run, &result, &rule.limits(), depth, mint) {
+        let mut children = match plan_children(run, &result, &rule.limits(), depth, mint) {
             Ok(children) => children,
             Err(rejection) => return Ok(Err(rejection)),
         };
         let policies = self.policies();
-        for child in &children {
+        for child in &mut children {
             let Some(child_policy) = policies.get(&child.task.task_type) else {
                 return Ok(Err(Rejection::InvalidPlan {
                     reason: format!(
@@ -992,6 +1013,9 @@ impl App {
                     ),
                 }));
             }
+            // Week 7: a child's requirements join its type's floor, as a
+            // create's do.
+            child.task.requires = child_policy.claim().requires.join(&child.task.requires);
         }
         if !applies {
             return Ok(Ok(Vec::new()));
@@ -1067,6 +1091,7 @@ impl App {
                 && task.task_type == child.task.task_type
                 && task.title == child.task.title
                 && task.inputs == child.task.inputs
+                && task.requires == child.task.requires
                 && task.deps == deps;
             if !same {
                 return differ(format!("step {:?} does not match its child", child.step));
@@ -1366,7 +1391,7 @@ enum Loaded {
         rejection: Rejection,
     },
     NothingQueued {
-        task_type: String,
+        task_types: Vec<String>,
     },
     /// A lease command on a lease that a cancel ended (change C).
     Cancelled {

@@ -59,6 +59,10 @@ export interface Task {
   version: number;
   submission?: { by: Actor; worker: string; worker_version?: string };
   feedback?: string;
+  /** What the claiming worker's labels must meet (week 7); absent when nothing. */
+  requires?: string[];
+  /** A blocked or queued task with requirements no active worker can meet. */
+  unmatched?: boolean;
 }
 
 export interface BoardEvent {

@@ -51,6 +51,12 @@ export function traceHref(viewer: string | null | undefined, traceId: string | n
 
 type Tab = "result" | "changes";
 
+/** Why an unmatched task waits, in a sentence; null when it does not. */
+export function unmatchedNote(task: Pick<Task, "requires" | "unmatched">): string | null {
+  if (!task.unmatched || !task.requires?.length) return null;
+  return "No active worker can take this task: none is allowed to claim it with labels that meet these requirements. An admin can label a worker, or register one.";
+}
+
 export function taskView(ctx: Ctx, main: HTMLElement, id: string): View {
   const updated = updatedLabel();
   const head = h("header", { class: "task-header" });
@@ -137,6 +143,7 @@ export function taskView(ctx: Ctx, main: HTMLElement, id: string): View {
         h("div", { class: "card-head" }, h("h2", { id: "inputs-title" }, "Inputs"), untrustedNote()),
         h("pre", { class: "text", attrs: { "data-testid": "inputs" } }, pretty(task.inputs)),
       ),
+      task.requires?.length ? requirementsCard(task) : null,
       result ? resultCard(result, index + 1, previous, by) : null,
       task.feedback
         ? h(
@@ -146,6 +153,22 @@ export function taskView(ctx: Ctx, main: HTMLElement, id: string): View {
             h("p", { class: "text", attrs: { "data-testid": "feedback" } }, task.feedback),
           )
         : null,
+    );
+  }
+
+  /** The task's requirements on the claiming worker's labels (design decision 18). */
+  function requirementsCard(task: Task): HTMLElement {
+    const note = unmatchedNote(task);
+    return h(
+      "section",
+      { class: "card", attrs: { "aria-labelledby": "requires-title" } },
+      h("h2", { id: "requires-title" }, "Requires of the worker"),
+      h(
+        "div",
+        { class: "caps", attrs: { "data-testid": "requires" } },
+        (task.requires ?? []).map((r) => h("code", { class: "cap label" }, r)),
+      ),
+      note ? h("p", { class: "callout unmatched", attrs: { "data-testid": "unmatched" } }, note) : null,
     );
   }
 

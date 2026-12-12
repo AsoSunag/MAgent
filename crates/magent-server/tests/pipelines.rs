@@ -27,7 +27,7 @@ const POLICIES: &[(&str, &str)] = &[
     (
         "run",
         "type: run\nautonomy: L4\ncreate: {kinds: [human]}\nclaim: {kinds: [agent]}\n\
-         lease_seconds: 60\nspawn: {types: [step, review], max_children: 3, max_depth: 1}\n\
+         lease_seconds: 60\nspawn: {types: [step, review, gpu-step], max_children: 3, max_depth: 1}\n\
          input_schema: {type: object}\n",
     ),
     (
@@ -48,6 +48,12 @@ const POLICIES: &[(&str, &str)] = &[
         "type: step\nautonomy: L4\ncreate: {kinds: [human, pipeline]}\nclaim: {kinds: [agent]}\n\
          lease_seconds: 60\n\
          input_schema: {type: object, properties: {n: {type: integer}}}\n",
+    ),
+    (
+        "gpu-step",
+        "type: gpu-step\nautonomy: L4\ncreate: {kinds: [pipeline]}\n\
+         claim: {kinds: [agent], requires: [gpu]}\nlease_seconds: 60\n\
+         input_schema: {type: object}\n",
     ),
     (
         "review",
@@ -88,7 +94,7 @@ async fn harness() -> Harness {
         new_worker(
             AGENT,
             WorkerKind::Agent,
-            &["run", "slow-run", "nested", "step", "review"],
+            &["run", "slow-run", "nested", "step", "review", "gpu-step"],
         ),
     )
     .await;
@@ -145,6 +151,7 @@ fn plan(steps: Vec<Value>) -> Value {
 impl Harness {
     async fn create(&self, task_type: &str, deps: Vec<TaskId>) -> Task {
         let new = NewTask {
+            requires: Default::default(),
             task_type: task_type.to_owned(),
             title: format!("A {task_type} task"),
             inputs: json!({}),
@@ -273,6 +280,7 @@ async fn a_blocked_create_whose_deps_are_done_is_unblocked_at_once() {
 
     let id = TaskId(Ulid::generate());
     let mut new = NewTask {
+        requires: Default::default(),
         task_type: "step".into(),
         title: "Late".into(),
         inputs: json!({}),
@@ -369,6 +377,7 @@ async fn a_failed_child_write_leaves_nothing() {
     let squatter = NewTask {
         idempotency_key: Some(child_key(run.id, "second")),
         ..NewTask {
+            requires: Default::default(),
             task_type: "step".into(),
             title: "Squatter".into(),
             inputs: json!({}),
@@ -389,6 +398,7 @@ async fn a_failed_child_write_leaves_nothing() {
 
     let child = |name: &str| {
         let mut task = NewTask {
+            requires: Default::default(),
             task_type: "step".into(),
             title: name.into(),
             inputs: json!({}),
@@ -646,6 +656,7 @@ async fn the_release_notes_run_spawns_its_tree() {
         version: "0.1.0".into(),
     };
     let new = NewTask {
+        requires: Default::default(),
         task_type: "release-notes.run".into(),
         title: "Release notes for v0.2".into(),
         inputs: json!({ "range": "v0.1..v0.2", "languages": ["en"] }),
@@ -828,6 +839,7 @@ async fn retried_run_creates_no_duplicates() {
     // A key someone else took is not adopted as the run's child.
     let run = h.create("run", vec![]).await;
     let squatter = NewTask {
+        requires: Default::default(),
         task_type: "step".into(),
         title: "Step first".into(),
         inputs: json!({ "n": 1 }),
@@ -888,4 +900,69 @@ async fn a_claim_carries_its_deps_results() {
     let deps = h.app.dep_results(&after).await.unwrap();
     assert_eq!(deps[0].step, None);
     assert_eq!(deps[0].result, json!({ "summary": "by hand" }));
+}
+
+/// Week 7, design decision 18: a child's requirements are its type's floor,
+/// then its step's, then its run's only when the step asks to inherit them.
+/// A retried run with other requirements is a different plan.
+#[tokio::test]
+async fn children_take_their_floor_their_step_and_inherit_only_when_asked() {
+    let h = harness().await;
+    let new = NewTask {
+        requires: magent_core::Selector::parse(["net=internal"]).unwrap(),
+        task_type: "run".to_owned(),
+        title: "A run".to_owned(),
+        inputs: json!({}),
+        deps: Vec::new(),
+        parent: None,
+        priority: 0,
+        source: Source::system("cli"),
+        idempotency_key: None,
+    };
+    let outcome = h.app.handle(human(), Command::Create(new)).await;
+    let run = accepted(outcome.unwrap()).1;
+    // The run itself needs net=internal: give the agent its labels.
+    h.app
+        .handle_as(
+            magent_server::Principal::admin(),
+            Command::ChangeLabels {
+                worker: WorkerId::from(AGENT),
+                labels: [("net".to_owned(), "internal".to_owned())].into(),
+                reason: "runs read internal repos".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let mut plain = step("plain", "step", &[]);
+    plain["requires"] = json!(["os=linux"]);
+    let mut gpu = step("gpu", "gpu-step", &[]);
+    gpu["requires"] = json!(["region in (eu)"]);
+    let mut inherit = step("inherit", "gpu-step", &[]);
+    inherit["inherit_requires"] = json!(true);
+    let (_, _, cascade) = accepted(h.work(run.id, plan(vec![plain, gpu, inherit])).await);
+    let mut requires = Vec::new();
+    for event in &cascade {
+        requires.push(h.task(event.task_id.unwrap()).await.requires.to_string());
+    }
+    assert_eq!(
+        requires,
+        ["os=linux", "gpu, region in (eu)", "gpu, net=internal"]
+    );
+    h.assert_replays().await;
+
+    // Without the labels, the GPU child cannot be claimed.
+    let refused = refused(
+        h.app
+            .handle(
+                agent(),
+                Command::Claim {
+                    target: ClaimTarget::Task {
+                        id: cascade[1].task_id.unwrap(),
+                    },
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(refused.rule(), "claim.requirements");
 }

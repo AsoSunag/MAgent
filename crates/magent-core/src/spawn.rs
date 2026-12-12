@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::event::EventKind;
 use crate::ids::TaskId;
 use crate::machine::Rejection;
+use crate::selector::Selector;
 use crate::task::{NewTask, Source, Task, TaskState};
 
 /// The `source.system` of a task a pipeline created.
@@ -58,6 +59,14 @@ pub struct PlanStep {
     /// Step names this child waits on.
     #[serde(default)]
     pub deps: Vec<String>,
+    /// What the child adds to its type's `claim.requires` (week 7, design
+    /// decision 18). Like a creator's, it can only narrow who may claim.
+    #[serde(default, skip_serializing_if = "Selector::is_empty")]
+    pub requires: Selector,
+    /// Whether the child also takes its run's requirements. A child does
+    /// not, unless the plan says so here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_requires: bool,
 }
 
 /// A child the gate will create.
@@ -96,7 +105,9 @@ pub fn child_key(run: TaskId, step: &str) -> String {
 ///
 /// `mint` gives each child its id, in plan order. Each child gets the run as
 /// parent, the run's priority, source `pipeline` with the key as external
-/// id, and the idempotency key [`child_key`].
+/// id, and the idempotency key [`child_key`]. Its `requires` are the
+/// step's, after the run's when the step sets `inherit_requires`; the
+/// caller joins them to the child type's `claim.requires`.
 pub fn plan_children(
     run: &Task,
     result: &Value,
@@ -137,6 +148,9 @@ pub fn plan_children(
         }
         if step.title.trim().is_empty() {
             return Err(bad(format!("step {:?}: title is empty", step.step)));
+        }
+        if let Err(reason) = step.requires.check_len() {
+            return Err(bad(format!("step {:?}: {reason}", step.step)));
         }
     }
     for step in steps {
@@ -194,6 +208,13 @@ pub fn plan_children(
                         url: None,
                     },
                     idempotency_key: Some(key),
+                    // The child's type's floor goes first: the handler
+                    // joins this to it, as for any create.
+                    requires: if step.inherit_requires {
+                        run.requires.join(&step.requires)
+                    } else {
+                        step.requires.clone()
+                    },
                 },
                 state,
             }

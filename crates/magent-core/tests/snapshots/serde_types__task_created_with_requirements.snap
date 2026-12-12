@@ -1,0 +1,40 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: event
+---
+{
+  "seq": 1,
+  "id": "01M9AE35M000000000000009RH",
+  "task_id": "01M9AE35M00000000000000001",
+  "version": 1,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "human",
+    "id": "gautier"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "task_created",
+    "task": {
+      "task_type": "release-notes.draft",
+      "title": "Draft release notes for v1.3",
+      "inputs": {
+        "range": "v1.2..v1.3"
+      },
+      "deps": [],
+      "parent": null,
+      "priority": 0,
+      "source": {
+        "system": "cli"
+      },
+      "idempotency_key": null,
+      "requires": [
+        "net=internal",
+        "region in (eu, fr)",
+        "gpu",
+        "!spot"
+      ]
+    },
+    "state": "queued"
+  }
+}

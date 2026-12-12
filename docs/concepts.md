@@ -36,7 +36,7 @@ Anything that claims tasks. A worker is registered by an admin (`board worker re
 - `copilot`: a person working with an assistant. They claim like a person, but cannot approve through this record.
 - `connector`: an intake such as the GitHub one. It may create, update, cancel and comment, and never claim, submit or approve.
 
-A claim checks both sides: the worker lists the type in its capabilities, and the type's `claim` rule allows the worker. An admin can also give a worker labels, `key=value` facts such as `gpu=true` or `net=internal`, with `--label` at registration or `board worker labels`; a worker never sets its own (design decision 18). Each worker reports a version (for an agent, the package version, the model and a hash of the prompt), and every result records the version that produced it.
+A claim checks both sides: the worker lists the type in its capabilities, and the type's `claim` rule allows the worker. An admin can also give a worker labels, `key=value` facts such as `gpu=true` or `net=internal`, with `--label` at registration or `board worker labels`; a worker never sets its own (design decision 18). A task can require labels, such as `gpu=true`, `region in (eu, fr)`, `gpu` or `!gpu`: the type's `claim.requires` sets the floor, and whoever creates a task, or a plan step, can only add to it. A claim succeeds only if the worker's labels meet every requirement; a claim of the next task skips the tasks the worker cannot take, and a task no worker can take is shown as unmatched. Each worker reports a version (for an agent, the package version, the model and a hash of the prompt), and every result records the version that produced it.
 
 ## Lease
 

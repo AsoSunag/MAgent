@@ -159,9 +159,35 @@ pub struct NewTaskType {
 pub enum ClaimTarget {
     /// One named task.
     Task { id: TaskId },
-    /// The highest-priority queued task of a type; the handler resolves it to
-    /// one task before calling `decide`.
+    /// The highest-priority queued task of a type that the worker's labels
+    /// match; the handler resolves it to one task before calling `decide`.
     Next { task_type: String },
+    /// The same over several types at once (week 7), so a generic worker
+    /// asks for any of its capabilities in one call: the highest-priority
+    /// queued task of any of them that the worker's labels match.
+    Any { task_types: Vec<String> },
+}
+
+impl ClaimTarget {
+    /// Whether a task of `task_type` is one this claim asked for. A claim of
+    /// one named task asks for whatever type it has.
+    pub fn names_type(&self, task_type: &str) -> bool {
+        match self {
+            ClaimTarget::Task { .. } => true,
+            ClaimTarget::Next { task_type: wanted } => wanted == task_type,
+            ClaimTarget::Any { task_types } => task_types.iter().any(|t| t == task_type),
+        }
+    }
+
+    /// The task types a claim of the next task asks for; empty for a claim
+    /// of one named task.
+    pub fn task_types(&self) -> &[String] {
+        match self {
+            ClaimTarget::Task { .. } => &[],
+            ClaimTarget::Next { task_type } => std::slice::from_ref(task_type),
+            ClaimTarget::Any { task_types } => task_types,
+        }
+    }
 }
 
 impl Command {
@@ -206,7 +232,7 @@ impl Command {
             } => Some(*id),
             Command::Create(_)
             | Command::Claim {
-                target: ClaimTarget::Next { .. },
+                target: ClaimTarget::Next { .. } | ClaimTarget::Any { .. },
             }
             | Command::Heartbeat { .. }
             | Command::Release { .. }

@@ -33,6 +33,7 @@ pub(crate) struct TaskRow {
     pub submission: Option<String>,
     pub feedback: Option<String>,
     pub version: i64,
+    pub requires: String,
 }
 
 /// One row of `events`.
@@ -137,6 +138,7 @@ impl From<&Task> for TaskRow {
             submission: task.submission.as_ref().map(json),
             feedback: task.feedback.clone(),
             version: version_to_db(task.version),
+            requires: json(&task.requires),
         }
     }
 }
@@ -167,6 +169,7 @@ impl TryFrom<TaskRow> for Task {
                 .transpose()?,
             feedback: row.feedback,
             version: version_from_db(T, row.version)?,
+            requires: from_json(T, "requires", &row.requires)?,
         })
     }
 }

@@ -19,7 +19,7 @@ macro_rules! select_tasks {
     ($tail:literal) => {
         concat!(
             "SELECT id, task_type, title, inputs, deps, parent, state, priority, source, ",
-            "idempotency_key, created_by, holder, submission, feedback, version FROM tasks ",
+            "idempotency_key, created_by, holder, submission, feedback, version, requires FROM tasks ",
             $tail
         )
     };
@@ -71,6 +71,6 @@ pub use error::StoreError;
 pub use policies::AppendedPolicy;
 pub use replay::{ProjectionDiff, Rebuilt};
 pub use sessions::StoredSession;
-pub use store::{Appended, NewChild, NewEvent, SampleGuard, Store, run_cancelled};
+pub use store::{Appended, NewChild, NewEvent, QUEUE_WINDOW, SampleGuard, Store, run_cancelled};
 pub use transcripts::{StoredTranscript, UploadGrant};
 pub use workers::{AppendedWorker, StoredToken, TokenOwner, WORKER_DISABLED};

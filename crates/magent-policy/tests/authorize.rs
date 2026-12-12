@@ -60,6 +60,7 @@ fn human() -> Actor {
 
 fn task(state: TaskState) -> Task {
     Task {
+        requires: Default::default(),
         id: TaskId(Ulid::from_parts(1, 1)),
         task_type: "notes".to_owned(),
         title: "Notes".to_owned(),
@@ -80,6 +81,7 @@ fn task(state: TaskState) -> Task {
 
 fn create(inputs: Value) -> Command {
     Command::Create(NewTask {
+        requires: Default::default(),
         task_type: "notes".to_owned(),
         title: "Notes".to_owned(),
         inputs,

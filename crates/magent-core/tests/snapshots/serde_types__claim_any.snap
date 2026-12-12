@@ -1,0 +1,14 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: claim
+---
+{
+  "type": "claim",
+  "target": {
+    "by": "any",
+    "task_types": [
+      "release-notes.draft",
+      "chore"
+    ]
+  }
+}

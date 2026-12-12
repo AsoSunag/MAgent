@@ -756,6 +756,10 @@ pre.text {
   margin: 0;
 }
 
+.callout.unmatched {
+  margin-top: 10px;
+}
+
 .callout {
   margin: 0;
   padding: 12px 16px;

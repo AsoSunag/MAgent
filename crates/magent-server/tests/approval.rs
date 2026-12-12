@@ -462,6 +462,7 @@ mod ladder {
     /// events, by kind, and the task's state after it.
     async fn work(app: &App, task_type: &str) -> (TaskId, Vec<EventKind>, &'static str) {
         let new = NewTask {
+            requires: Default::default(),
             task_type: task_type.to_owned(),
             title: format!("A {task_type}"),
             inputs: json!({}),

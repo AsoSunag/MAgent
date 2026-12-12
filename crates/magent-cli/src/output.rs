@@ -216,7 +216,12 @@ pub fn task_details(task: &Task) -> String {
         // The latest reviewer's word, for the next attempt.
         ("feedback", opt(task.feedback.clone())),
     ];
-    rows.iter().map(|(k, v)| format!("{k:<16} {v}\n")).collect()
+    let mut out: String = rows.iter().map(|(k, v)| format!("{k:<16} {v}\n")).collect();
+    // Week 7: what the claiming worker's labels must meet, when anything.
+    if !task.requires.is_empty() {
+        out.push_str(&format!("{:<16} {}\n", "requires", task.requires));
+    }
+    out
 }
 
 fn opt(value: Option<String>) -> String {

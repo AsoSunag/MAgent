@@ -1382,3 +1382,87 @@ fn worker_labels_are_set_by_the_admin_with_a_reason() {
     assert!(listed.contains("gpu=true,net=internal"), "{listed}");
     board.replay_check().success();
 }
+
+/// Week 7 day 2, design decision 18, through the binary: `--require` on
+/// create, a claim refused 403 `claim.requirements` until the admin labels
+/// the worker, `--type` asking for the next task it matches, and the
+/// requirements in `task show`.
+#[test]
+fn a_task_requires_labels_the_worker_must_have() {
+    let board = Board::start(None);
+    let admin = board.admin.clone().unwrap();
+    // A bad requirement is refused before anything is sent.
+    board
+        .cli(
+            &board.human,
+            &["task", "create", "--type", TYPE, "--require", "gpu=="],
+        )
+        .assert()
+        .failure();
+    let created = board.json(
+        &board.human,
+        &[
+            "task",
+            "create",
+            "--type",
+            TYPE,
+            "--input",
+            "range=v1.2..v1.3",
+            "--require",
+            "gpu=true",
+            "--require",
+            "region in (fr, eu)",
+        ],
+    );
+    let id = created["task"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        created["task"]["requires"],
+        json!(["gpu=true", "region in (eu, fr)"])
+    );
+    let out = board
+        .cli(&board.human, &["task", "show", &id])
+        .assert()
+        .success();
+    let shown = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(
+        shown.contains("requires         gpu=true, region in (eu, fr)"),
+        "{shown}"
+    );
+
+    // The agent has no labels: refused, naming what it misses, and the
+    // next of the type is none it can take.
+    let out = board.cli(&board.agent, &["claim", &id]).assert().failure();
+    assert!(
+        stderr(&out).contains("403 claim.requirements"),
+        "{}",
+        stderr(&out)
+    );
+    let out = board
+        .cli(&board.agent, &["claim", "--type", TYPE])
+        .assert()
+        .success();
+    assert!(
+        stderr(&out).contains("nothing to claim"),
+        "{}",
+        stderr(&out)
+    );
+
+    board
+        .cli(
+            &admin,
+            &[
+                "worker",
+                "labels",
+                "release-notes-agent",
+                "gpu=true",
+                "region=fr",
+                "--reason",
+                "the GPU box in Paris",
+            ],
+        )
+        .assert()
+        .success();
+    let lease = board.json(&board.agent, &["claim", "--type", TYPE]);
+    assert_eq!(lease["lease"]["task"], id.as_str());
+    board.replay_check().success();
+}

@@ -58,6 +58,7 @@ fn agent(worker: &str) -> Actor {
 
 fn new_task(task_type: &str, inputs: Value) -> NewTask {
     NewTask {
+        requires: Default::default(),
         task_type: task_type.to_owned(),
         title: "Release notes for v1.3".to_owned(),
         inputs,

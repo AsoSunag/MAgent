@@ -15,6 +15,7 @@ mod ids;
 mod machine;
 mod metrics;
 mod policy;
+mod selector;
 mod spawn;
 mod task;
 mod worker;
@@ -30,6 +31,7 @@ pub use machine::{
 };
 pub use metrics::{Counts, Metrics, MetricsFold, MetricsRow, UNKNOWN_VERSION, metrics};
 pub use policy::{PolicyRecord, apply_policy};
+pub use selector::{MAX_REQUIREMENTS, Requirement, Selector};
 pub use spawn::{
     Child, MAX_STEP_LEN, PIPELINE_SOURCE, Plan, PlanStep, SpawnLimits, child_key, plan_children,
 };

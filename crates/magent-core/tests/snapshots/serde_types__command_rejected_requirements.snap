@@ -1,0 +1,19 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: rejected.to_event(&claim)
+---
+{
+  "type": "command_rejected",
+  "command": {
+    "type": "claim",
+    "target": {
+      "by": "any",
+      "task_types": [
+        "release-notes.draft",
+        "chore"
+      ]
+    }
+  },
+  "rule": "claim.requirements",
+  "reason": "the worker's labels do not meet the task's requirements: gpu"
+}

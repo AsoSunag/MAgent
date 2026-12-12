@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::{Stream, StreamExt};
 use magent_core::{
-    Actor, EVENT_SCHEMA_VERSION, Event, EventKind, LeaseId, LiveLease, Task, TaskId, TaskState,
-    WorkerId, apply,
+    Actor, EVENT_SCHEMA_VERSION, Event, EventKind, Labels, LeaseId, LiveLease, Task, TaskId,
+    TaskState, WorkerId, apply,
 };
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -62,6 +62,10 @@ pub struct SampleGuard {
     /// L3 `result_submitted` events of the type before this one.
     pub prior: u64,
 }
+
+/// How many queued tasks a claim of the next task reads at a time while it
+/// looks for one the worker's labels match (week 7).
+pub const QUEUE_WINDOW: i64 = 200;
 
 /// How many L3 results of a type the log holds.
 const COUNT_L3_RESULTS: &str = "SELECT COUNT(*) FROM events e JOIN tasks t ON t.id = e.stream_id \
@@ -479,6 +483,7 @@ impl Store {
     }
 
     /// The highest-priority queued task of a type; the oldest wins a tie.
+    /// Requirements are not looked at: see [`Store::next_queued_matching`].
     pub async fn next_queued(&self, task_type: &str) -> Result<Option<Task>, StoreError> {
         sqlx::query_as::<_, TaskRow>(select_tasks!(
             "WHERE task_type = ? AND state = 'queued' ORDER BY priority DESC, id LIMIT 1"
@@ -488,6 +493,46 @@ impl Store {
         .await?
         .map(Task::try_from)
         .transpose()
+    }
+
+    /// The highest-priority queued task of any of `task_types` whose
+    /// requirements `labels` meet; the oldest wins a tie (week 7, design
+    /// decision 18). Tasks the labels do not meet are skipped. The queue is
+    /// read in pages of [`QUEUE_WINDOW`] tasks, each starting after the last
+    /// task of the one before, until a task matches or the queue ends, so a
+    /// claim holds at most one page in memory and never misses a task it
+    /// could take because tasks it could not fill the first page.
+    pub async fn next_queued_matching(
+        &self,
+        task_types: &[String],
+        labels: &Labels,
+    ) -> Result<Option<Task>, StoreError> {
+        let task_types = serde_json::to_string(task_types).expect("strings serialise");
+        let mut after: Option<(i64, String)> = None;
+        loop {
+            let page = sqlx::query_as::<_, TaskRow>(select_tasks!(
+                "WHERE task_type IN (SELECT value FROM json_each(?1)) AND state = 'queued' \
+                 AND (?2 IS NULL OR priority < ?2 OR (priority = ?2 AND id > ?3)) \
+                 ORDER BY priority DESC, id LIMIT ?4"
+            ))
+            .bind(&task_types)
+            .bind(after.as_ref().map(|(priority, _)| *priority))
+            .bind(after.as_ref().map(|(_, id)| id.as_str()))
+            .bind(QUEUE_WINDOW)
+            .fetch_all(&self.read)
+            .await?;
+            let full = page.len() as i64 == QUEUE_WINDOW;
+            after = page.last().map(|row| (row.priority, row.id.clone()));
+            for row in page {
+                let task = Task::try_from(row)?;
+                if task.requires.matches(labels) {
+                    return Ok(Some(task));
+                }
+            }
+            if !full {
+                return Ok(None);
+            }
+        }
     }
 
     /// The task streams' events, refusals of task commands included, in
@@ -813,8 +858,8 @@ pub(crate) async fn insert_task(
     let row = TaskRow::from(task);
     sqlx::query(
         "INSERT INTO tasks (id, task_type, title, inputs, deps, parent, state, priority, \
-         source, idempotency_key, created_by, holder, submission, feedback, version) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         source, idempotency_key, created_by, holder, submission, feedback, version, requires) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&row.id)
     .bind(&row.task_type)
@@ -831,6 +876,7 @@ pub(crate) async fn insert_task(
     .bind(&row.submission)
     .bind(&row.feedback)
     .bind(row.version)
+    .bind(&row.requires)
     .execute(&mut **tx)
     .await
     .map_err(|err| match unique_violation(&err) {
@@ -854,7 +900,8 @@ pub(crate) async fn update_task(
     let done = sqlx::query(
         "UPDATE tasks SET task_type = ?, title = ?, inputs = ?, deps = ?, parent = ?, \
          state = ?, priority = ?, source = ?, idempotency_key = ?, created_by = ?, \
-         holder = ?, submission = ?, feedback = ?, version = ? WHERE id = ? AND version = ?",
+         holder = ?, submission = ?, feedback = ?, version = ?, requires = ? \
+         WHERE id = ? AND version = ?",
     )
     .bind(&row.task_type)
     .bind(&row.title)
@@ -870,6 +917,7 @@ pub(crate) async fn update_task(
     .bind(&row.submission)
     .bind(&row.feedback)
     .bind(row.version)
+    .bind(&row.requires)
     .bind(&row.id)
     .bind(version_to_db(before.version))
     .execute(&mut **tx)
