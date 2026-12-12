@@ -5,7 +5,8 @@
 #                                     # and the web UI at http://127.0.0.1:7700/ui
 #   docker compose run --rm demo      # one release-notes run; you approve each review
 #   docker compose --profile mcp up -d  # also the MCP server, for Claude Code
-#                                       # at http://127.0.0.1:7800/mcp
+#                                       # at http://127.0.0.1:7800/mcp, and the
+#                                       # plan and classifier workers it needs
 #   docker compose --profile remote up -d  # also Caddy, for workers on other
 #                                       # machines over HTTPS: see
 #                                       # docs/remote-workers.md
@@ -145,6 +146,40 @@ services:
       - "127.0.0.1:7800:7800"
     # Node does not stop on SIGTERM as PID 1 unless it handles it; it does,
     # and init reaps anything else.
+    init: true
+    restart: unless-stopped
+
+  # The two workers the MCP server's create_plan needs, always on beside it:
+  # `plan-agent` turns a confirmed plan into its plan.step tasks, and
+  # `task-classifier` suggests a type for each step (classify-task). Only
+  # `--profile mcp` starts them, with the MCP server. They run on the demo
+  # image, with fake models unless .env holds an ANTHROPIC_API_KEY, and
+  # register themselves with the admin token from the board's volume
+  # (docker/agents-entrypoint.sh).
+  agents:
+    image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.2.1}
+    pull_policy: missing
+    build:
+      context: .
+      target: demo
+    depends_on:
+      board:
+        condition: service_healthy
+    profiles: [mcp]
+    # The script is mounted from this clone, so the 1.2.1 image, which
+    # predates it, runs it too.
+    entrypoint: ["/magent/scripts/agents-entrypoint.sh"]
+    # The API key, as for the demo, from .env only, never from your shell.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      BOARD_URL: http://board:7700
+      BOARD_INSECURE: "1"
+      MAGENT_OTEL_COLLECTOR: jaeger
+    volumes:
+      - board-data:/var/lib/magent:ro
+      - ./docker/agents-entrypoint.sh:/magent/scripts/agents-entrypoint.sh:ro
     init: true
     restart: unless-stopped
 

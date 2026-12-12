@@ -67,6 +67,8 @@ On `create_task_type` and `set_rung`, the server shows you the change in a form 
 
 A worker with the plan role (`release-notes-agent --role plan`) then returns the steps as the run's plan, and the board creates them as `plan.step` tasks: chores that you or another person do, each result approved by a person, whatever was suggested. The suggestion and its `classify-task` stay in each step's inputs, and the `classify-task` waits in the inbox for a person to approve, which is the evidence for trusting the classifier more. Sending the same plan again returns the same run. `run_tree` shows it.
 
+Under Docker Compose, `--profile mcp` runs both workers beside the server, as the `agents` service: `plan-agent` and `task-classifier`, registered with the admin token on first start. Without an `ANTHROPIC_API_KEY` in `.env`, the classifier answers with keyword fakes (version `+fake`), so suggestions are placeholders but plans still become runs. Elsewhere, run `release-notes-agent --role plan` and `--role classifier` yourself, each as its own registered worker: without the plan worker, a confirmed plan stays queued.
+
 On `submit_result`, if transcripts were uploaded on the claim, the server asks you, through Claude Code's form prompt (MCP elicitation), which to attach; none is ticked to start with. Only what you tick is attached; declining attaches none, and a client that cannot show the form attaches none either. The board deletes the rest. The session that submits has not ended yet, so its own transcript is not among them. A submit or a release removes the claim context.
 
 The server checks on its first call that `BOARD_TOKEN` belongs to a `copilot` worker and refuses every tool otherwise: an admin, agent, human or connector token would let Claude act as something other than your assistant.
@@ -122,7 +124,7 @@ The server speaks MCP on stdout and logs to stderr only. `node dist/main.js --he
 With the Quickstart's board, start the server from `compose.yaml` (it is built from the Dockerfile if the `magent-mcp` image cannot be pulled):
 
 ```sh
-docker compose --profile mcp up -d
+docker compose --profile mcp up -d    # also starts the plan and classifier workers (the agents service)
 # Register your copilot with the admin token the board keeps in its volume; keep the token it prints.
 docker compose exec board sh -c 'board worker register --token $(cat /var/lib/magent/admin.token) --id gautier-copilot --kind copilot --owner gautier --can chore'
 claude mcp add --transport http magent http://127.0.0.1:7800/mcp --header "Authorization: Bearer <token>"
