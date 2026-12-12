@@ -61,7 +61,8 @@ impl App {
                 | Outcome::NothingToClaim
                 | Outcome::WorkerAccepted { .. }
                 | Outcome::PolicyAccepted { .. }
-                | Outcome::PoolAccepted { .. } => {
+                | Outcome::PoolAccepted { .. }
+                | Outcome::SlotAccepted { .. } => {
                     unreachable!(
                         "ExpireLease is not a create, a claim, a registry or a policy command"
                     )
@@ -114,7 +115,8 @@ impl App {
                 | Outcome::NothingToClaim
                 | Outcome::WorkerAccepted { .. }
                 | Outcome::PolicyAccepted { .. }
-                | Outcome::PoolAccepted { .. } => {
+                | Outcome::PoolAccepted { .. }
+                | Outcome::SlotAccepted { .. } => {
                     unreachable!(
                         "ExpireTranscript is not a create, a claim, a registry or a policy command"
                     )

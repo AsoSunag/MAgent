@@ -7,6 +7,9 @@
 //! pools it holds back to files.
 //! `board redact` masks secrets in whatever text is piped through it.
 //! `board health` asks a board whether it is up, with no token.
+//! `board scale` runs the autoscaler, and `board up` runs the board and the
+//! autoscaler together on one machine; `board provider` is the providers
+//! built into the binary, which the scaler runs.
 //! Every other command is a client of the HTTP API and nothing more: it goes
 //! through the same routes, tokens and policy checks as any worker, so the
 //! CLI can do nothing a `curl` could not.
@@ -23,9 +26,11 @@ mod pool;
 mod redact;
 mod remote;
 mod replay;
+mod scale;
 mod secret_file;
 mod serve;
 mod transcript;
+mod up;
 
 use std::process::ExitCode;
 
@@ -75,5 +80,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Top::Redact(args) => transcript::redact_stdin(&args),
         Top::Worker(args) => client::worker(args).await,
         Top::Health(args) => client::health(args).await,
+        Top::Scale(args) => scale::scale(args).await,
+        Top::Up(args) => up::up(*args).await,
+        Top::Provider(args) => scale::providers::run(&args.name).await,
     }
 }

@@ -6,7 +6,8 @@ use magent_core::{
     TaskId, TaskPatch, TaskState, Worker, WorkerId, WorkerKind, WorkerStatus,
 };
 use magent_policy::{
-    Decision, Denial, DenyRule, Policy, Scope, authorize, authorize_as, check_scope,
+    Decision, Denial, DenyRule, Policy, Scope, authorize, authorize_as, authorize_scaler,
+    check_scope,
 };
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -872,4 +873,114 @@ fn the_loader_keeps_approval_to_people() {
         let err = Policy::from_yaml(&yaml).expect_err(block);
         assert!(err.contains(want), "{block}: {err}");
     }
+}
+
+/// Week 7, design decision 19: a scaler's token starts and stops its
+/// pools' slots and records scale steps, and nothing else; no other token
+/// but the admin's issues those commands.
+#[test]
+fn a_scaler_token_only_scales_and_only_its_own_pools() {
+    let scaling = [
+        Command::StartSlot {
+            pool: "drafters".into(),
+            slot: 1,
+        },
+        Command::StopSlot {
+            pool: "drafters".into(),
+            slot: 1,
+            reason: "idle".into(),
+        },
+        Command::RecordScale {
+            pool: "drafters".into(),
+            from: 0,
+            to: 1,
+            queued: 1,
+            wanted: 1,
+        },
+    ];
+    for command in &scaling {
+        assert_eq!(check_scope(Scope::Admin, command), Ok(()));
+        assert_eq!(check_scope(Scope::Scaler, command), Ok(()));
+        for scope in [Scope::Worker, Scope::Connector] {
+            let denial = check_scope(scope, command).unwrap_err();
+            assert_eq!(denial.rule, DenyRule::Scope, "{scope:?}");
+        }
+    }
+    let task = task(TaskState::Queued);
+    let everything_else = [
+        create(json!({ "range": "a..b" })),
+        claim(&task),
+        Command::Claim {
+            target: ClaimTarget::Next {
+                task_type: "notes".into(),
+            },
+        },
+        Command::Approve { id: task.id },
+        Command::Comment {
+            id: task.id,
+            body: "hi".into(),
+        },
+        Command::EnableWorker {
+            worker: WorkerId::from("drafters-1"),
+        },
+        Command::ChangePool {
+            pool: "drafters".into(),
+            changes: json!({ "scale": { "max": 9 } }),
+            reason: "more".into(),
+            channel: "cli".into(),
+            expected_revision: None,
+        },
+        Command::SetRung {
+            task_type: "notes".into(),
+            to: magent_core::Autonomy::L4,
+            reason: "trust me".into(),
+            channel: "cli".into(),
+            expected_revision: None,
+        },
+    ];
+    for command in &everything_else {
+        let denial = check_scope(Scope::Scaler, command).unwrap_err();
+        assert_eq!(denial.rule, DenyRule::Scope, "{}", command.name());
+    }
+
+    let scaler = Worker {
+        kind: WorkerKind::Scaler,
+        ..worker("scaler", &["drafters"])
+    };
+    let actor = Actor::Scaler {
+        name: "scaler".into(),
+    };
+    assert_eq!(
+        authorize_scaler(&actor, Scope::Scaler, Some(&scaler), "drafters"),
+        Ok(())
+    );
+    let other = authorize_scaler(&actor, Scope::Scaler, Some(&scaler), "unreal").unwrap_err();
+    assert_eq!(other.rule, DenyRule::NotScaler);
+    assert_eq!(other.rule.as_str(), "pool.not_scaler");
+    // A disabled scaler, a scaler record that is not the actor's, and any
+    // other actor are refused; the admin token is not.
+    let disabled = Worker {
+        status: WorkerStatus::Disabled,
+        ..scaler.clone()
+    };
+    assert!(authorize_scaler(&actor, Scope::Scaler, Some(&disabled), "drafters").is_err());
+    let someone = Actor::Scaler {
+        name: "other".into(),
+    };
+    assert!(authorize_scaler(&someone, Scope::Scaler, Some(&scaler), "drafters").is_err());
+    let agent_worker = worker("drafters", &["drafters"]);
+    assert!(
+        authorize_scaler(
+            &agent(&agent_worker),
+            Scope::Worker,
+            Some(&agent_worker),
+            "drafters"
+        )
+        .is_err()
+    );
+    assert!(authorize_scaler(&human(), Scope::Worker, None, "drafters").is_err());
+    assert_eq!(
+        authorize_scaler(&human(), Scope::Admin, None, "drafters"),
+        Ok(())
+    );
 }

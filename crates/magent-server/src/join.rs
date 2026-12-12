@@ -15,6 +15,7 @@ use std::path::Path;
 
 use magent_core::{Command, Event, NewWorker, Worker, WorkerId, WorkerStatus};
 use magent_policy::Scope;
+use magent_store::StoreError;
 use rustls_pki_types::CertificateDer;
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
@@ -165,19 +166,36 @@ impl App {
         if worker.status != WorkerStatus::Active {
             return Ok(Err(InviteRefusal::Disabled));
         }
+        let (code, expires_at) = self.open_join_code(&worker.id).await?;
+        Ok(Ok(Invite {
+            worker,
+            code,
+            expires_at,
+            events,
+            ca_fingerprint: self.ca_fingerprint(),
+        }))
+    }
+
+    /// Issue a one-time join code for an active worker: the secret, shown
+    /// once, and when it stops working. The board keeps only its hash, and
+    /// it replaces any code still waiting for that worker.
+    pub(crate) async fn open_join_code(
+        &self,
+        worker: &WorkerId,
+    ) -> Result<(String, OffsetDateTime), StoreError> {
         let code = NewToken::generate_with(JOIN_CODE_PREFIX);
         let now = self.now();
         let expires_at = now + Duration::minutes(JOIN_CODE_MINUTES);
         self.store()
-            .open_join_code(&code.hash, &worker.id, now, expires_at)
+            .open_join_code(&code.hash, worker, now, expires_at)
             .await?;
-        Ok(Ok(Invite {
-            worker,
-            code: code.secret,
-            expires_at,
-            events,
-            ca_fingerprint: self.tls_root().as_deref().and_then(pem_fingerprint),
-        }))
+        Ok((code.secret, expires_at))
+    }
+
+    /// The fingerprint of the TLS proxy's certificate authority, for a join
+    /// to pin, when `--tls-root` names one.
+    pub(crate) fn ca_fingerprint(&self) -> Option<String> {
+        self.tls_root().as_deref().and_then(pem_fingerprint)
     }
 
     /// Trade a join code for the worker's new token. The code is deleted

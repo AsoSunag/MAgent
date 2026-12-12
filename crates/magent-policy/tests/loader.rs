@@ -492,3 +492,21 @@ fn claim_requires_loads_checks_and_exports() {
         );
     }
 }
+
+/// Week 7, design decision 19: a scaler starts workers and never creates
+/// work, so no policy lets one create a task, and none lets one claim.
+#[test]
+fn a_scaler_never_creates_or_claims_a_task() {
+    let file = |create: &str, claim: &str| {
+        format!(
+            "type: chore\nautonomy: L2\ncreate:\n  kinds: [{create}]\n\
+             claim:\n  kinds: [{claim}]\nlease_seconds: 300\n\
+             input_schema:\n  type: object\n"
+        )
+    };
+    Policy::from_yaml(&file("human", "agent")).expect("loads");
+    let err = Policy::from_yaml(&file("human, scaler", "agent")).unwrap_err();
+    assert!(err.contains("create.kinds"), "{err}");
+    let err = Policy::from_yaml(&file("human", "agent, scaler")).unwrap_err();
+    assert!(err.contains("claim.kinds"), "{err}");
+}

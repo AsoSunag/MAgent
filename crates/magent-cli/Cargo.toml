@@ -31,8 +31,13 @@ sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "time", "process", "io-util"] }
 tracing-subscriber.workspace = true
+serde-saphyr.workspace = true
+# The process provider (week 7, design decision 19): the machine's CPUs and
+# free memory, and whether an instance it started still runs, and stopping
+# it, on Linux, macOS and Windows without unsafe code of our own.
+sysinfo.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

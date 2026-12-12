@@ -57,6 +57,10 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 # PEM certificates: the board fingerprints its TLS proxy's root for invites.
 rustls-pki-types = { version = "1.12", features = ["std"] }
 
+# The process provider's view of the machine and of the instances it
+# started (week 7, design decision 19): processes and memory only.
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+
 # Transcript redaction in the CLI (D8).
 regex = "1.13"
 

@@ -40,7 +40,7 @@ export const Event = z.looseObject({
 });
 export type Event = z.infer<typeof Event>;
 
-export const WorkerKind = z.enum(["agent", "human", "copilot", "connector"]);
+export const WorkerKind = z.enum(["agent", "human", "copilot", "connector", "scaler"]);
 
 /** A worker record, as `GET /inbox` names the one a token acts through. */
 export const Worker = z.looseObject({

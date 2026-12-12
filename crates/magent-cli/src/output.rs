@@ -145,6 +145,7 @@ pub fn actor(actor: &Actor) -> String {
         Actor::Human { id, .. } => format!("human:{id}"),
         Actor::Agent { worker, version } => format!("agent:{worker}@{version}"),
         Actor::Connector { name } => format!("connector:{name}"),
+        Actor::Scaler { name } => format!("scaler:{name}"),
         Actor::Pipeline { task } => format!("pipeline:{task}"),
         Actor::System => "system".to_owned(),
     }
@@ -389,6 +390,12 @@ pub fn event_line(event: &Event) -> String {
         EventKind::PoolChanged {
             reason, channel, ..
         } => format!("through {channel}: {reason}"),
+        EventKind::PoolScaled {
+            from,
+            to,
+            queued,
+            wanted,
+        } => format!("{from} -> {to} instances ({queued} queued, {wanted} wanted)"),
         EventKind::WorkerVersionChanged { from, to } => format!("{from} -> {to}"),
         EventKind::WorkerTokenRotated { token } => format!("token {token}"),
         EventKind::CommandRejected { rule, reason, .. } => format!("{rule}: {reason}"),

@@ -59,6 +59,89 @@ pub enum Top {
     /// Whether a board answers at its URL: exits 0 if it does. Needs no
     /// token; the Compose health check runs it.
     Health(HealthArgs),
+    /// Run the autoscaler: start and stop the pools' workers from the
+    /// queue, through their providers, with a scaler's token.
+    Scale(ScaleArgs),
+    /// Run the board and the autoscaler together on this machine, with the
+    /// process provider: `board up` and pools/*.yaml run every role, and
+    /// nothing idles when the queue is empty.
+    Up(Box<UpArgs>),
+    /// Answer one provider request on stdin: the providers built into the
+    /// board, which the scaler runs.
+    #[command(hide = true)]
+    Provider(ProviderArgs),
+}
+
+/// The limits and settings the scaler takes, for `board scale` and `board
+/// up` alike.
+#[derive(Debug, Clone, Args)]
+pub struct ScaleOptions {
+    /// What this machine lets the scaler use: scale.yaml in the current
+    /// folder by default, if it is there.
+    #[arg(long = "scale-config", value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// The most instances the process provider runs, all pools together.
+    /// Lowers scale.yaml's figure, never raises it.
+    #[arg(long, value_name = "N")]
+    pub max_instances: Option<u32>,
+    /// The CPUs the process provider may use. Lowers what was detected.
+    #[arg(long, value_name = "N")]
+    pub cpus: Option<f64>,
+    /// The memory the process provider may use, such as 6G. Lowers what was
+    /// detected.
+    #[arg(long, value_name = "AMOUNT")]
+    pub memory: Option<String>,
+    /// Where the providers keep their state: the instances they run, their
+    /// logs and their tokens.
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// How often the scaler looks at the queue, in milliseconds.
+    #[arg(long, default_value_t = 2000, value_parser = clap::value_parser!(u64).range(100..))]
+    pub interval_ms: u64,
+    /// How long a stopped instance has to finish, in seconds, before it is
+    /// killed.
+    #[arg(long, default_value_t = 10)]
+    pub grace_seconds: u64,
+    /// Scale only this pool. Repeatable; every pool the token may scale if
+    /// none is given.
+    #[arg(long = "pool", value_name = "NAME")]
+    pub scale_pools: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ScaleArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    #[command(flatten)]
+    pub options: ScaleOptions,
+    /// The board URL instances join and work through, when it is not the
+    /// one the scaler uses.
+    #[arg(long, value_name = "URL")]
+    pub instance_url: Option<String>,
+    /// Look once, make the changes it calls for, and exit.
+    #[arg(long)]
+    pub once: bool,
+    /// Stop every instance and disable its slot on the way out.
+    #[arg(long)]
+    pub stop_on_exit: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UpArgs {
+    #[command(flatten)]
+    pub serve: ServeArgs,
+    #[command(flatten)]
+    pub scale: ScaleOptions,
+    /// The scaler's worker id. `board up` registers it if it is new, lets
+    /// it scale every pool, and gives it a new token at each start.
+    #[arg(long, default_value = "scaler")]
+    pub scaler_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ProviderArgs {
+    /// The built-in provider: process or fake.
+    pub name: String,
 }
 
 /// Where the board is and who is asking. Global, so it may come before or
@@ -441,12 +524,13 @@ pub struct RegisterArgs {
     /// Defaults to OWNER-KIND, such as gautier-agent.
     #[arg(long)]
     pub id: Option<WorkerId>,
-    #[arg(long, value_parser = ["agent", "human", "copilot", "connector"])]
+    #[arg(long, value_parser = ["agent", "human", "copilot", "connector", "scaler"])]
     pub kind: String,
     /// The person responsible; a human or copilot worker acts as them.
     #[arg(long)]
     pub owner: String,
-    /// A task type the worker may claim. Repeatable.
+    /// A task type the worker may claim, or for a scaler a pool it may
+    /// scale. Repeatable.
     #[arg(long = "can", value_name = "TYPE")]
     pub capabilities: Vec<String>,
     /// A label, such as gpu=true or net=internal: a fact about the worker

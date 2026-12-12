@@ -1,6 +1,8 @@
 //! `board serve`: the HTTP API and the lease sweeper over one database.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +14,25 @@ use tracing_subscriber::EnvFilter;
 use crate::args::ServeArgs;
 use crate::secret_file::SecretFile;
 
+/// Work that runs beside the board, such as `board up`'s scaler: given the
+/// board, its address and a signal that turns `true` when the board is
+/// stopping. The board waits for it to finish before it stops serving, so
+/// it can still reach the API on its way out.
+pub type Alongside = Box<
+    dyn FnOnce(
+            App,
+            SocketAddr,
+            tokio::sync::watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
+        + Send,
+>;
+
 pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
+    serve_with(args, None).await
+}
+
+/// `board serve`, with `alongside` running beside it if given.
+pub async fn serve_with(args: ServeArgs, alongside: Option<Alongside>) -> anyhow::Result<ExitCode> {
     // Logs go to stderr; RUST_LOG overrides the level.
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -108,14 +128,27 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
     // the port from it when started with port 0.
     eprintln!("board: serving http://{addr}");
 
+    let (stopping, stop) = tokio::sync::watch::channel(false);
+    let beside = alongside.map(|work| tokio::spawn(work(app.clone(), addr, stop)));
+
     // The peer's address goes with each request, for the rate limits on
     // joins and failed tokens (week 6, design decision 17).
     let service = router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
     let served = axum::serve(listener, service)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             // If the signal handler cannot be installed, serve until killed.
             if tokio::signal::ctrl_c().await.is_err() {
                 std::future::pending::<()>().await;
+            }
+            // The work beside the board finishes first, while the board
+            // still answers it.
+            if let Some(beside) = beside {
+                let _ = stopping.send(true);
+                match beside.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => eprintln!("board: {err:#}"),
+                    Err(err) => eprintln!("board: {err}"),
+                }
             }
         })
         .await;

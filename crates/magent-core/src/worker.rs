@@ -19,6 +19,10 @@ pub enum WorkerKind {
     /// An intake from another system, such as GitHub Issues. Creates and
     /// comments on tasks; never claims.
     Connector,
+    /// The autoscaler (week 7, design decision 19). Its capabilities name
+    /// the pools it may scale, not task types: it starts and stops their
+    /// slots and reads demand, and does nothing else.
+    Scaler,
 }
 
 impl WorkerKind {
@@ -28,14 +32,16 @@ impl WorkerKind {
             WorkerKind::Human => "human",
             WorkerKind::Copilot => "copilot",
             WorkerKind::Connector => "connector",
+            WorkerKind::Scaler => "scaler",
         }
     }
 
-    pub const ALL: [WorkerKind; 4] = [
+    pub const ALL: [WorkerKind; 5] = [
         WorkerKind::Agent,
         WorkerKind::Human,
         WorkerKind::Copilot,
         WorkerKind::Connector,
+        WorkerKind::Scaler,
     ];
 }
 
@@ -173,8 +179,8 @@ impl Worker {
     ///
     /// An agent acts as itself at its registered version. A human or
     /// copilot acts as the person who owns it, with the worker attached, so
-    /// two workers of the same person are the same creator. A connector acts
-    /// under its worker id.
+    /// two workers of the same person are the same creator. A connector and
+    /// a scaler act under their worker id.
     pub fn actor(&self) -> Actor {
         match self.kind {
             WorkerKind::Agent => Actor::Agent {
@@ -186,6 +192,9 @@ impl Worker {
                 worker: Some(self.id.clone()),
             },
             WorkerKind::Connector => Actor::Connector {
+                name: self.id.to_string(),
+            },
+            WorkerKind::Scaler => Actor::Scaler {
                 name: self.id.to_string(),
             },
         }

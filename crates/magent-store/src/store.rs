@@ -1050,7 +1050,8 @@ pub(crate) async fn sync_lease(
         | EventKind::AutonomyChanged { .. }
         // Nor pool events.
         | EventKind::PoolCreated { .. }
-        | EventKind::PoolChanged { .. } => {}
+        | EventKind::PoolChanged { .. }
+        | EventKind::PoolScaled { .. } => {}
     }
     Ok(())
 }

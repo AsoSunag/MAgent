@@ -273,6 +273,17 @@ impl Pool {
         &self.file.scale
     }
 
+    /// What the provider needs to start one instance, as the pool holds it.
+    pub fn start(&self) -> &Map<String, Value> {
+        &self.file.start
+    }
+
+    /// What one instance needs from the machine, such as `cpus: 0.5`,
+    /// `memory: 512M` or `unreal: 1`; empty for the provider's default.
+    pub fn resources(&self) -> &BTreeMap<String, Value> {
+        &self.file.resources
+    }
+
     /// Whether an instance of the pool could take tasks of `task_type`.
     pub fn can_do(&self, task_type: &str) -> bool {
         self.file.worker.capabilities.iter().any(|c| c == task_type)

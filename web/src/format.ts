@@ -10,6 +10,8 @@ export function actorLabel(actor: Actor): string {
       return `${actor.worker} ${actor.version}`;
     case "connector":
       return `connector ${actor.name}`;
+    case "scaler":
+      return `scaler ${actor.name}`;
     case "pipeline":
       return `pipeline ${actor.task}`;
     case "system":

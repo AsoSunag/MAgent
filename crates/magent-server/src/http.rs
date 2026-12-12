@@ -30,6 +30,14 @@
 //! | `POST /policies`             | create a task type from the chore template; admin people only; 201 |
 //! | `GET /policies/{type}`       | one task type's policy document and its policy events |
 //! | `POST /policies/{type}/rung` | move the type to another rung, with a `reason`; admin people only |
+//! | `GET /pools`                 | every pool, for any valid token |
+//! | `GET /pools/{name}`          | one pool and its events |
+//! | `PATCH /pools/{name}`        | change a pool with a merge patch and a `reason`; admin people only |
+//! | `GET /pools/{name}/slots`    | the pool's slots: each one's worker, its status, the tasks it holds and since when it has been idle |
+//! | `POST /pools/{name}/slots/{n}/start` | bring slot n's worker in line with the pool, enable it, and answer with a one-time join `code`; the admin token or a scaler of the pool; 201 |
+//! | `POST /pools/{name}/slots/{n}/stop`  | disable slot n's worker, with a `reason`; the admin token or a scaler of the pool |
+//! | `POST /pools/{name}/scaled`  | record a scale step: `from`, `to`, `queued`, `wanted`; the admin token or a scaler of the pool |
+//! | `GET /demand`                | the queued and claimed work by type and requirements, with the workers and pools that could take it |
 //! | `GET /metrics/ladder`        | the ladder's counts and rates, as `board metrics --json`; `?type=` keeps one type |
 //! | `POST /session`              | sign a person in with their human worker's token; 201 with a session cookie |
 //! | `GET /session`               | the signed-in person, whether they are an `admin` person, and the session's CSRF token |
@@ -173,6 +181,10 @@ pub fn router(app: App) -> Router {
         .route("/policies/{type}/rung", post(set_rung))
         .route("/pools", get(list_pools))
         .route("/pools/{name}", get(show_pool).patch(change_pool))
+        .route("/pools/{name}/slots", get(pool_slots))
+        .route("/pools/{name}/slots/{slot}/start", post(start_slot))
+        .route("/pools/{name}/slots/{slot}/stop", post(stop_slot))
+        .route("/pools/{name}/scaled", post(record_scale))
         .route("/demand", get(show_demand))
         .route("/metrics/ladder", get(ladder_metrics))
         .route("/session", post(sign_in).get(show_session).delete(sign_out))
@@ -269,6 +281,19 @@ impl FromRequestParts<ApiState> for Caller {
             },
         };
         match principal {
+            // A scaler's token reads demand and pools and acts on its
+            // pools' slots; every other route is refused before it runs.
+            Some(principal)
+                if principal.scope == magent_policy::Scope::Scaler
+                    && !scaler_route(parts.uri.path()) =>
+            {
+                Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "policy.scope",
+                    "a scaler token reads demand and pools and starts and stops its pools' slots, \
+                     nothing else",
+                ))
+            }
             Some(principal) => {
                 let trusted = &state.app.limits().trusted_proxies;
                 let address = client_address(parts, trusted);
@@ -288,6 +313,13 @@ impl FromRequestParts<ApiState> for Caller {
             )),
         }
     }
+}
+
+/// Whether a scaler's token may reach `path` (week 7, design decision 19):
+/// demand and the pools' routes only. What it may do there is then the
+/// command's to check.
+fn scaler_route(path: &str) -> bool {
+    path == "/demand" || path == "/pools" || path.starts_with("/pools/")
 }
 
 /// The caller of a registry route: disable, enable, rotate-token, invite.
@@ -906,6 +938,18 @@ async fn run_with(
         Outcome::PoolAccepted { events, pool } => {
             let body = PoolCommandBody { pool, events };
             Ok((success, Json(body)).into_response())
+        }
+        Outcome::SlotAccepted {
+            events,
+            worker,
+            join,
+        } => {
+            let body = SlotCommandBody {
+                worker,
+                events,
+                join,
+            };
+            Ok((success, [no_store()], Json(body)).into_response())
         }
         Outcome::NothingToClaim => Ok(StatusCode::NO_CONTENT.into_response()),
         Outcome::WorkerAccepted {
@@ -1648,6 +1692,136 @@ async fn change_pool(
         expected_revision,
     };
     run(&state, principal, command, StatusCode::OK).await
+}
+
+/// What a slot command returns: the slot's worker, what bringing it in
+/// line wrote, and for a start the one-time `code` its instance joins with.
+#[derive(Serialize)]
+struct SlotCommandBody {
+    worker: Option<Worker>,
+    events: Vec<Event>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    join: Option<crate::pools::SlotJoin>,
+}
+
+/// The pool's slots, for the scaler and any valid token.
+async fn pool_slots(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<crate::pools::SlotView>>, ApiError> {
+    let Some(record) = state.app.store().pool(&name).await? else {
+        return Err(unknown_pool(&name));
+    };
+    // A scaler token reads the slots of the pools it scales, and no
+    // other: that is how a scaler learns, before it starts anything,
+    // which pools to leave alone.
+    if principal.scope == magent_policy::Scope::Scaler {
+        let scaler = match &principal.actor {
+            Actor::Scaler { name } => state.app.store().worker(&WorkerId(name.clone())).await?,
+            _ => None,
+        };
+        magent_policy::authorize_scaler(&principal.actor, principal.scope, scaler.as_ref(), &name)
+            .map_err(|denial| {
+                ApiError::new(StatusCode::FORBIDDEN, denial.rule.as_str(), denial.reason)
+            })?;
+    }
+    let pool = magent_policy::Pool::from_value(&record.pool).map_err(|err| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "pool.invalid",
+            format!("the pool on record no longer loads: {err}"),
+        )
+    })?;
+    Ok(Json(state.app.slots(&pool).await?))
+}
+
+/// A slot number in a path: a positive whole number.
+fn slot_number(raw: &str) -> Result<u32, ApiError> {
+    raw.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            format!("slot: a number from 1, not {raw:?}"),
+        )
+    })
+}
+
+/// `POST /pools/{name}/slots/{n}/start`: bring the slot's worker in line
+/// and issue the join code its instance trades for a token.
+async fn start_slot(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path((name, slot)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let slot = slot_number(&slot)?;
+    if state.app.store().pool(&name).await?.is_none() {
+        return Err(unknown_pool(&name));
+    }
+    let command = Command::StartSlot { pool: name, slot };
+    run(&state, principal, command, StatusCode::CREATED).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopSlotBody {
+    reason: String,
+}
+
+/// `POST /pools/{name}/slots/{n}/stop`: disable the slot's worker, which
+/// revokes its token and releases its claims.
+async fn stop_slot(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path((name, slot)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let slot = slot_number(&slot)?;
+    let StopSlotBody { reason } = parse(&body)?;
+    if state.app.store().pool(&name).await?.is_none() {
+        return Err(unknown_pool(&name));
+    }
+    let command = Command::StopSlot {
+        pool: name,
+        slot,
+        reason,
+    };
+    run(&state, principal, command, StatusCode::OK).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordScaleBody {
+    from: u32,
+    to: u32,
+    queued: u64,
+    wanted: u32,
+}
+
+/// `POST /pools/{name}/scaled`: the scaler's record of a scale step.
+async fn record_scale(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let RecordScaleBody {
+        from,
+        to,
+        queued,
+        wanted,
+    } = parse(&body)?;
+    if state.app.store().pool(&name).await?.is_none() {
+        return Err(unknown_pool(&name));
+    }
+    let command = Command::RecordScale {
+        pool: name,
+        from,
+        to,
+        queued,
+        wanted,
+    };
+    run(&state, principal, command, StatusCode::CREATED).await
 }
 
 /// The queued and claimed work, grouped by type and requirements, with

@@ -28,12 +28,13 @@ export type Actor =
   | { kind: "human"; id: string; worker?: string }
   | { kind: "agent"; worker: string; version: string }
   | { kind: "connector"; name: string }
+  | { kind: "scaler"; name: string }
   | { kind: "pipeline"; task: string }
   | { kind: "system" };
 
 export interface Worker {
   id: string;
-  kind: "agent" | "human" | "copilot" | "connector";
+  kind: "agent" | "human" | "copilot" | "connector" | "scaler";
   owner: string;
   capabilities: string[];
   /** Set by an admin (week 7): facts about the worker that tasks can require. */

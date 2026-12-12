@@ -419,6 +419,11 @@ impl Policy {
         if file.claim.kinds.is_empty() {
             return Err("claim.kinds: must name at least one actor kind".to_owned());
         }
+        // A scaler starts workers; it never creates work (design decision
+        // 19), and its token could not anyway.
+        if file.create.kinds.contains(&ActorKind::Scaler) {
+            return Err("create.kinds: a scaler never creates tasks".to_owned());
+        }
         // decide() hands a lease only to an actor with a worker record: an
         // agent, or a person acting through a human or copilot worker (week 2
         // change A). Any other kind here could never claim: say so now.
