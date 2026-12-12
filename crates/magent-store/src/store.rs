@@ -63,11 +63,11 @@ pub struct SampleGuard {
     pub prior: u64,
 }
 
-/// How many L3 results of a type the log holds.
 /// How many queued tasks a claim of the next task reads at a time while it
 /// looks for one the worker's labels match (week 7).
 pub const QUEUE_WINDOW: i64 = 200;
 
+/// How many L3 results of a type the log holds.
 const COUNT_L3_RESULTS: &str = "SELECT COUNT(*) FROM events e JOIN tasks t ON t.id = e.stream_id \
      WHERE e.stream = 'task' AND e.kind = 'result_submitted' AND t.task_type = ? \
      AND json_extract(e.payload, '$.autonomy') = 'L3'";
