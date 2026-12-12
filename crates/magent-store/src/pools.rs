@@ -106,7 +106,6 @@ impl Store {
             .collect()
     }
 
-    /// The events of one pool's stream, refusals included, in order.
     /// The limit that holds the pool below what its queue asks for, as the
     /// log last recorded it: the `limit` of its latest `pool_capped`, or
     /// `None` if there is none or a `pool_uncapped` came after it (week 7,
@@ -127,6 +126,7 @@ impl Store {
         )
     }
 
+    /// The events of one pool's stream, refusals included, in order.
     pub async fn pool_events(&self, name: &str) -> Result<Vec<Event>, StoreError> {
         sqlx::query_as::<_, EventRow>(select_events!(
             "WHERE stream = 'pool' AND stream_id = ? ORDER BY seq"
