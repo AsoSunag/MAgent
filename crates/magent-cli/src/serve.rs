@@ -28,6 +28,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<ExitCode> {
     let config = Config {
         database: args.db.clone(),
         policies: args.policies.clone(),
+        pools: Some(args.pools.clone()),
         data_dir: args
             .data_dir
             .clone()

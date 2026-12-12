@@ -335,6 +335,7 @@ impl Store {
                 task_id,
                 worker_id: None,
                 policy: None,
+                pool: None,
                 version,
                 at: new.at,
                 actor: new.actor,
@@ -368,6 +369,7 @@ impl Store {
                 task_id: Some(child.id),
                 worker_id: None,
                 policy: None,
+                pool: None,
                 version: Some(1),
                 at: child.event.at,
                 actor: child.event.actor,
@@ -479,6 +481,32 @@ impl Store {
             .await?
             .into_iter()
             .map(Task::try_from)
+            .collect()
+    }
+
+    /// When each queued task last joined the queue (week 7, `GET /demand`):
+    /// the time of its latest event that leaves a task queued, its create,
+    /// its unblock, a released or expired lease, or a rejected result.
+    pub async fn queued_since(&self) -> Result<BTreeMap<TaskId, OffsetDateTime>, StoreError> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT e.stream_id, e.at FROM events e JOIN ( \
+                 SELECT stream_id, MAX(seq) AS seq FROM events \
+                 WHERE stream = 'task' AND version IS NOT NULL \
+                   AND kind IN ('task_created', 'task_unblocked', 'lease_released', \
+                                'lease_expired', 'result_rejected') \
+                   AND stream_id IN (SELECT id FROM tasks WHERE state = 'queued') \
+                 GROUP BY stream_id \
+             ) last ON e.seq = last.seq",
+        )
+        .fetch_all(&self.read)
+        .await?;
+        rows.into_iter()
+            .map(|(id, at)| {
+                let id = parse_id::<TaskId>("events", &id)?;
+                let at = OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
+                    .map_err(|e| StoreError::corrupt("events", format!("at {at:?}: {e}")))?;
+                Ok((id, at))
+            })
             .collect()
     }
 
@@ -804,6 +832,7 @@ async fn write_system(
         task_id: Some(task.id),
         worker_id: None,
         policy: None,
+        pool: None,
         version: Some(task.version + 1),
         at,
         actor: Actor::System,
@@ -1018,7 +1047,10 @@ pub(crate) async fn sync_lease(
         | EventKind::WorkerTokenRotated { .. }
         // Nor does it take policy events.
         | EventKind::PolicyCreated { .. }
-        | EventKind::AutonomyChanged { .. } => {}
+        | EventKind::AutonomyChanged { .. }
+        // Nor pool events.
+        | EventKind::PoolCreated { .. }
+        | EventKind::PoolChanged { .. } => {}
     }
     Ok(())
 }

@@ -56,6 +56,7 @@ async fn migrations_run_on_a_fresh_file() {
             "join_codes",
             "leases",
             "policies",
+            "pools",
             "sessions",
             "tasks",
             "tokens",

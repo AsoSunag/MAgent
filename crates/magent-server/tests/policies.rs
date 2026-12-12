@@ -35,6 +35,7 @@ async fn open(dir: &TempDir, policies: &Path) -> App {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies: policies.to_path_buf(),
+        pools: None,
     };
     App::open(&config, clock).await.unwrap()
 }

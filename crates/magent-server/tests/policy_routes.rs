@@ -49,6 +49,7 @@ async fn board() -> Board {
         data_dir: dir.path().join("board.data"),
         admins: vec![HUMAN.to_owned()],
         policies: repo("policies"),
+        pools: None,
     };
     let app = App::open(&config, clock).await.unwrap();
     let admin = app.bootstrap_admin().await.unwrap().unwrap();

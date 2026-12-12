@@ -12,13 +12,18 @@
 
 mod authorize;
 mod policy;
+mod pool;
 
 pub use authorize::{
-    Decision, Denial, DenyRule, Scope, authorize, authorize_as, authorize_policy, check_scope,
-    check_transcript_read,
+    Decision, Denial, DenyRule, Scope, authorize, authorize_as, authorize_policy, authorize_pool,
+    check_scope, check_transcript_read, may_claim,
 };
 pub use policy::{
     ApproveRule, ClaimRule, CreateRule, GithubIntake, IntakeRule, LoadError, MAX_DESCRIPTION_CHARS,
     MAX_LEASE_SECONDS, Policy, PolicyError, PolicySet, ReadRule, ReviewRule, Schema, SpawnRule,
     TEMPLATE_LEASE_SECONDS, TranscriptsRule, check_rung, check_type_name,
+};
+pub use pool::{
+    MAX_POOL_NAME, MAX_POOL_SIZE, Pool, PoolLoadError, PoolSet, ScaleRule, WorkerTemplate,
+    check_pool_name, merge_patch,
 };

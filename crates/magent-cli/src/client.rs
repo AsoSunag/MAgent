@@ -14,8 +14,8 @@ use time::OffsetDateTime;
 
 use crate::args::{
     ApproveArgs, ClaimArgs, CreateArgs, HealthArgs, HeartbeatArgs, Inputs, LeaseArgs,
-    PolicyCreateArgs, PolicyRungArgs, RegisterArgs, RejectArgs, Remote, SubmitArgs, TaskArgs,
-    TaskCommand, UpdateArgs, WorkerArgs, WorkerCommand,
+    PolicyCreateArgs, PolicyRungArgs, PoolChangeArgs, PoolShowArgs, RegisterArgs, RejectArgs,
+    Remote, SubmitArgs, TaskArgs, TaskCommand, UpdateArgs, WorkerArgs, WorkerCommand,
 };
 use crate::claim::{self, ClaimFile};
 use crate::net;
@@ -801,6 +801,190 @@ pub async fn policy_rung(args: PolicyRungArgs) -> anyhow::Result<ExitCode> {
             "{} is now at {:?} (revision {})",
             r.policy.task_type, r.policy.autonomy, r.policy.revision
         )
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---- pools and demand (week 7, design decision 19) -------------------------
+
+#[derive(serde::Deserialize)]
+struct PoolView {
+    name: String,
+    pool: Value,
+    revision: u64,
+}
+
+/// One line per pool: name, provider, size limits, capabilities, labels.
+fn pool_line(view: &PoolView) -> String {
+    let pool = &view.pool;
+    let text = |v: &Value| v.as_str().unwrap_or("?").to_owned();
+    let list = |v: &Value| {
+        v.as_array()
+            .map(|a| a.iter().map(text).collect::<Vec<_>>().join(","))
+            .unwrap_or_default()
+    };
+    let scale = &pool["scale"];
+    let mut line = format!(
+        "{:<20} {:<8} min {} max {}  {}",
+        view.name,
+        text(&pool["provider"]),
+        scale["min"],
+        scale["max"],
+        list(&pool["worker"]["capabilities"]),
+    );
+    if let Some(labels) = pool["worker"]["labels"].as_object()
+        && !labels.is_empty()
+    {
+        let labels = labels
+            .iter()
+            .map(|(k, v)| format!("{k}={}", text(v)))
+            .collect::<Vec<_>>()
+            .join(",");
+        line.push_str(&format!("  [{labels}]"));
+    }
+    line
+}
+
+pub async fn pool_list(remote: Remote) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&remote)?;
+    let reply = client.fetch(Method::GET, "/pools", &[], None).await?;
+    client.print(&reply, |pools: Vec<PoolView>| {
+        if pools.is_empty() {
+            return "no pools".to_owned();
+        }
+        pools.iter().map(pool_line).collect::<Vec<_>>().join("\n")
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(serde::Deserialize)]
+struct PoolDetail {
+    #[serde(flatten)]
+    view: PoolView,
+    events: Vec<Event>,
+}
+
+pub async fn pool_show(args: PoolShowArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    let path = format!("/pools/{}", args.name);
+    let reply = client.fetch(Method::GET, &path, &[], None).await?;
+    client.print(&reply, |detail: PoolDetail| {
+        let mut out = format!(
+            "{}\nrevision {}\n{}\n",
+            pool_line(&detail.view),
+            detail.view.revision,
+            serde_json::to_string_pretty(&detail.view.pool).unwrap_or_default()
+        );
+        for event in &detail.events {
+            out.push_str(&output::event_line(event));
+            out.push('\n');
+        }
+        out
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(serde::Deserialize)]
+struct PoolReply {
+    pool: PoolView,
+}
+
+pub async fn pool_change(args: PoolChangeArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    let changes = crate::pool::changes(
+        args.min,
+        args.max,
+        args.tasks_per_worker,
+        args.idle_seconds,
+        &args.set,
+    )?;
+    let mut body = json!({
+        "changes": changes,
+        "reason": args.reason,
+        "channel": "cli",
+    });
+    if let Some(revision) = args.expected_revision {
+        body["expected_revision"] = revision.into();
+    }
+    let path = format!("/pools/{}", args.name);
+    let reply = client.fetch(Method::PATCH, &path, &[], Some(body)).await?;
+    client.print(&reply, |r: PoolReply| {
+        format!("{}\nrevision {}", pool_line(&r.pool), r.pool.revision)
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(serde::Deserialize)]
+struct DemandView {
+    groups: Vec<DemandGroupView>,
+    pools: Vec<PoolDemandView>,
+}
+
+#[derive(serde::Deserialize)]
+struct DemandGroupView {
+    task_type: String,
+    requires: Vec<String>,
+    queued: u64,
+    claimed: u64,
+    #[serde(default)]
+    oldest_wait_seconds: Option<i64>,
+    workers: Vec<String>,
+    pools: Vec<String>,
+    #[serde(default)]
+    unmatched: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct PoolDemandView {
+    pool: String,
+    min: u32,
+    max: u32,
+    queued: u64,
+    wanted: u32,
+}
+
+pub async fn demand(remote: Remote) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&remote)?;
+    let reply = client.fetch(Method::GET, "/demand", &[], None).await?;
+    client.print(&reply, |d: DemandView| {
+        let mut lines = Vec::new();
+        if d.groups.is_empty() {
+            lines.push("nothing queued or claimed".to_owned());
+        }
+        for g in &d.groups {
+            let requires = if g.requires.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", g.requires.join(", "))
+            };
+            let wait = g
+                .oldest_wait_seconds
+                .map(|s| format!(", oldest {s}s"))
+                .unwrap_or_default();
+            let who = if g.unmatched {
+                "unmatched: no worker or pool can take these".to_owned()
+            } else {
+                let mut who = Vec::new();
+                if !g.workers.is_empty() {
+                    who.push(format!("workers {}", g.workers.join(",")));
+                }
+                if !g.pools.is_empty() {
+                    who.push(format!("pools {}", g.pools.join(",")));
+                }
+                who.join("; ")
+            };
+            lines.push(format!(
+                "{}{requires}: {} queued, {} claimed{wait}  {who}",
+                g.task_type, g.queued, g.claimed
+            ));
+        }
+        for p in &d.pools {
+            lines.push(format!(
+                "pool {}: {} queued, wants {} (min {}, max {})",
+                p.pool, p.queued, p.wanted, p.min, p.max
+            ));
+        }
+        lines.join("\n")
     })?;
     Ok(ExitCode::SUCCESS)
 }

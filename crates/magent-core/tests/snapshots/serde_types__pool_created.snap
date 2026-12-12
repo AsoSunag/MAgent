@@ -1,0 +1,45 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: event
+---
+{
+  "seq": 1,
+  "id": "01M9AE35M000000000000009RH",
+  "task_id": null,
+  "pool": "drafters",
+  "version": 1,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "system"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "pool_created",
+    "pool": {
+      "pool": "drafters",
+      "provider": "docker",
+      "scale": {
+        "cooldown_seconds": 30,
+        "idle_seconds": 300,
+        "max": 3,
+        "min": 0,
+        "tasks_per_worker": 1
+      },
+      "start": {
+        "image": "ghcr.io/asosunag/magent-demo:1.3.0"
+      },
+      "worker": {
+        "capabilities": [
+          "release-notes.draft"
+        ],
+        "kind": "agent",
+        "labels": {
+          "model": "opus",
+          "net": "internal"
+        },
+        "owner": "gautier"
+      }
+    },
+    "source": "pools/drafters.yaml"
+  }
+}

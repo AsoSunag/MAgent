@@ -34,9 +34,10 @@ pub async fn replay(args: ReplayArgs) -> anyhow::Result<ExitCode> {
             let tasks = store.replay().await?.len();
             let workers = store.replay_workers().await?.len();
             let policies = store.replay_policies().await?.len();
+            let pools = store.replay_pools().await?.len();
             println!(
-                "ok: the tasks, workers and policies tables match the event log \
-                 ({tasks} tasks, {workers} workers, {policies} policies)"
+                "ok: the tasks, workers, policies and pools tables match the event log \
+                 ({tasks} tasks, {workers} workers, {policies} policies, {pools} pools)"
             );
             ExitCode::SUCCESS
         } else {
@@ -50,6 +51,12 @@ pub async fn replay(args: ReplayArgs) -> anyhow::Result<ExitCode> {
                 types
                     .iter()
                     .map(|t| format!("policy {t}"))
+                    .collect::<Vec<_>>()
+            };
+            let pools = |names: &[String]| {
+                names
+                    .iter()
+                    .map(|n| format!("pool {n}"))
                     .collect::<Vec<_>>()
             };
             for (what, ids) in [
@@ -80,6 +87,15 @@ pub async fn replay(args: ReplayArgs) -> anyhow::Result<ExitCode> {
                     "changed (differs from the log)",
                     policies(&diff.changed_policies),
                 ),
+                (
+                    "missing (in the log, not the table)",
+                    pools(&diff.missing_pools),
+                ),
+                (
+                    "extra (in the table, not the log)",
+                    pools(&diff.extra_pools),
+                ),
+                ("changed (differs from the log)", pools(&diff.changed_pools)),
             ] {
                 for id in ids {
                     println!("{what}: {id}");
@@ -91,9 +107,9 @@ pub async fn replay(args: ReplayArgs) -> anyhow::Result<ExitCode> {
     } else {
         let rebuilt = store.rebuild_projection().await?;
         println!(
-            "rebuilt the tasks, workers and policies tables from the event log \
-             ({} tasks, {} workers, {} policies)",
-            rebuilt.tasks, rebuilt.workers, rebuilt.policies
+            "rebuilt the tasks, workers, policies and pools tables from the event log \
+             ({} tasks, {} workers, {} policies, {} pools)",
+            rebuilt.tasks, rebuilt.workers, rebuilt.policies, rebuilt.pools
         );
         ExitCode::SUCCESS
     };

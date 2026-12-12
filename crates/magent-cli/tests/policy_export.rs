@@ -39,6 +39,7 @@ async fn seeded_board(dir: &Path) -> PathBuf {
         data_dir: dir.join("board.data"),
         admins: Vec::new(),
         policies: repo("policies"),
+        pools: None,
     };
     let app = App::open(&config, Arc::new(SystemClock)).await.unwrap();
     let translate = app.store().policy("translate").await.unwrap().unwrap();

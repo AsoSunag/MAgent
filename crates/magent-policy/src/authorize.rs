@@ -61,6 +61,10 @@ pub enum DenyRule {
     /// A policy command whose result would not be a valid policy: a bad
     /// name, a bad schema, a rung above L2 with no output schema.
     InvalidPolicy,
+    /// A pool change that leaves a pool no file could hold (week 7).
+    InvalidPool,
+    /// A pool command names a pool the board does not have (week 7).
+    UnknownPool,
 }
 
 impl DenyRule {
@@ -82,6 +86,8 @@ impl DenyRule {
             DenyRule::TranscriptReader => "policy.transcript_read",
             DenyRule::NotAdmin => "policy.admin_only",
             DenyRule::InvalidPolicy => "policy.invalid_policy",
+            DenyRule::InvalidPool => "pool.invalid",
+            DenyRule::UnknownPool => "pool.unknown",
         }
     }
 
@@ -94,6 +100,8 @@ impl DenyRule {
                 | DenyRule::InputSchema
                 | DenyRule::OutputSchema
                 | DenyRule::InvalidPolicy
+                | DenyRule::InvalidPool
+                | DenyRule::UnknownPool
         )
     }
 }
@@ -117,6 +125,16 @@ impl Denial {
     /// The refusal for a policy command whose result is not a valid policy.
     pub fn invalid_policy(reason: impl Into<String>) -> Self {
         Denial::new(DenyRule::InvalidPolicy, reason)
+    }
+
+    /// A pool change that would leave a pool no file could hold.
+    pub fn invalid_pool(reason: impl Into<String>) -> Self {
+        Denial::new(DenyRule::InvalidPool, reason)
+    }
+
+    /// A pool command for a pool the board does not have.
+    pub fn unknown_pool(pool: &str) -> Self {
+        Denial::new(DenyRule::UnknownPool, format!("no pool named {pool:?}"))
     }
 
     /// The `command_rejected` event that records this refusal.
@@ -192,6 +210,23 @@ pub fn check_scope(scope: Scope, command: &Command) -> Result<(), Denial> {
 /// UI, or through their copilot, which acts as its owner. Never an agent, a
 /// connector or a pipeline, however the policy reads.
 pub fn authorize_policy(actor: &Actor, scope: Scope, admins: &[String]) -> Result<(), Denial> {
+    authorize_admin_person(actor, scope, admins, "change task types")
+}
+
+/// May `actor`, holding a token of `scope`, change a pool (week 7, design
+/// decision 19)? The same rule as [`authorize_policy`]: only an admin
+/// person, at the CLI, in the UI, or through their copilot over MCP with a
+/// confirm. Never an agent, a connector, or the scaler.
+pub fn authorize_pool(actor: &Actor, scope: Scope, admins: &[String]) -> Result<(), Denial> {
+    authorize_admin_person(actor, scope, admins, "change pools")
+}
+
+fn authorize_admin_person(
+    actor: &Actor,
+    scope: Scope,
+    admins: &[String],
+    what: &str,
+) -> Result<(), Denial> {
     if scope == Scope::Admin {
         return Ok(());
     }
@@ -199,12 +234,12 @@ pub fn authorize_policy(actor: &Actor, scope: Scope, admins: &[String]) -> Resul
         Actor::Human { id, .. } if admins.iter().any(|admin| admin == id) => Ok(()),
         Actor::Human { id, .. } => Err(Denial::new(
             DenyRule::NotAdmin,
-            format!("only an admin person can change task types, and {id} is not one"),
+            format!("only an admin person can {what}, and {id} is not one"),
         )),
         other => Err(Denial::new(
             DenyRule::NotAdmin,
             format!(
-                "only an admin person can change task types, and this {} is not a person",
+                "only an admin person can {what}, and this {} is not a person",
                 other.kind().as_str()
             ),
         )),
@@ -275,6 +310,10 @@ fn check(
             ),
         ));
     }
+    // A claim's rights depend on the type, not on which task of it.
+    if let Command::Claim { .. } = command {
+        return check_may_claim(actor, policy, worker);
+    }
 
     let worker = known_worker(actor, worker)?;
     let kind = actor.kind();
@@ -305,6 +344,7 @@ fn check(
         // Any actor the board knows may comment; an agent's worker was
         // checked above.
         Command::Comment { .. } => return Ok(()),
+        // A claim returned above, through check_may_claim.
         Command::Claim { .. }
         | Command::Heartbeat { .. }
         | Command::Release { .. }
@@ -319,7 +359,7 @@ fn check(
         | Command::EnableWorker { .. }
         | Command::RotateToken { .. } => return check_scope(scope, command),
         // A policy command names no task's policy: see authorize_policy.
-        Command::CreateTaskType { .. } | Command::SetRung { .. } => {
+        Command::CreateTaskType { .. } | Command::SetRung { .. } | Command::ChangePool { .. } => {
             return Err(Denial::new(
                 DenyRule::NotAdmin,
                 "a policy command is authorised by authorize_policy, against the board's admins",
@@ -339,15 +379,6 @@ fn check(
 
     match command {
         Command::Create(new) => check_inputs(policy, &new.inputs),
-        Command::Claim { .. } => {
-            // Agents and people claim (change A); either acts through a
-            // worker record, checked both ways. A person with no record
-            // cannot claim.
-            let worker = worker.ok_or_else(|| {
-                Denial::new(DenyRule::UnknownWorker, "a claim needs a registered worker")
-            })?;
-            check_claim(policy, worker)
-        }
         Command::Submit { result, .. } => match policy.output_schema() {
             Some(schema) => schema.check(result).map_err(|reason| {
                 Denial::new(
@@ -361,8 +392,10 @@ fn check(
             let task = task.expect("a task command reaches here with its task");
             check_review(command, actor, scope, task, policy, worker)
         }
-        // Update and cancel returned after the creator check.
-        Command::Update { .. }
+        // Update and cancel returned after the creator check, a claim
+        // before the actor kind.
+        Command::Claim { .. }
+        | Command::Update { .. }
         | Command::Cancel { .. }
         | Command::Comment { .. }
         | Command::Heartbeat { .. }
@@ -377,7 +410,8 @@ fn check(
         | Command::EnableWorker { .. }
         | Command::RotateToken { .. }
         | Command::CreateTaskType { .. }
-        | Command::SetRung { .. } => Ok(()),
+        | Command::SetRung { .. }
+        | Command::ChangePool { .. } => Ok(()),
     }
 }
 
@@ -407,6 +441,38 @@ fn known_worker<'w>(
         ));
     }
     Ok(Some(worker))
+}
+
+/// May `actor`, through `worker`, claim tasks of the policy's type? The
+/// rights [`authorize`] checks on a claim, which depend on the type alone:
+/// a claim of the next task over several types asks this of each type
+/// before it reads the queue, so a type the actor may not claim does not
+/// hide the others.
+pub fn may_claim(actor: &Actor, policy: &Policy, worker: Option<&Worker>) -> Decision {
+    match check_may_claim(actor, policy, worker) {
+        Ok(()) => Decision::Allow,
+        Err(denial) => Decision::Deny(denial),
+    }
+}
+
+fn check_may_claim(actor: &Actor, policy: &Policy, worker: Option<&Worker>) -> Result<(), Denial> {
+    let worker = known_worker(actor, worker)?;
+    let kind = actor.kind();
+    if !policy.claim().kinds.contains(&kind) {
+        return Err(Denial::new(
+            DenyRule::ActorKind,
+            format!(
+                "{} actors cannot claim {} tasks",
+                kind.as_str(),
+                policy.task_type()
+            ),
+        ));
+    }
+    // Agents and people claim (change A); either acts through a worker
+    // record, checked both ways. A person with no record cannot claim.
+    let worker = worker
+        .ok_or_else(|| Denial::new(DenyRule::UnknownWorker, "a claim needs a registered worker"))?;
+    check_claim(policy, worker)
 }
 
 /// A claim is checked both ways: the type's policy must allow the worker,

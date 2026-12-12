@@ -78,6 +78,7 @@ async fn api_with(extra: &str) -> Api {
     let config = Config {
         database: dir.path().join("board.sqlite"),
         policies,
+        pools: None,
         data_dir: data.clone(),
         admins: Vec::new(),
     };

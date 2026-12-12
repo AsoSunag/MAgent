@@ -42,11 +42,17 @@ pub enum Top {
     Redact(RedactStdinArgs),
     /// Register workers and change them: the admin token's commands.
     Worker(WorkerArgs),
-    /// Check the tasks, workers and policies tables against the event log,
-    /// or rebuild them.
+    /// Check the tasks, workers, policies and pools tables against the
+    /// event log, or rebuild them.
     Replay(ReplayArgs),
     /// The task types' policies, as the board's event log holds them.
     Policy(PolicyArgs),
+    /// The pools of workers a scaler may start, as the board's event log
+    /// holds them.
+    Pool(PoolArgs),
+    /// The queued and claimed work, grouped by task type and requirements,
+    /// with the workers and pools that could take it.
+    Demand(Remote),
     /// Approval and rework rates per task type and worker version, read
     /// from the event log.
     Metrics(MetricsArgs),
@@ -96,6 +102,11 @@ pub struct ServeArgs {
     /// The directory of task type policies.
     #[arg(long, default_value = "policies")]
     pub policies: PathBuf,
+    /// The directory of pool files, one per pool. They seed the board's
+    /// pools the way policy files seed its types; a missing directory
+    /// seeds none.
+    #[arg(long, default_value = "pools")]
+    pub pools: PathBuf,
     /// Where uploaded session transcripts are kept. Defaults to the
     /// database's name with a .data extension, such as board.data.
     #[arg(long)]
@@ -608,6 +619,86 @@ pub struct PolicyRungArgs {
 }
 
 const RUNGS: [&str; 5] = ["L0", "L1", "L2", "L3", "L4"];
+
+#[derive(Debug, Args)]
+pub struct PoolArgs {
+    #[command(subcommand)]
+    pub command: PoolCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PoolCommand {
+    /// Every pool on the board, with its provider, capabilities, labels
+    /// and size limits.
+    List(Remote),
+    /// One pool as the board holds it, and its history.
+    Show(PoolShowArgs),
+    /// Change a pool on a running board: its size limits, or any field with
+    /// --set. The board records who, why and the channel. Admin people only
+    /// (`board serve --admin`).
+    Change(PoolChangeArgs),
+    /// Write the board's pools as pool files, one per pool, so git keeps a
+    /// copy of what the log holds. Reads the database read-only, so it
+    /// runs beside the server.
+    Export(PoolExportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PoolShowArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    #[arg(value_name = "POOL")]
+    pub name: String,
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("change").required(true).multiple(true)
+    .args(["min", "max", "tasks_per_worker", "idle_seconds", "set"])))]
+pub struct PoolChangeArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    #[arg(value_name = "POOL")]
+    pub name: String,
+    /// The fewest instances to keep running (scale.min).
+    #[arg(long)]
+    pub min: Option<u32>,
+    /// The most instances (scale.max).
+    #[arg(long)]
+    pub max: Option<u32>,
+    /// Queued tasks one instance takes on (scale.tasks_per_worker).
+    #[arg(long)]
+    pub tasks_per_worker: Option<u32>,
+    /// Stop an instance idle this long (scale.idle_seconds).
+    #[arg(long)]
+    pub idle_seconds: Option<u64>,
+    /// Any other field, by its dotted path in the pool file, as
+    /// PATH=VALUE: `worker.labels.gpu=true`, `scale.cooldown_seconds=60`.
+    /// VALUE is read as JSON when it is valid JSON, else as text; `null`
+    /// removes the field. Repeatable.
+    #[arg(long, value_name = "PATH=VALUE")]
+    pub set: Vec<String>,
+    /// Why, for the pool's history.
+    #[arg(long)]
+    pub reason: String,
+    /// The pool's revision you decided on (`board pool show`): refused if
+    /// someone changed the pool since.
+    #[arg(long)]
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolExportArgs {
+    /// The SQLite database file.
+    #[arg(long, default_value = "board.sqlite")]
+    pub db: PathBuf,
+    /// Where to write `<pool>.yaml`, replacing a file of that name; `-`
+    /// prints every pool to stdout instead, as YAML documents.
+    #[arg(long, default_value = "pools")]
+    pub dir: PathBuf,
+    /// Only this pool.
+    #[arg(long = "pool", value_name = "POOL")]
+    pub pool: Option<String>,
+}
 
 #[derive(Debug, Args)]
 pub struct PolicyExportArgs {

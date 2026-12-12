@@ -9,7 +9,7 @@ import { href, parseRoute } from "../src/router";
 import { changes, schemaFromFields, validTypeName } from "../src/views/ladder";
 import { progress, runTrees } from "../src/views/runs";
 import { isPerson, submissions, traceHref, unmatchedNote } from "../src/views/task";
-import { holders, joinCommand, labelPairs, lastSeen, location, workerState } from "../src/views/workers";
+import { holders, joinCommand, labelPairs, lastSeen, location, poolSize, workerState } from "../src/views/workers";
 
 function task(id: string, parent: string | null, state: Task["state"] = "queued"): Task {
   return {
@@ -121,6 +121,24 @@ describe("workers helpers", () => {
     expect(labelPairs({ os: "linux", gpu: "true", "app.unreal": "5.5" })).toEqual(["app.unreal=5.5", "gpu=true", "os=linux"]);
     expect(labelPairs({})).toEqual([]);
     expect(labelPairs(undefined)).toEqual([]);
+  });
+
+  it("says a pool's size and what the queue wants of it", () => {
+    const pool = {
+      name: "drafters",
+      revision: 1,
+      pool: {
+        pool: "drafters",
+        provider: "process",
+        worker: { kind: "agent", owner: "gautier", capabilities: ["release-notes.draft"] },
+        scale: { min: 0, max: 3, tasks_per_worker: 1, idle_seconds: 300, cooldown_seconds: 30 },
+      },
+    };
+    expect(poolSize(pool, undefined)).toBe("0 to 3 instances");
+    const demand = { groups: [], pools: [{ pool: "drafters", queued: 2, wanted: 2, min: 0, max: 3 }] };
+    expect(poolSize(pool, demand)).toBe("0 to 3 instances · 2 queued for it, wants 2");
+    const one = { ...pool, pool: { ...pool.pool, scale: { ...pool.pool.scale, min: 1, max: 1 } } };
+    expect(poolSize(one, { groups: [], pools: [] })).toBe("1 instance");
   });
 
   it("writes the join command", () => {

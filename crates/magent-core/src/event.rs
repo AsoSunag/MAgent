@@ -15,10 +15,11 @@ pub const EVENT_SCHEMA_VERSION: u16 = 1;
 
 /// One entry in the event log, the only source of truth.
 ///
-/// The log holds three kinds of stream: one per task, one per worker and,
-/// since week 6, one per task type's policy. A task event names its task in
-/// `task_id`, a worker event its worker in `worker_id`, a policy event its
-/// task type in `policy`; never more than one. `version` counts events
+/// The log holds four kinds of stream: one per task, one per worker, since
+/// week 6 one per task type's policy, and since week 7 one per pool. A task
+/// event names its task in `task_id`, a worker event its worker in
+/// `worker_id`, a policy event its task type in `policy`, a pool event its
+/// pool in `pool`; never more than one. `version` counts events
 /// within that one stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
@@ -35,6 +36,10 @@ pub struct Event {
     /// `None` for every other event. Absent from events before week 6.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
+    /// The pool stream: the pool the event changes (week 7, design decision
+    /// 19); `None` for every other event. Absent from events before week 7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
     /// The stream's version after this event; `None` for `command_rejected`.
     pub version: Option<u64>,
     #[serde(with = "time::serde::rfc3339")]
@@ -52,6 +57,9 @@ pub enum Stream {
     Worker,
     /// One task type's policy (week 6, design decision 16).
     Policy,
+    /// One pool of workers the scaler may start (week 7, design decision
+    /// 19).
+    Pool,
 }
 
 impl Stream {
@@ -61,11 +69,12 @@ impl Stream {
             Stream::Task => "task",
             Stream::Worker => "worker",
             Stream::Policy => "policy",
+            Stream::Pool => "pool",
         }
     }
 }
 
-/// What happened. `apply`, `apply_worker` and `apply_policy` match every
+/// What happened. `apply`, `apply_worker`, `apply_policy` and `apply_pool` match every
 /// variant, so adding one without handling it fails to compile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -238,6 +247,24 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<Counts>,
     },
+    /// A pool joined the board (week 7, design decision 19): the whole
+    /// pool, in the shape of a pool file with every default filled in. A
+    /// board seeds one per file in `pools/` that its log does not know yet;
+    /// from then on the log, not the file, is the pool.
+    PoolCreated {
+        pool: Value,
+        /// The file a seed came from, such as `pools/drafters.yaml`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    /// An admin person changed a pool: the whole pool after the change, in
+    /// the shape of a pool file, why, and through which channel (`cli`,
+    /// `ui` or `mcp`). The event's actor is who.
+    PoolChanged {
+        pool: Value,
+        reason: String,
+        channel: String,
+    },
     CommandRejected {
         command: Command,
         rule: String,
@@ -272,6 +299,8 @@ impl EventKind {
             EventKind::WorkerTokenRotated { .. } => "worker_token_rotated",
             EventKind::PolicyCreated { .. } => "policy_created",
             EventKind::AutonomyChanged { .. } => "autonomy_changed",
+            EventKind::PoolCreated { .. } => "pool_created",
+            EventKind::PoolChanged { .. } => "pool_changed",
             EventKind::CommandRejected { .. } => "command_rejected",
         }
     }
@@ -305,6 +334,7 @@ impl EventKind {
             EventKind::PolicyCreated { .. } | EventKind::AutonomyChanged { .. } => {
                 Some(Stream::Policy)
             }
+            EventKind::PoolCreated { .. } | EventKind::PoolChanged { .. } => Some(Stream::Pool),
             EventKind::CommandRejected { .. } => None,
         }
     }
@@ -319,13 +349,15 @@ impl EventKind {
 
 impl Event {
     /// The stream this event was written to: the worker stream if it names
-    /// a worker, the policy stream if it names a policy, else the task
-    /// stream (a rejected create names none).
+    /// a worker, the policy stream if it names a policy, the pool stream if
+    /// it names a pool, else the task stream (a rejected create names none).
     pub fn stream(&self) -> Stream {
         if self.worker_id.is_some() {
             Stream::Worker
         } else if self.policy.is_some() {
             Stream::Policy
+        } else if self.pool.is_some() {
+            Stream::Pool
         } else {
             Stream::Task
         }

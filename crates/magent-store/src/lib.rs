@@ -2,8 +2,9 @@
 //! `rebuild_projection()`.
 //!
 //! The event log is the only source of truth. It holds one stream per task,
-//! one per worker and one per task type's policy; [`Store::append_worker`]
-//! and [`Store::append_policy`] are the worker and policy streams'
+//! one per worker, one per task type's policy and one per pool;
+//! [`Store::append_worker`], [`Store::append_policy`] and
+//! [`Store::append_pool`] are the worker, policy and pool streams'
 //! [`Store::append`], and the `tokens` table (hashes only) follows their
 //! `worker_token_rotated` events. [`Store::append`] writes new
 //! events and the task's new projection row in one transaction, guarded by
@@ -56,9 +57,17 @@ macro_rules! select_policies {
     };
 }
 
+/// A `SELECT` of every `pools` column, in `PoolRow` order, then `$tail`.
+macro_rules! select_pools {
+    ($tail:literal) => {
+        concat!("SELECT name, pool, revision FROM pools ", $tail)
+    };
+}
+
 mod error;
 mod join_codes;
 mod policies;
+mod pools;
 mod replay;
 mod rows;
 mod sessions;
@@ -69,6 +78,7 @@ mod workers;
 
 pub use error::StoreError;
 pub use policies::AppendedPolicy;
+pub use pools::AppendedPool;
 pub use replay::{ProjectionDiff, Rebuilt};
 pub use sessions::StoredSession;
 pub use store::{Appended, NewChild, NewEvent, QUEUE_WINDOW, SampleGuard, Store, run_cancelled};

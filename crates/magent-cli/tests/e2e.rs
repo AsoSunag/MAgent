@@ -1466,3 +1466,160 @@ fn a_task_requires_labels_the_worker_must_have() {
     assert_eq!(lease["lease"]["task"], id.as_str());
     board.replay_check().success();
 }
+
+/// Week 7 day 3, design decision 19: `pools/*.yaml` seeds the board's
+/// pools; `board pool list` and `show` read them, `board pool change`
+/// changes one as an admin person with a reason, an agent is refused, and
+/// `board demand` shows the waiting work with the pools that could take it.
+/// `board pool export` writes the board's pools back to files.
+#[test]
+fn pools_are_seeded_changed_by_admin_people_and_shown_in_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let pools = dir.path().join("pools");
+    std::fs::create_dir(&pools).unwrap();
+    std::fs::write(
+        pools.join("classifiers.yaml"),
+        "pool: classifiers\nprovider: process\nworker:\n  kind: agent\n  owner: gautier\n  \
+         capabilities: [classify-task]\n  labels: { net: internal }\nscale:\n  max: 2\n",
+    )
+    .unwrap();
+    let policies = repo("policies");
+    let extra = [
+        OsStr::new("--pools"),
+        pools.as_os_str(),
+        OsStr::new("--admin"),
+        OsStr::new("gautier"),
+    ];
+    let board = Board::serve_with(dir, &policies, &extra);
+    let gautier = board.register(&["--id", "gautier", "--kind", "human"]);
+    let agent = board.register(&[
+        "--id",
+        "helper",
+        "--kind",
+        "agent",
+        "--can",
+        "classify-task",
+    ]);
+
+    let out = board.cli(&gautier, &["pool", "list"]).assert().success();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(stdout.contains("classifiers"), "{stdout}");
+    assert!(stdout.contains("min 0 max 2"), "{stdout}");
+    assert!(stdout.contains("[net=internal]"), "{stdout}");
+
+    // An agent, even one an admin person owns, never changes a pool.
+    let out = board
+        .cli(
+            &agent,
+            &[
+                "pool",
+                "change",
+                "classifiers",
+                "--max",
+                "9",
+                "--reason",
+                "mine",
+            ],
+        )
+        .assert()
+        .failure();
+    assert!(
+        stderr(&out).contains("403 policy.admin_only"),
+        "{}",
+        stderr(&out)
+    );
+    // Nothing to change is refused before anything is sent.
+    board
+        .cli(
+            &gautier,
+            &["pool", "change", "classifiers", "--reason", "x"],
+        )
+        .assert()
+        .failure();
+
+    let reply = board.json(
+        &gautier,
+        &[
+            "pool",
+            "change",
+            "classifiers",
+            "--min",
+            "1",
+            "--max",
+            "4",
+            "--set",
+            "worker.labels.model=haiku",
+            "--reason",
+            "keep one warm for release week",
+            "--expected-revision",
+            "1",
+        ],
+    );
+    assert_eq!(reply["pool"]["revision"], 2);
+    assert_eq!(reply["pool"]["pool"]["scale"]["min"], 1);
+    assert_eq!(reply["pool"]["pool"]["worker"]["labels"]["model"], "haiku");
+    let event = &reply["events"][0];
+    assert_eq!(event["kind"]["type"], "pool_changed");
+    assert_eq!(event["kind"]["channel"], "cli");
+    assert_eq!(event["actor"]["id"], "gautier");
+
+    let out = board
+        .cli(&gautier, &["pool", "show", "classifiers"])
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(stdout.contains("pool_created"), "{stdout}");
+    assert!(
+        stdout.contains("pool_changed") && stdout.contains("keep one warm for release week"),
+        "{stdout}"
+    );
+
+    // A classify-task needing net=internal: no worker has it, the pool does.
+    let created = board.json(
+        &gautier,
+        &[
+            "task",
+            "create",
+            "--type",
+            "classify-task",
+            "--title",
+            "Which type?",
+            "--input",
+            "title=Draft notes",
+            "--input-json",
+            r#"candidates=[{"type":"chore"}]"#,
+            "--require",
+            "net=internal",
+        ],
+    );
+    assert!(created["task"]["unmatched"].is_null(), "{created}");
+    let out = board.cli(&gautier, &["demand"]).assert().success();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(
+        stdout.contains("classify-task [net=internal]: 1 queued, 0 claimed"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("pools classifiers"), "{stdout}");
+    assert!(
+        stdout.contains("pool classifiers: 1 queued, wants 1 (min 1, max 4)"),
+        "{stdout}"
+    );
+
+    board.replay_check().success();
+    let (dir, db) = board.stop();
+    let out_dir = dir.path().join("exported");
+    let out = assert_cmd::Command::new(BOARD)
+        .args(["pool", "export", "--db"])
+        .arg(&db)
+        .arg("--dir")
+        .arg(&out_dir)
+        .timeout(PATIENCE)
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(stdout.contains("created"), "{stdout}");
+    let yaml = std::fs::read_to_string(out_dir.join("classifiers.yaml")).unwrap();
+    assert!(yaml.starts_with("# Exported from the board's event log by `board pool export`"));
+    assert!(yaml.contains("model: haiku"), "{yaml}");
+    assert!(yaml.contains("min: 1"), "{yaml}");
+}

@@ -258,6 +258,7 @@ fn apply_worker_folds_labels() {
         task_id: None,
         worker_id: Some(WorkerId::from(WORKER)),
         policy: None,
+        pool: None,
         version: Some(n),
         at: T0,
         actor: Actor::human("admin"),

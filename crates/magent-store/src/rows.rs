@@ -5,8 +5,8 @@
 //! `check_projection` compare rows as stored.
 
 use magent_core::{
-    Autonomy, Event, LeaseId, LiveLease, PolicyRecord, Stream, Task, TaskId, TaskState, Worker,
-    WorkerId, WorkerKind, WorkerStatus,
+    Autonomy, Event, LeaseId, LiveLease, PolicyRecord, PoolRecord, Stream, Task, TaskId, TaskState,
+    Worker, WorkerId, WorkerKind, WorkerStatus,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -193,10 +193,11 @@ impl EventInsert {
             event.task_id.is_some(),
             event.worker_id.is_some(),
             event.policy.is_some(),
+            event.pool.is_some(),
         ];
         if named.into_iter().filter(|n| *n).count() > 1 {
             return Err(StoreError::InvalidAppend(
-                "an event names one task, worker or policy, not more",
+                "an event names one task, worker, policy or pool, not more",
             ));
         }
         if event.kind.stream().is_some_and(|s| s != event.stream()) {
@@ -211,6 +212,7 @@ impl EventInsert {
                 Stream::Task => event.task_id.map(|t| t.to_string()),
                 Stream::Worker => event.worker_id.as_ref().map(ToString::to_string),
                 Stream::Policy => event.policy.clone(),
+                Stream::Pool => event.pool.clone(),
             },
             version: event.version.map(version_to_db),
             kind: event.kind.name(),
@@ -239,30 +241,34 @@ impl TryFrom<EventRow> for Event {
                 ),
             ));
         }
-        let (task_id, worker_id, policy) = match (row.stream.as_str(), row.stream_id.as_deref()) {
-            ("task", id) => (
-                id.map(|t| parse_id::<TaskId>(T, t)).transpose()?,
-                None,
-                None,
-            ),
-            ("worker", Some(id)) => (None, Some(WorkerId(id.to_owned())), None),
-            ("policy", Some(id)) => (None, None, Some(id.to_owned())),
-            (stream, _) => {
-                return Err(StoreError::corrupt(
-                    T,
-                    format!(
-                        "seq {}: stream {stream:?} with id {:?}",
-                        row.seq, row.stream_id
-                    ),
-                ));
-            }
-        };
+        let (task_id, worker_id, policy, pool) =
+            match (row.stream.as_str(), row.stream_id.as_deref()) {
+                ("task", id) => (
+                    id.map(|t| parse_id::<TaskId>(T, t)).transpose()?,
+                    None,
+                    None,
+                    None,
+                ),
+                ("worker", Some(id)) => (None, Some(WorkerId(id.to_owned())), None, None),
+                ("policy", Some(id)) => (None, None, Some(id.to_owned()), None),
+                ("pool", Some(id)) => (None, None, None, Some(id.to_owned())),
+                (stream, _) => {
+                    return Err(StoreError::corrupt(
+                        T,
+                        format!(
+                            "seq {}: stream {stream:?} with id {:?}",
+                            row.seq, row.stream_id
+                        ),
+                    ));
+                }
+            };
         Ok(Event {
             seq: row.seq,
             id: parse_id::<Ulid>(T, &row.id)?,
             task_id,
             worker_id,
             policy,
+            pool,
             version: row.version.map(|v| version_from_db(T, v)).transpose()?,
             at: OffsetDateTime::parse(&row.at, &Rfc3339)
                 .map_err(|e| StoreError::corrupt(T, format!("at {:?}: {e}", row.at)))?,
@@ -359,6 +365,37 @@ pub(crate) struct PolicyRow {
     pub autonomy: String,
     pub policy: String,
     pub revision: i64,
+}
+
+/// One row of `pools`, column for column (week 7).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct PoolRow {
+    pub name: String,
+    pub pool: String,
+    pub revision: i64,
+}
+
+impl From<&PoolRecord> for PoolRow {
+    fn from(record: &PoolRecord) -> Self {
+        PoolRow {
+            name: record.name.clone(),
+            pool: json(&record.pool),
+            revision: version_to_db(record.revision),
+        }
+    }
+}
+
+impl TryFrom<PoolRow> for PoolRecord {
+    type Error = StoreError;
+
+    fn try_from(row: PoolRow) -> Result<Self, StoreError> {
+        const T: &str = "pools";
+        Ok(PoolRecord {
+            pool: from_json(T, "pool", &row.pool)?,
+            name: row.name,
+            revision: version_from_db(T, row.revision)?,
+        })
+    }
 }
 
 fn autonomy_text(autonomy: Autonomy) -> String {

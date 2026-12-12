@@ -13,6 +13,8 @@ import {
   Ladder,
   PolicyCommandBody,
   PolicyInfo,
+  PoolCommandBody,
+  PoolInfo,
   Task,
   Transcript,
   type TaskState,
@@ -135,6 +137,22 @@ export class BoardClient {
   ): Promise<PolicyCommandBody> {
     return this.request(`/policies/${encodeURIComponent(taskType)}/rung`, PolicyCommandBody, {
       method: "POST",
+      body: { ...body, channel: "mcp" },
+    });
+  }
+
+  /** Every pool (week 7, design decision 19). */
+  async pools(): Promise<PoolInfo[]> {
+    return this.request("/pools", z.array(PoolInfo));
+  }
+
+  /** Change a pool with a JSON merge patch over its file (week 7). Admin people only. */
+  async changePool(
+    name: string,
+    body: { changes: Record<string, unknown>; reason: string; expected_revision?: number },
+  ): Promise<PoolCommandBody> {
+    return this.request(`/pools/${encodeURIComponent(name)}`, PoolCommandBody, {
+      method: "PATCH",
       body: { ...body, channel: "mcp" },
     });
   }

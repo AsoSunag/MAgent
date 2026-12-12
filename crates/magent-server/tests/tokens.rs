@@ -20,6 +20,7 @@ fn config(dir: &TempDir) -> Config {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies: repo("policies"),
+        pools: None,
     }
 }
 

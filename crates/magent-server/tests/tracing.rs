@@ -70,6 +70,7 @@ async fn board(traced: bool) -> Board {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies,
+        pools: None,
     };
     let clock = Arc::new(FakeClock::new(OffsetDateTime::now_utc()));
     let mut app = App::open(&config, clock).await.unwrap();

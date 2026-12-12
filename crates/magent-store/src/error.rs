@@ -25,6 +25,9 @@ pub enum StoreError {
     /// it, or created it first.
     #[error("the policy of {task_type} changed since it was read")]
     PolicyConflict { task_type: String },
+    /// Another writer appended to the pool's stream first (week 7).
+    #[error("pool {pool} was changed concurrently")]
+    PoolConflict { pool: String },
     /// The token hash is already on record: the same secret twice.
     #[error("this token is already issued")]
     TokenTaken,

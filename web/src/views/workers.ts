@@ -5,7 +5,7 @@
 // the registry routes. A token never reaches the page: an invite and a
 // rotate answer with a one-time join code for the worker's machine.
 
-import type { InviteAnswer, Seen, Task, Worker, WorkerClaim, WorkerHistory, WorkerItem } from "../api";
+import type { Demand, InviteAnswer, Pool, Seen, Task, Worker, WorkerClaim, WorkerHistory, WorkerItem } from "../api";
 import { h, replace } from "../dom";
 import { ago, fullTime } from "../format";
 import { href } from "../router";
@@ -72,6 +72,18 @@ export function labelPairs(labels: Record<string, string> | undefined): string[]
     .map(([k, v]) => `${k}=${v}`);
 }
 
+/**
+ * A pool's size in one line (week 7, design decision 19): its limits, and
+ * what the queue wants of it now.
+ */
+export function poolSize(pool: Pool, demand: Demand | undefined): string {
+  const { min, max } = pool.pool.scale;
+  const limits = min === max ? `${max} instance${max === 1 ? "" : "s"}` : `${min} to ${max} instances`;
+  const share = demand?.pools.find((p) => p.pool === pool.name);
+  if (!share) return limits;
+  return `${limits} · ${share.queued} queued for it, wants ${share.wanted}`;
+}
+
 const WORKER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export function workersView(ctx: Ctx, main: HTMLElement, selected: string | undefined): View {
@@ -84,10 +96,12 @@ export function workersView(ctx: Ctx, main: HTMLElement, selected: string | unde
   );
   const list = h("nav", { class: "worker-list", attrs: { "aria-label": "Workers" } });
   const detail = h("section", { class: "card worker-detail", attrs: { "aria-live": "polite" } });
+  const poolsCard = h("section", { class: "card pools", attrs: { "aria-labelledby": "pools-title", "data-testid": "pools" } });
   replace(
     main,
     pageHeader("Workers", "Who can take which tasks, where they run, and what they are doing now.", updated.el, invite),
     h("div", { class: "workers-grid" }, list, detail),
+    poolsCard,
   );
 
   let workers: WorkerItem[] = [];
@@ -96,14 +110,87 @@ export function workersView(ctx: Ctx, main: HTMLElement, selected: string | unde
   let held = new Map<string, number>();
 
   async function refresh(): Promise<void> {
-    const [list, tasks] = await Promise.all([ctx.api.workers(), ctx.api.tasks()]);
+    const [list, tasks, pools, demand] = await Promise.all([ctx.api.workers(), ctx.api.tasks(), ctx.api.pools(), ctx.api.demand()]);
     workers = list.sort((a, b) => a.id.localeCompare(b.id));
     held = holders(tasks);
     const current = workers.find((w) => w.id === selected) ?? workers[0];
     history = current ? await ctx.api.workerTasks(current.id) : null;
     drawList(current?.id);
     drawDetail(current);
+    drawPools(pools, demand);
     updated.touch();
+  }
+
+  /** The pools a scaler may start workers from; an admin person changes a pool's size. */
+  function drawPools(pools: Pool[], demand: Demand): void {
+    replace(
+      poolsCard,
+      h("h2", { id: "pools-title" }, `Pools · ${pools.length}`),
+      h(
+        "p",
+        { class: "muted small" },
+        "Kinds of agent worker the scaler may start when tasks wait. Every change is an event with who and why.",
+      ),
+      pools.length
+        ? h(
+            "ul",
+            { class: "pool-list" },
+            pools.map((p) =>
+              h(
+                "li",
+                { class: "pool-row", attrs: { "data-pool": p.name } },
+                h(
+                  "div",
+                  { class: "row-main" },
+                  h("span", { class: "row-title mono" }, p.name, h("span", { class: "muted small" }, ` · ${p.pool.provider}`)),
+                  h("span", { class: "row-meta", attrs: { "data-testid": "pool-size" } }, poolSize(p, demand)),
+                  h(
+                    "div",
+                    { class: "caps" },
+                    p.pool.worker.capabilities.map((c) => h("code", { class: "cap" }, c)),
+                    labelPairs(p.pool.worker.labels).map((l) => h("code", { class: "cap label" }, l)),
+                  ),
+                ),
+                admin
+                  ? h("button", { class: "btn", attrs: { type: "button" }, on: { click: () => { openPool(p); } } }, "Change size")
+                  : null,
+              ),
+            ),
+          )
+        : empty("No pool. Pools come from pools/*.yaml when the board starts."),
+    );
+  }
+
+  function openPool(pool: Pool): void {
+    const number = (id: string, value: number): HTMLInputElement =>
+      h("input", { id, attrs: { type: "number", min: "0", max: "64", step: "1", inputmode: "numeric", value: String(value) } });
+    const min = number("pool-min", pool.pool.scale.min);
+    const max = number("pool-max", pool.pool.scale.max);
+    const reason = h("textarea", { id: "pool-reason", attrs: { name: "reason", rows: "2", required: "" } });
+    openModal(ctx, {
+      id: "pool-modal",
+      title: `Change ${pool.name}`,
+      subtitle: "How many of its workers the scaler may run. The event keeps your reason.",
+      body: [
+        fieldBlock("pool-min", "Fewest instances", min, "Kept running even when nothing waits."),
+        fieldBlock("pool-max", "Most instances", max),
+        fieldBlock("pool-reason", "Reason, kept in the event", reason),
+      ],
+      submit: "Change pool",
+      onSubmit: async () => {
+        const why = reason.value.trim();
+        if (!why) throw new Error("Give a reason: the event keeps it.");
+        const scale = { min: Number(min.value), max: Number(max.value) };
+        if (!Number.isInteger(scale.min) || !Number.isInteger(scale.max) || scale.min < 0 || scale.max < 0) {
+          throw new Error("Give whole numbers of instances.");
+        }
+        if (scale.min > scale.max) throw new Error("The fewest cannot be more than the most.");
+        await ctx.api.changePool(pool.name, scale, why, pool.revision);
+        ctx.say(`${pool.name} may run ${scale.min} to ${scale.max} instances now.`);
+        await refresh();
+      },
+    });
+    max.focus();
   }
 
   function drawList(currentId: string | undefined): void {

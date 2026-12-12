@@ -46,6 +46,7 @@ async fn ui() -> Ui {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies: repo("policies"),
+        pools: None,
     };
     let app = App::open(&config, clock.clone()).await.unwrap();
     let admin = app.bootstrap_admin().await.unwrap().unwrap();

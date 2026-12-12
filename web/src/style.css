@@ -1302,6 +1302,35 @@ pre.diff {
   background: transparent;
 }
 
+.pools {
+  margin-top: 20px;
+}
+
+.pool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pool-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.pool-row .row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .worker-detail h3 {
   margin: 8px 0 0;
   color: var(--muted);

@@ -122,6 +122,36 @@ export interface WorkerItem extends Worker {
   seen?: Seen;
 }
 
+/** A pool of workers a scaler may start (week 7, design decision 19), as the log holds it. */
+export interface PoolFile {
+  pool: string;
+  description?: string;
+  provider: string;
+  worker: { kind: string; owner: string; capabilities: string[]; labels?: Record<string, string> };
+  scale: { min: number; max: number; tasks_per_worker: number; idle_seconds: number; cooldown_seconds: number };
+}
+
+export interface Pool {
+  name: string;
+  pool: PoolFile;
+  /** Send back as `expected_revision`, so a change on a stale read is refused. */
+  revision: number;
+}
+
+/** One pool's share of `GET /demand`. */
+export interface PoolDemand {
+  pool: string;
+  queued: number;
+  wanted: number;
+  min: number;
+  max: number;
+}
+
+export interface Demand {
+  groups: { task_type: string; requires: string[]; queued: number; claimed: number; pools: string[]; unmatched?: boolean }[];
+  pools: PoolDemand[];
+}
+
 export type ClaimOutcome =
   | "claimed"
   | "in_progress"
@@ -340,6 +370,23 @@ export class Api {
 
   workerTasks(id: string): Promise<WorkerHistory> {
     return this.call("GET", `/workers/${encodeURIComponent(id)}/tasks`);
+  }
+
+  pools(): Promise<Pool[]> {
+    return this.call("GET", "/pools");
+  }
+
+  demand(): Promise<Demand> {
+    return this.call("GET", "/demand");
+  }
+
+  /** Change a pool's size; admin people only, recorded with the reason and the `ui` channel. */
+  changePool(name: string, scale: { min: number; max: number }, reason: string, expectedRevision: number): Promise<unknown> {
+    return this.call("PATCH", `/pools/${encodeURIComponent(name)}`, {
+      changes: { scale },
+      reason,
+      expected_revision: expectedRevision,
+    });
   }
 
   /** Disable a worker: its tokens stop working and its claims go back to the queue. */

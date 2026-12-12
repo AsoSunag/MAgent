@@ -25,6 +25,7 @@ function connect(token: string, url = board.url): Promise<Client> {
 const READ_TOOLS = ["get_task", "inbox", "list_tasks", "my_claims", "run_tree", "task_types"];
 const WRITE_TOOLS = [
   "cancel_task",
+  "change_pool",
   "claim_task",
   "comment",
   "create_plan",

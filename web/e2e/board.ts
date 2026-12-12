@@ -1,12 +1,12 @@
 // A real `board serve` for the browser tests: a temp database, the repo's
-// policies, and three workers owned by gautier: a person (human), their
+// policies, one pool (week 7), and three workers owned by gautier: a person (human), their
 // copilot and an agent. gautier is an admin person (`--admin`), so the
 // ladder and the Workers tab offer their changes. The board binary must embed the UI: build `web/`
 // first, then `cargo build -p magent-cli`.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -24,6 +24,18 @@ export function boardBinary(): string {
   return path;
 }
 
+/** A pool of summarise-pr agents (week 7, design decision 19). */
+const SUMMARISERS = `pool: summarisers
+provider: process
+worker:
+  kind: agent
+  owner: gautier
+  capabilities: [summarise-pr]
+  labels: { net: internal }
+scale:
+  max: 2
+`;
+
 export class Board {
   humanToken = "";
   copilotToken = "";
@@ -38,9 +50,24 @@ export class Board {
 
   static async start(): Promise<Board> {
     const dir = await mkdtemp(join(tmpdir(), "magent-web-"));
+    const pools = join(dir, "pools");
+    await mkdir(pools);
+    await writeFile(join(pools, "summarisers.yaml"), SUMMARISERS);
     const child = spawn(
       boardBinary(),
-      ["serve", "--db", join(dir, "board.sqlite"), "--policies", join(REPO, "policies"), "--addr", "127.0.0.1:0", "--admin", "gautier"],
+      [
+        "serve",
+        "--db",
+        join(dir, "board.sqlite"),
+        "--policies",
+        join(REPO, "policies"),
+        "--pools",
+        pools,
+        "--addr",
+        "127.0.0.1:0",
+        "--admin",
+        "gautier",
+      ],
       { env: { ...process.env, RUST_LOG: "warn" }, stdio: ["ignore", "ignore", "pipe"] },
     );
     const { url, admin } = await new Promise<{ url: string; admin: string }>((done, fail) => {
