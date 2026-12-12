@@ -32,6 +32,8 @@ running() {
 }
 
 "${compose[@]}" down -v >/dev/null 2>&1 || true
+# The MAgent images are built already and never pulled; the proxy's is.
+"${compose[@]}" pull --quiet socket-proxy || fail "could not pull the socket proxy's image"
 "${compose[@]}" up -d --wait --pull never || fail "the board, the proxy or the scaler did not come up"
 
 # The admin token, and a board command run with it in the board container.
