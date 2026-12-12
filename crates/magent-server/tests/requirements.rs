@@ -327,3 +327,46 @@ async fn one_claim_asks_for_several_types() {
     assert_eq!(answer["error"]["rule"], "policy.unknown_task_type");
     api.assert_projection_exact().await;
 }
+
+#[tokio::test]
+async fn a_type_the_worker_may_not_claim_does_not_hide_the_others() {
+    let api = api().await;
+    let person = api.register("gautier", "human", &[], json!({})).await;
+    // The repo policy lets only release-notes-agent claim drafts, so this
+    // worker may claim classify-task but not drafts.
+    let other = api
+        .register(
+            "other",
+            "agent",
+            &[TYPE, CLASSIFY],
+            json!({"net": "internal"}),
+        )
+        .await;
+    // Neither type: no worker capability at all.
+    let neither = api
+        .register("neither", "agent", &[], json!({"net": "internal"}))
+        .await;
+    // The draft is first in the queue's order.
+    let draft = json!({
+        "task_type": TYPE, "title": "Release notes for v1.3",
+        "inputs": {"range": "v1.2..v1.3"}, "source": {"system": "cli"},
+        "priority": 9,
+    });
+    let (status, body) = api.post("/tasks", &person, Some(draft)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let classify = api.classify(&person, &[], 0).await;
+
+    // A worker that may claim neither type is refused, as before.
+    let both = json!({"task_types": [TYPE, CLASSIFY]});
+    let (status, body) = api.post("/tasks/claim", &neither, Some(both.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // The draft it may not claim is passed over for the classify-task.
+    let (status, body) = api.post("/tasks/claim", &other, Some(both.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["lease"]["task"], classify["id"]);
+    // Only drafts are left, which it may not claim: nothing to claim.
+    let (status, body) = api.post("/tasks/claim", &other, Some(both)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    api.assert_projection_exact().await;
+}
