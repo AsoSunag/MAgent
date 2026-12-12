@@ -459,14 +459,14 @@ async fn raw_worker_rows(store_dir: &tempfile::TempDir) -> Vec<Vec<String>> {
     let url = format!("sqlite://{}", store_dir.path().join("board.db").display());
     let mut conn = SqliteConnection::connect(&url).await.unwrap();
     let rows = sqlx::query(
-        "SELECT id, kind, owner, capabilities, version, status, CAST(revision AS TEXT) \
-         FROM workers ORDER BY id",
+        "SELECT id, kind, owner, capabilities, version, status, CAST(revision AS TEXT), \
+         labels FROM workers ORDER BY id",
     )
     .fetch_all(&mut conn)
     .await
     .unwrap();
     rows.iter()
-        .map(|row| (0..7).map(|i| row.get::<String, _>(i)).collect())
+        .map(|row| (0..8).map(|i| row.get::<String, _>(i)).collect())
         .collect()
 }
 
@@ -488,8 +488,15 @@ async fn replay_rebuilds_workers_exactly() {
         agent.capabilities,
         ["release-notes.draft", "changelog.draft"]
     );
+    assert_eq!(
+        agent.labels,
+        magent_core::Labels::from([
+            ("model".to_owned(), "opus".to_owned()),
+            ("net".to_owned(), "internal".to_owned()),
+        ])
+    );
     assert_eq!(agent.status, magent_core::WorkerStatus::Active);
-    assert_eq!(agent.revision, 7, "one revision per worker event");
+    assert_eq!(agent.revision, 8, "one revision per worker event");
     assert_eq!(h.store.replay_workers().await.unwrap(), live);
 
     let rows_before = raw_worker_rows(&h.dir).await;
@@ -501,7 +508,12 @@ async fn replay_rebuilds_workers_exactly() {
         "rebuilt rows differ"
     );
 
-    // Damage the table three ways; the check names each worker.
+    // Damage the table four ways; the check names each worker.
+    tamper(
+        &h.dir,
+        "UPDATE workers SET labels = '{\"gpu\":\"true\"}' WHERE id = 'release-notes-agent'",
+    )
+    .await;
     tamper(
         &h.dir,
         "UPDATE workers SET status = 'active' WHERE id = 'gautier'",
@@ -511,7 +523,7 @@ async fn replay_rebuilds_workers_exactly() {
     tamper(
         &h.dir,
         "INSERT INTO workers SELECT 'ghost', kind, owner, capabilities, version, status, \
-         revision FROM workers WHERE id = 'gautier'",
+         revision, labels FROM workers WHERE id = 'gautier'",
     )
     .await;
     let diff = h.store.check_projection().await.unwrap();
@@ -520,7 +532,7 @@ async fn replay_rebuilds_workers_exactly() {
         ProjectionDiff {
             missing_workers: vec!["github".into()],
             extra_workers: vec!["ghost".into()],
-            changed_workers: vec!["gautier".into()],
+            changed_workers: vec!["gautier".into(), "release-notes-agent".into()],
             ..ProjectionDiff::default()
         }
     );

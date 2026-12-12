@@ -40,6 +40,7 @@
 //! | `POST /workers/{id}/disable` | disable; revokes its tokens, releases its leases |
 //! | `POST /workers/{id}/enable`  | enable a disabled worker                  |
 //! | `POST /workers/{id}/capabilities` | replace its capabilities             |
+//! | `POST /workers/{id}/labels`  | replace its `labels`, with a `reason`; admin token only |
 //! | `POST /workers/{id}/rotate-token` | issue a new token, revoking the old; from the web UI, a join code instead of the token |
 //! | `POST /workers/{id}/invite`  | a one-time join code for the worker, registering it if the body describes a new one; 201 |
 //! | `GET /workers/{id}/tasks`    | the worker's claims: `current` ones and `past` ones with their outcome, from the event log |
@@ -113,7 +114,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use magent_core::{
-    Actor, Autonomy, ClaimTarget, Command, Event, EventKind, LeaseId, LiveLease, NewTask,
+    Actor, Autonomy, ClaimTarget, Command, Event, EventKind, Labels, LeaseId, LiveLease, NewTask,
     NewTaskType, NewWorker, PolicyRecord, Rejection, Task, TaskId, TaskPatch, TaskState,
     TranscriptId, Worker, WorkerId, WorkerKind,
 };
@@ -177,6 +178,7 @@ pub fn router(app: App) -> Router {
         .route("/workers/{id}/disable", post(disable_worker))
         .route("/workers/{id}/enable", post(enable_worker))
         .route("/workers/{id}/capabilities", post(change_capabilities))
+        .route("/workers/{id}/labels", post(change_labels))
         .route("/workers/{id}/rotate-token", post(rotate_token))
         .route("/workers/{id}/invite", post(invite_worker))
         .route("/workers/{id}/tasks", get(worker_tasks))
@@ -454,6 +456,13 @@ struct DisableBody {
 #[serde(deny_unknown_fields)]
 struct CapabilitiesBody {
     capabilities: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LabelsBody {
+    labels: Labels,
+    reason: String,
 }
 
 #[derive(Deserialize)]
@@ -1791,6 +1800,24 @@ async fn change_capabilities(
     run(&state, principal, command, StatusCode::OK).await
 }
 
+/// Labels decide which tasks a worker may claim (week 7, design decision
+/// 18), so only the admin scope changes them, like capabilities; a worker
+/// never sets its own.
+async fn change_labels(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let LabelsBody { labels, reason } = parse(&body)?;
+    let command = Command::ChangeLabels {
+        worker: worker_id(&id),
+        labels,
+        reason,
+    };
+    run(&state, principal, command, StatusCode::OK).await
+}
+
 async fn rotate_token(
     State(state): State<ApiState>,
     registrar: Registrar,
@@ -1833,6 +1860,8 @@ struct InviteBody {
     owner: String,
     #[serde(default)]
     capabilities: Vec<String>,
+    #[serde(default)]
+    labels: Labels,
     #[serde(default = "default_version")]
     version: String,
 }
@@ -1872,6 +1901,7 @@ async fn invite_worker(
             kind,
             owner,
             capabilities,
+            labels,
             version,
         } = parse(&body)?;
         registrar.check_target(&id, kind, &owner)?;
@@ -1881,6 +1911,7 @@ async fn invite_worker(
             owner,
             capabilities,
             version,
+            labels,
         })
     };
     let body = invite_answer(&state, registrar.principal, &id, register).await?;

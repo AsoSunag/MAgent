@@ -1293,6 +1293,11 @@ pre.diff {
   font-size: 12px;
 }
 
+.cap.label {
+  border: 1px dashed var(--border);
+  background: transparent;
+}
+
 .worker-detail h3 {
   margin: 8px 0 0;
   color: var(--muted);

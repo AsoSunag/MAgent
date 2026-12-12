@@ -643,7 +643,7 @@ pub async fn worker(args: WorkerArgs) -> anyhow::Result<ExitCode> {
     match args.command {
         WorkerCommand::Join(_) => unreachable!("handled above"),
         WorkerCommand::Invite(invite) => {
-            let (path, body) = crate::remote::invite_request(&invite);
+            let (path, body) = crate::remote::invite_request(&invite)?;
             let reply = client.fetch(Method::POST, &path, &[], body).await?;
             let join_url = invite.join_url.as_deref().unwrap_or(&client.base);
             client.print(&reply, |r: crate::remote::InviteReply| {
@@ -699,6 +699,13 @@ pub async fn worker(args: WorkerArgs) -> anyhow::Result<ExitCode> {
                 .await?;
             client.print(&reply, |r: WorkerReply| output::worker_reply("changed", &r))?;
         }
+        WorkerCommand::Labels { id, labels, reason } => {
+            let body = json!({ "labels": crate::args::labels(&labels)?, "reason": reason });
+            let reply = client
+                .fetch(Method::POST, &worker_path(&id, "labels"), &[], Some(body))
+                .await?;
+            client.print(&reply, |r: WorkerReply| output::worker_reply("changed", &r))?;
+        }
         WorkerCommand::RotateToken { id } => {
             let reply = client
                 .fetch(Method::POST, &worker_path(&id, "rotate-token"), &[], None)
@@ -718,6 +725,7 @@ async fn worker_register(client: &Client, args: RegisterArgs) -> anyhow::Result<
         "kind": args.kind,
         "owner": args.owner,
         "capabilities": args.capabilities,
+        "labels": crate::args::labels(&args.labels)?,
         "version": args.version,
     });
     let reply = client

@@ -36,6 +36,8 @@ export interface Worker {
   kind: "agent" | "human" | "copilot" | "connector";
   owner: string;
   capabilities: string[];
+  /** Set by an admin (week 7): facts about the worker that tasks can require. */
+  labels: Record<string, string>;
   version: string;
   status: "active" | "disabled";
   revision: number;

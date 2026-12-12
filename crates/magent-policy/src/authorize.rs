@@ -314,6 +314,7 @@ fn check(
         // check_scope keeps these to admins; they name no task type.
         Command::RegisterWorker(_)
         | Command::ChangeCapabilities { .. }
+        | Command::ChangeLabels { .. }
         | Command::DisableWorker { .. }
         | Command::EnableWorker { .. }
         | Command::RotateToken { .. } => return check_scope(scope, command),
@@ -371,6 +372,7 @@ fn check(
         // Registry commands returned after the scope check above.
         Command::RegisterWorker(_)
         | Command::ChangeCapabilities { .. }
+        | Command::ChangeLabels { .. }
         | Command::DisableWorker { .. }
         | Command::EnableWorker { .. }
         | Command::RotateToken { .. }

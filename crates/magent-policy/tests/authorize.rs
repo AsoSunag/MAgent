@@ -36,6 +36,7 @@ fn policy() -> Policy {
 
 fn worker(id: &str, capabilities: &[&str]) -> Worker {
     Worker {
+        labels: Default::default(),
         id: WorkerId::from(id),
         kind: WorkerKind::Agent,
         owner: "test".to_owned(),
@@ -591,6 +592,7 @@ fn only_the_admin_scope_runs_registry_commands() {
     let id = WorkerId::from("listed-capable");
     let registry = [
         Command::RegisterWorker(NewWorker {
+            labels: Default::default(),
             id: id.clone(),
             kind: WorkerKind::Agent,
             owner: "test".to_owned(),

@@ -20,7 +20,12 @@ test.beforeAll(async () => {
   board = await Board.start();
   planner = await board.register({ id: "planner", kind: "agent", capabilities: ["release-notes.run"] });
   drafter = await board.register({ id: "release-notes-agent", kind: "agent", capabilities: ["release-notes.draft"] });
-  runner = await board.register({ id: "night-runner", kind: "agent", capabilities: ["release-notes.run"] });
+  runner = await board.register({
+    id: "night-runner",
+    kind: "agent",
+    capabilities: ["release-notes.run"],
+    labels: { os: "linux", gpu: "true" },
+  });
   other = await board.register({ id: "ana", kind: "human", capabilities: ["chore"], owner: "ana" });
 });
 
@@ -178,6 +183,8 @@ test("an admin person disables a worker, and its claim goes back to the queue", 
   await expect(page.getByTestId("worker-state")).toHaveText("working");
   // It reached the board from this machine.
   await expect(page.getByTestId("worker-where")).toContainText("this machine");
+  // Its labels, set by the admin at registration (week 7).
+  await expect(page.getByTestId("worker-labels")).toHaveText("gpu=trueos=linux");
   await expect(page.getByTestId("current-claims")).toContainText("Release notes for v1.0.0..v1.1.0");
 
   await page.getByRole("button", { name: "Disable" }).click();

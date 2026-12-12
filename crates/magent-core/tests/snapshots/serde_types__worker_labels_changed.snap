@@ -1,0 +1,24 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: event
+---
+{
+  "seq": 7,
+  "id": "01M9AE35M000000000000009RQ",
+  "task_id": null,
+  "worker_id": "release-notes-agent",
+  "version": 7,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "system"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "worker_labels_changed",
+    "labels": {
+      "gpu": "true",
+      "net": "internal"
+    },
+    "reason": "moved to the GPU box"
+  }
+}

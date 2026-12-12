@@ -195,7 +195,7 @@ async fn the_admin_registers_and_reads_workers() {
 }
 
 /// T2.1: an agent's token cannot register a worker, widen its own
-/// capabilities or enable a worker. Each is 403 under `policy.scope`, and
+/// capabilities, set its own labels or enable a worker. Each is 403 under `policy.scope`, and
 /// each refusal is a `command_rejected` on the worker's stream.
 #[tokio::test]
 async fn agent_token_cannot_register_or_widen() {
@@ -210,6 +210,11 @@ async fn agent_token_cannot_register_or_widen() {
         (
             format!("/workers/{AGENT}/capabilities"),
             Some(json!({"capabilities": [TYPE, "anything"]})),
+            AGENT,
+        ),
+        (
+            format!("/workers/{AGENT}/labels"),
+            Some(json!({"labels": {"data": "confidential"}, "reason": "mine"})),
             AGENT,
         ),
         (format!("/workers/{AGENT}/enable"), None, AGENT),
@@ -237,8 +242,9 @@ async fn agent_token_cannot_register_or_widen() {
         .unwrap()
         .unwrap();
     assert_eq!(worker.capabilities, [TYPE]);
+    assert!(worker.labels.is_empty());
     assert_eq!(worker.revision, 2);
-    assert_eq!(api.worker_log(AGENT).await.len(), before + 4);
+    assert_eq!(api.worker_log(AGENT).await.len(), before + 5);
     assert!(
         api.app
             .store()
@@ -421,5 +427,72 @@ async fn version_change_writes_worker_version_changed() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(api.app.store().log().await.unwrap().len(), before);
+    api.assert_projection_exact().await;
+}
+
+/// Week 7, design decision 18: the admin registers a worker with labels
+/// and replaces them with a reason; each change is a
+/// `worker_labels_changed` event, the reads show them, and a bad label or
+/// a missing reason is refused.
+#[tokio::test]
+async fn the_admin_sets_labels_with_a_reason() {
+    let api = api().await;
+    let mut record = agent_record();
+    record["labels"] = json!({"net": "internal", "gpu": "true"});
+    api.register(record).await;
+    let (_, shown) = api.get(&format!("/workers/{AGENT}"), &api.admin).await;
+    assert_eq!(
+        shown["worker"]["labels"],
+        json!({"gpu": "true", "net": "internal"})
+    );
+
+    let uri = format!("/workers/{AGENT}/labels");
+    let change = json!({
+        "labels": {"net": "internal", "model": "opus"},
+        "reason": "moved to the opus drafter",
+    });
+    let (status, body) = api.post(&uri, &api.admin, Some(change.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["worker"]["labels"],
+        json!({"model": "opus", "net": "internal"})
+    );
+    let event = api.worker_log(AGENT).await.pop().unwrap();
+    assert_eq!(event.kind.name(), "worker_labels_changed");
+    assert_eq!(event.actor, magent_core::Actor::human("admin"));
+    let (_, list) = api.get("/workers", &api.admin).await;
+    assert_eq!(
+        list[0]["labels"],
+        json!({"model": "opus", "net": "internal"})
+    );
+
+    // The same labels again, a bad label, an empty reason: each refused
+    // and recorded; a body without a reason is malformed.
+    let refusals = [
+        change.clone(),
+        json!({"labels": {"gpu": "yes please"}, "reason": "x"}),
+        json!({"labels": {"gpu": "true"}, "reason": " "}),
+    ];
+    for body in refusals {
+        let (status, answer) = api.post(&uri, &api.admin, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        assert_eq!(answer["error"]["rule"], "invalid_input", "{body}");
+        assert!(answer["error"]["event"].is_string());
+    }
+    let (status, _) = api
+        .post(&uri, &api.admin, Some(json!({"labels": {}})))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // An empty set clears them.
+    let (status, body) = api
+        .post(
+            &uri,
+            &api.admin,
+            Some(json!({"labels": {}, "reason": "repurposed"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["worker"]["labels"], json!({}));
     api.assert_projection_exact().await;
 }

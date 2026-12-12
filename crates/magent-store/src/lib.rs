@@ -40,7 +40,7 @@ macro_rules! select_events {
 macro_rules! select_workers {
     ($tail:literal) => {
         concat!(
-            "SELECT id, kind, owner, capabilities, version, status, revision FROM workers ",
+            "SELECT id, kind, owner, capabilities, version, status, revision, labels FROM workers ",
             $tail
         )
     };

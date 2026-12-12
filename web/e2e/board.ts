@@ -76,7 +76,13 @@ export class Board {
   }
 
   /** Register a worker, owned by gautier unless it says; its token. */
-  async register(worker: { id: string; kind: string; capabilities: string[]; owner?: string }): Promise<string> {
+  async register(worker: {
+    id: string;
+    kind: string;
+    capabilities: string[];
+    owner?: string;
+    labels?: Record<string, string>;
+  }): Promise<string> {
     const body = (await this.call(this.adminToken, "POST", "/workers", {
       owner: "gautier",
       ...worker,

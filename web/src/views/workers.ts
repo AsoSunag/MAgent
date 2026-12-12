@@ -65,6 +65,13 @@ export function joinCommand(invite: Pick<InviteAnswer, "code" | "ca_fingerprint"
   return parts.join(" \\\n  ");
 }
 
+/** A worker's labels as `key=value`, in key order; none for a worker without. */
+export function labelPairs(labels: Record<string, string> | undefined): string[] {
+  return Object.entries(labels ?? {})
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${k}=${v}`);
+}
+
 const WORKER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export function workersView(ctx: Ctx, main: HTMLElement, selected: string | undefined): View {
@@ -179,6 +186,7 @@ export function workersView(ctx: Ctx, main: HTMLElement, selected: string | unde
           ? worker.capabilities.map((c) => h("code", { class: "cap" }, c))
           : h("span", { class: "muted small" }, "No task type."),
       ),
+      labelRow(worker),
       h("h3", { id: "now-title" }, `Now · ${history.current.length}`),
       history.current.length
         ? h("ul", { class: "claims", attrs: { "aria-labelledby": "now-title", "data-testid": "current-claims" } }, history.current.map((c) => claimRow(c, `claimed ${ago(c.claimed_at)}`)))
@@ -191,6 +199,18 @@ export function workersView(ctx: Ctx, main: HTMLElement, selected: string | unde
             history.past.map((c) => claimRow(c, ago(c.decided_at ?? c.ended_at ?? c.claimed_at), c.outcome)),
           )
         : h("p", { class: "muted small" }, "No past claim."),
+    );
+  }
+
+  /** The worker's labels, set by an admin; tasks will require them (design decision 18). */
+  function labelRow(worker: WorkerItem): HTMLElement {
+    const pairs = labelPairs(worker.labels);
+    return h(
+      "div",
+      { class: "caps labels", attrs: { "aria-label": "Labels", "data-testid": "worker-labels" } },
+      pairs.length
+        ? pairs.map((p) => h("code", { class: "cap label" }, p))
+        : h("span", { class: "muted small" }, "No label."),
     );
   }
 

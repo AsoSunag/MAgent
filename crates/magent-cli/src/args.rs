@@ -352,6 +352,17 @@ pub enum WorkerCommand {
         #[arg(value_name = "TYPE")]
         capabilities: Vec<String>,
     },
+    /// Replace a worker's labels with the ones given (week 7). Labels
+    /// decide which tasks it may claim, so the change needs a reason.
+    Labels {
+        id: WorkerId,
+        /// A label, such as gpu=true. Repeatable; none clears them.
+        #[arg(value_name = "KEY=VALUE", value_parser = label)]
+        labels: Vec<(String, String)>,
+        /// Why, for the worker's history.
+        #[arg(long)]
+        reason: String,
+    },
     /// Issue a worker a new token, revoking the old; prints it, once.
     RotateToken { id: WorkerId },
     /// Invite a worker on another machine: prints a one-time join code,
@@ -383,6 +394,9 @@ pub struct InviteArgs {
     /// A task type the new worker may claim. Repeatable.
     #[arg(long = "can", value_name = "TYPE", requires = "kind")]
     pub capabilities: Vec<String>,
+    /// A label of the new worker, such as gpu=true. Repeatable.
+    #[arg(long = "label", value_name = "KEY=VALUE", value_parser = label, requires = "kind")]
+    pub labels: Vec<(String, String)>,
     /// The version the new worker runs.
     #[arg(long, default_value = "0.1.0")]
     pub version: String,
@@ -418,6 +432,10 @@ pub struct RegisterArgs {
     /// A task type the worker may claim. Repeatable.
     #[arg(long = "can", value_name = "TYPE")]
     pub capabilities: Vec<String>,
+    /// A label, such as gpu=true or net=internal: a fact about the worker
+    /// that tasks can require. Repeatable.
+    #[arg(long = "label", value_name = "KEY=VALUE", value_parser = label)]
+    pub labels: Vec<(String, String)>,
     /// The version the worker runs.
     #[arg(long, default_value = "0.1.0")]
     pub version: String,
@@ -644,6 +662,23 @@ fn json_input(raw: &str) -> Result<(String, Value), String> {
 
 fn json_value(raw: &str) -> Result<Value, String> {
     serde_json::from_str(raw).map_err(|e| format!("not valid JSON: {e}"))
+}
+
+/// A `KEY=VALUE` label, checked as the board checks it.
+fn label(raw: &str) -> Result<(String, String), String> {
+    magent_core::parse_label(raw)
+}
+
+/// The labels given on the command line, as the board takes them: each
+/// key once.
+pub fn labels(pairs: &[(String, String)]) -> anyhow::Result<magent_core::Labels> {
+    let mut labels = magent_core::Labels::new();
+    for (key, value) in pairs {
+        if labels.insert(key.clone(), value.clone()).is_some() {
+            anyhow::bail!("label {key} is given twice");
+        }
+    }
+    Ok(labels)
 }
 
 #[cfg(test)]

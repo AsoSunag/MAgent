@@ -9,7 +9,7 @@ import { href, parseRoute } from "../src/router";
 import { changes, schemaFromFields, validTypeName } from "../src/views/ladder";
 import { progress, runTrees } from "../src/views/runs";
 import { isPerson, submissions, traceHref } from "../src/views/task";
-import { holders, joinCommand, lastSeen, location, workerState } from "../src/views/workers";
+import { holders, joinCommand, labelPairs, lastSeen, location, workerState } from "../src/views/workers";
 
 function task(id: string, parent: string | null, state: Task["state"] = "queued"): Task {
   return {
@@ -106,6 +106,12 @@ describe("workers helpers", () => {
     expect(workerState({ status: "disabled" }, 2)).toBe("disabled");
     expect(workerState({ status: "active" }, 1)).toBe("working");
     expect(workerState({ status: "active" }, 0)).toBe("idle");
+  });
+
+  it("lists a worker's labels in key order", () => {
+    expect(labelPairs({ os: "linux", gpu: "true", "app.unreal": "5.5" })).toEqual(["app.unreal=5.5", "gpu=true", "os=linux"]);
+    expect(labelPairs({})).toEqual([]);
+    expect(labelPairs(undefined)).toEqual([]);
   });
 
   it("writes the join command", () => {

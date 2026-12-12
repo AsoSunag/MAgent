@@ -61,6 +61,7 @@ async fn board() -> Board {
     let other_copilot = register(
         &app,
         NewWorker {
+            labels: Default::default(),
             id: WorkerId::from("dana-copilot"),
             kind: WorkerKind::Copilot,
             owner: "dana".to_owned(),

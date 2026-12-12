@@ -342,8 +342,8 @@ pub(crate) async fn insert_worker(
 ) -> Result<(), StoreError> {
     let row = WorkerRow::from(worker);
     sqlx::query(
-        "INSERT INTO workers (id, kind, owner, capabilities, version, status, revision) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO workers (id, kind, owner, capabilities, version, status, revision, labels) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&row.id)
     .bind(&row.kind)
@@ -352,6 +352,7 @@ pub(crate) async fn insert_worker(
     .bind(&row.version)
     .bind(&row.status)
     .bind(row.revision)
+    .bind(&row.labels)
     .execute(&mut **tx)
     .await
     .map_err(|err| match unique_violation(&err) {
@@ -373,7 +374,7 @@ async fn update_worker(
     let row = WorkerRow::from(after);
     let done = sqlx::query(
         "UPDATE workers SET kind = ?, owner = ?, capabilities = ?, version = ?, status = ?, \
-         revision = ? WHERE id = ? AND revision = ?",
+         revision = ?, labels = ? WHERE id = ? AND revision = ?",
     )
     .bind(&row.kind)
     .bind(&row.owner)
@@ -381,6 +382,7 @@ async fn update_worker(
     .bind(&row.version)
     .bind(&row.status)
     .bind(row.revision)
+    .bind(&row.labels)
     .bind(&row.id)
     .bind(version_to_db(before.revision))
     .execute(&mut **tx)

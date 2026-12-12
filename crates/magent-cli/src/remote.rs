@@ -36,18 +36,19 @@ pub struct InviteReply {
 
 /// The invite's path and body: the new worker's description when --kind
 /// and --owner are given, nothing for an existing worker.
-pub fn invite_request(args: &InviteArgs) -> (String, Option<Value>) {
+pub fn invite_request(args: &InviteArgs) -> anyhow::Result<(String, Option<Value>)> {
     let path = format!("/workers/{}/invite", args.id);
     let body = match (&args.kind, &args.owner) {
         (Some(kind), Some(owner)) => Some(json!({
             "kind": kind,
             "owner": owner,
             "capabilities": args.capabilities,
+            "labels": crate::args::labels(&args.labels)?,
             "version": args.version,
         })),
         _ => None,
     };
-    (path, body)
+    Ok((path, body))
 }
 
 /// The invite, and the command to run on the worker's machine.

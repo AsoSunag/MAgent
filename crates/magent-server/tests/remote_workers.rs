@@ -159,7 +159,13 @@ impl Api {
 }
 
 fn laptop() -> Value {
-    json!({ "kind": "agent", "owner": HUMAN, "capabilities": [TYPE], "version": "0.2.0" })
+    json!({
+        "kind": "agent",
+        "owner": HUMAN,
+        "capabilities": [TYPE],
+        "labels": { "os": "linux" },
+        "version": "0.2.0",
+    })
 }
 
 #[tokio::test]
@@ -175,6 +181,7 @@ async fn an_invite_gives_a_code_and_the_join_trades_it_for_a_token_once() {
     );
     assert_eq!(invite.body["worker"]["id"], "laptop-agent");
     assert_eq!(invite.body["worker"]["version"], "0.2.0");
+    assert_eq!(invite.body["worker"]["labels"], json!({ "os": "linux" }));
     assert_eq!(invite.headers[header::CACHE_CONTROL], "no-store");
     let expires = OffsetDateTime::parse(
         invite.body["expires_at"].as_str().unwrap(),

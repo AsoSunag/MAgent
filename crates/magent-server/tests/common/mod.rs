@@ -22,6 +22,7 @@ pub fn repo(path: &str) -> PathBuf {
 
 pub fn new_worker(id: &str, kind: WorkerKind, capabilities: &[&str]) -> NewWorker {
     NewWorker {
+        labels: Default::default(),
         id: WorkerId::from(id),
         kind,
         owner: HUMAN.to_owned(),

@@ -8,8 +8,8 @@ use std::fmt::Debug;
 use common::*;
 use magent_core::{
     Actor, ActorKind, Autonomy, ClaimTarget, Command, Counts, EVENT_SCHEMA_VERSION, Event,
-    EventKind, LeaseId, NewWorker, Rejection, Source, Task, TaskId, TaskPatch, TaskState, TokenId,
-    TranscriptId, Worker, WorkerId, WorkerKind, WorkerStatus,
+    EventKind, Labels, LeaseId, NewWorker, Rejection, Source, Task, TaskId, TaskPatch, TaskState,
+    TokenId, TranscriptId, Worker, WorkerId, WorkerKind, WorkerStatus,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -423,6 +423,7 @@ fn command_json_is_frozen() {
 
 fn new_worker() -> NewWorker {
     NewWorker {
+        labels: Default::default(),
         id: WorkerId::from(WORKER),
         kind: WorkerKind::Agent,
         owner: "gautier".into(),
@@ -451,6 +452,11 @@ fn worker_event_kinds() -> Vec<EventKind> {
         EventKind::WorkerTokenRotated {
             token: TokenId(Ulid::from_parts(1_796_720_400_000, 77)),
         },
+        // Week 7: last, so the earlier kinds keep their frozen seq.
+        EventKind::WorkerLabelsChanged {
+            labels: labels(&[("net", "internal"), ("gpu", "true")]),
+            reason: "moved to the GPU box".into(),
+        },
     ]
 }
 
@@ -465,7 +471,7 @@ fn worker_event(n: u64, kind: EventKind) -> Event {
 #[test]
 fn worker_events_round_trip_and_are_frozen() {
     let kinds = worker_event_kinds();
-    assert_eq!(kinds.len(), 6, "one snapshot per worker event kind");
+    assert_eq!(kinds.len(), 7, "one snapshot per worker event kind");
     for (n, kind) in kinds.into_iter().enumerate() {
         let event = worker_event(n as u64 + 1, kind);
         round_trip(&event);
@@ -523,6 +529,56 @@ fn policy_events_round_trip_and_are_frozen() {
     }
 }
 
+fn labels(pairs: &[(&str, &str)]) -> Labels {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+/// Week 7, design decision 18: a registration with labels carries them in
+/// key order; one without reads and writes exactly as before (the
+/// `worker_registered` snapshot above is unchanged).
+#[test]
+fn labels_json_is_frozen() {
+    let event = worker_event(
+        1,
+        EventKind::WorkerRegistered {
+            worker: NewWorker {
+                labels: labels(&[("os", "linux"), ("gpu", "true"), ("app.unreal", "5.5")]),
+                ..new_worker()
+            },
+        },
+    );
+    round_trip(&event);
+    insta::assert_json_snapshot!("worker_registered_with_labels", event);
+    insta::assert_json_snapshot!(
+        "change_labels",
+        Command::ChangeLabels {
+            worker: WorkerId::from(WORKER),
+            labels: labels(&[("net", "internal")]),
+            reason: "drafts read internal repos".into(),
+        }
+    );
+
+    // A week 6 registration, with no labels, still reads, and its worker
+    // has none.
+    let text = r#"{"type":"worker_registered","worker":{"id":"release-notes-agent","kind":"agent","owner":"gautier","capabilities":["release-notes.draft"],"version":"0.1.0"}}"#;
+    let kind: EventKind = serde_json::from_str(text).unwrap();
+    let EventKind::WorkerRegistered { worker } = &kind else {
+        panic!("{kind:?}");
+    };
+    assert!(worker.labels.is_empty());
+    assert_eq!(serde_json::to_string(&kind).unwrap(), text);
+    // A projection stored before week 7 has no labels either.
+    let old: Worker = serde_json::from_value(json!({
+        "id": WORKER, "kind": "agent", "owner": "gautier", "capabilities": [],
+        "version": "1", "status": "active", "revision": 1,
+    }))
+    .unwrap();
+    assert!(old.labels.is_empty());
+}
+
 #[test]
 fn workers_round_trip() {
     for kind in WorkerKind::ALL {
@@ -531,6 +587,7 @@ fn workers_round_trip() {
     }
     round_trip(&new_worker());
     round_trip(&Worker {
+        labels: Default::default(),
         id: WorkerId::from(WORKER),
         kind: WorkerKind::Copilot,
         owner: "gautier".into(),
