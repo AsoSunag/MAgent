@@ -309,6 +309,9 @@ fn start_block(start: &Map<String, Value>) -> anyhow::Result<StartBlock> {
             bail!("start.env: a mapping of variable to value");
         };
         for (key, value) in vars {
+            if SCRUBBED.contains(&key.as_str()) {
+                bail!("start.env.{key}: the instance's token comes from its join, not the pool");
+            }
             let value = match value {
                 Value::String(s) => s.clone(),
                 Value::Number(_) | Value::Bool(_) => value.to_string(),
@@ -381,9 +384,6 @@ async fn process_start(context: &Context, start: Start) -> anyhow::Result<Starte
             .env("NODE_EXTRA_CA_CERTS", ca);
     }
     for (key, value) in &env {
-        if SCRUBBED.contains(&key.as_str()) {
-            bail!("start.env.{key}: the instance's token comes from its join, not the pool");
-        }
         child.env(key, value);
     }
     if let Some(cwd) = &cwd {
@@ -686,6 +686,17 @@ mod tests {
         assert_eq!(free.cpus, Some(1.5));
         assert_eq!(free.named["unreal"], 0.0);
         assert_eq!(fits(&free, &one), 0);
+    }
+
+    #[test]
+    fn a_start_block_cannot_set_the_instance_token() {
+        for key in SCRUBBED {
+            let mut start = Map::new();
+            start.insert("command".into(), json!(["agent"]));
+            start.insert("env".into(), json!({ key: "secret" }));
+            let err = start_block(&start).err().expect("refused before the join");
+            assert!(err.to_string().contains(key), "{err}");
+        }
     }
 
     #[test]
