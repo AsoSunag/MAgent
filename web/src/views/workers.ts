@@ -72,16 +72,42 @@ export function labelPairs(labels: Record<string, string> | undefined): string[]
     .map(([k, v]) => `${k}=${v}`);
 }
 
+/** How a limit reads after "capped by" (week 7, day 6). */
+export function limitWords(limit: string): string {
+  switch (limit) {
+    case "max":
+      return "the pool's max";
+    case "max_concurrent":
+      return "a task type's max_concurrent";
+    case "provider":
+      return "provider capacity";
+    case "budget":
+      return "the daily budget";
+    case "board":
+      return "the board's --max-scaled";
+    default:
+      return limit;
+  }
+}
+
 /**
- * A pool's size in one line (week 7, design decision 19): its limits, and
- * what the queue wants of it now.
+ * A pool's size in one line (week 7, design decision 19): its limits, what
+ * the queue wants of it now, what runs, and since day 6 the limit that
+ * holds it back, such as "3 wanted, 1 running, capped by provider capacity".
  */
 export function poolSize(pool: Pool, demand: Demand | undefined): string {
   const { min, max } = pool.pool.scale;
   const limits = min === max ? `${max} instance${max === 1 ? "" : "s"}` : `${min} to ${max} instances`;
   const share = demand?.pools.find((p) => p.pool === pool.name);
   if (!share) return limits;
-  return `${limits} · ${share.queued} queued for it, wants ${share.wanted}`;
+  if (share.asked === undefined) return `${limits} · ${share.queued} queued for it, wants ${share.wanted}`;
+  let line = `${limits} · ${share.queued} queued for it, ${share.asked} wanted, ${share.running ?? 0} running`;
+  if (share.capped_by) line += `, capped by ${limitWords(share.capped_by)} at ${share.size ?? 0}`;
+  if (share.budget) {
+    const used = Math.round(share.budget.used_hours * 10) / 10;
+    line += ` · ${used} of ${share.budget.hours_per_day} worker-hours today`;
+  }
+  return line;
 }
 
 const WORKER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;

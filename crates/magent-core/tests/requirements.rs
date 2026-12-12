@@ -294,3 +294,34 @@ fn plan_children_take_their_step_requirements_and_inherit_only_when_asked() {
         assert_eq!(err.rule(), "invalid_plan");
     }
 }
+
+/// Week 7, day 6: a type's `claim.max_concurrent` bounds its claims, after
+/// the requirements, whichever way the claim came.
+#[test]
+fn a_claim_past_the_types_max_concurrent_is_refused() {
+    let mut b = queued_requiring(&[]);
+    let id = b.id;
+    let claim = Command::Claim {
+        target: ClaimTarget::Task { id },
+    };
+    let mut ctx = b.ctx(agent(WORKER));
+    ctx.policy.max_concurrent = Some(2);
+    ctx.held_of_type = 2;
+    let err = b.run_with(claim.clone(), ctx).unwrap_err();
+    assert_eq!(
+        err,
+        Rejection::Concurrency {
+            task_type: b.task().task_type.clone(),
+            max: 2,
+        }
+    );
+    assert_eq!(err.rule(), "claim.max_concurrent");
+    assert_eq!(b.state(), TaskState::Queued);
+
+    // One under the limit, or no limit at all, and it goes through.
+    let mut ctx = b.ctx(agent(WORKER));
+    ctx.policy.max_concurrent = Some(2);
+    ctx.held_of_type = 1;
+    b.run_with(claim, ctx).unwrap();
+    assert_eq!(b.state(), TaskState::Claimed);
+}

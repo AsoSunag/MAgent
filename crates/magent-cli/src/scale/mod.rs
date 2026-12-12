@@ -22,6 +22,14 @@
 //!   and its slot disabled; so is an active slot no instance runs in.
 //! - Each change of a pool's size is recorded as `pool_scaled`, with the
 //!   demand the scaler saw. Starting a process is not board state.
+//! - **Limits** (week 7, day 6): each look, the scaler tells the board what
+//!   the pool's provider runs and has room for
+//!   (`POST /pools/{name}/capacity`). The board answers the size every limit
+//!   allows (the pool's `max`, its task types' `claim.max_concurrent`, that
+//!   room, the pool's daily budget and the board's `--max-scaled`; the
+//!   lowest wins), and records `pool_capped` or `pool_uncapped` when the
+//!   limit that binds changes. The scaler aims for that size: it starts up
+//!   to it, and stops idle instances above it.
 //!
 //! The scaler reads no metrics, sends no policy command and never starts a
 //! person: a pool only starts `agent` workers.
@@ -151,6 +159,24 @@ struct PoolDemand {
     pool: String,
     queued: u64,
     wanted: u32,
+    /// What every limit allows: the size to aim for (week 7, day 6). A
+    /// board from before day 6 sends none, and `wanted` is the size.
+    #[serde(default)]
+    size: Option<u32>,
+    #[serde(default)]
+    capped_by: Option<String>,
+}
+
+impl PoolDemand {
+    fn size(&self) -> u32 {
+        self.size.unwrap_or(self.wanted)
+    }
+}
+
+/// What `POST /pools/{name}/capacity` answers.
+#[derive(Debug, Deserialize)]
+struct CapacityReply {
+    demand: PoolDemand,
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,6 +268,8 @@ pub struct Scaler {
     /// Pools this scaler leaves alone, each said once: refused by the board,
     /// or with a provider that could not be run.
     warned: BTreeSet<String>,
+    /// The limit holding each capped pool back, as last said.
+    capped: BTreeMap<String, String>,
 }
 
 impl Scaler {
@@ -252,6 +280,7 @@ impl Scaler {
             client,
             changed: BTreeMap::new(),
             warned: BTreeSet::new(),
+            capped: BTreeMap::new(),
         })
     }
 
@@ -427,6 +456,19 @@ impl Scaler {
             }
         }
 
+        // Week 7, day 6: tell the board what the provider has room for,
+        // and aim for the size every limit allows.
+        let want = match self.report(pool, &provider, &running).await {
+            Ok(Some(reported)) => reported,
+            Ok(None) => want.clone(),
+            Err(err) => {
+                eprintln!("scale: {name}: could not report its capacity: {err:#}");
+                want.clone()
+            }
+        };
+        let want = &want;
+        self.note_cap(&name, want.capped_by.as_deref(), want);
+
         let cooldown = Duration::from_secs(pool.scale().cooldown_seconds);
         let cooling = self
             .changed
@@ -435,7 +477,7 @@ impl Scaler {
         let keys: BTreeSet<u32> = running.keys().copied().collect();
         let plan = plan(
             pool,
-            want.wanted,
+            want.size(),
             &keys,
             &slots,
             OffsetDateTime::now_utc(),
@@ -474,6 +516,76 @@ impl Scaler {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Ask the pool's provider how many more instances fit, and report it
+    /// with the instances running: the pool's share of demand with every
+    /// limit applied. `None` from a board that predates the report.
+    async fn report(
+        &self,
+        pool: &Pool,
+        provider: &str,
+        running: &BTreeMap<u32, Instance>,
+    ) -> anyhow::Result<Option<PoolDemand>> {
+        let name = pool.name();
+        let resources = Resources::of_pool(pool.resources()).map_err(anyhow::Error::msg)?;
+        let described: Description = self
+            .call(
+                provider,
+                Request::Describe {
+                    context: self.context(provider),
+                    pools: BTreeMap::from([(name.to_owned(), resources)]),
+                },
+            )
+            .await?;
+        let fits = described.fits.get(name).copied().unwrap_or(0);
+        let running = u32::try_from(running.len()).unwrap_or(u32::MAX);
+        let reply = self
+            .client
+            .fetch(
+                Method::POST,
+                &format!("/pools/{name}/capacity"),
+                &[],
+                Some(json!({ "running": running, "fits": fits })),
+            )
+            .await;
+        match reply {
+            Ok(reply) => Ok(Some(serde_json::from_value::<CapacityReply>(reply)?.demand)),
+            Err(err)
+                if err.downcast_ref::<ApiFailure>().is_some_and(|f| {
+                    matches!(
+                        f.status,
+                        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                    ) && f.rule != "pool.unknown"
+                }) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Say once when a limit starts or stops holding a pool back.
+    fn note_cap(&mut self, pool: &str, limit: Option<&str>, want: &PoolDemand) {
+        let before = self.capped.get(pool).cloned();
+        if before.as_deref() == limit {
+            return;
+        }
+        match limit {
+            Some(limit) => {
+                eprintln!(
+                    "scale: {pool}: capped by {} at {} ({} wanted)",
+                    crate::client::limit_words(limit),
+                    want.size(),
+                    want.wanted
+                );
+                self.capped.insert(pool.to_owned(), limit.to_owned());
+            }
+            None => {
+                eprintln!("scale: {pool}: no longer capped");
+                self.capped.remove(pool);
+            }
+        }
     }
 
     /// Start slot `slot` of `pool` if its provider has room: `false` if it
@@ -611,8 +723,16 @@ impl Scaler {
                 .iter()
                 .filter(|i| i.state == InstanceState::Running)
                 .count();
+            // All at once, so stopping takes one grace period however many
+            // instances run, and fits in the time a service manager gives.
+            let stops = listed
+                .instances
+                .iter()
+                .map(|instance| self.stop_instance(&provider, &instance.instance));
+            for stopped in futures_util::future::join_all(stops).await {
+                stopped?;
+            }
             for instance in &listed.instances {
-                self.stop_instance(&provider, &instance.instance).await?;
                 self.stop_slot(&name, instance.slot, "the scaler stopped")
                     .await?;
             }

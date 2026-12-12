@@ -342,6 +342,97 @@ fn an_empty_pool_grows_to_two_when_tasks_arrive_and_shrinks_to_zero_when_idle() 
     board.replay_check();
 }
 
+/// The pool's events of one kind, as `(kind, limit)`.
+fn caps(board: &Board, pool: &str) -> Vec<(String, String)> {
+    let (status, body) = board.http("GET", &format!("/pools/{pool}"), Some(&board.admin), None);
+    assert_eq!(status, 200, "{body}");
+    body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            matches!(
+                e["kind"]["type"].as_str(),
+                Some("pool_capped" | "pool_uncapped")
+            )
+        })
+        .map(|e| {
+            assert_eq!(e["actor"]["kind"], "scaler");
+            (
+                e["kind"]["type"].as_str().unwrap().to_owned(),
+                e["kind"]["limit"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Week 7, day 6: every limit applies and the lowest wins. The provider's
+/// room holds the pool at one; once the machine allows more, the board's
+/// `--max-scaled` holds it at two. Each change of the binding limit is
+/// recorded once.
+#[test]
+fn the_lowest_limit_holds_a_pool_and_each_change_is_recorded_once() {
+    let board = Board::start("serve", &[("drafters", DRAFTERS)], &["--max-scaled", "2"]);
+    std::fs::write(
+        board.path("scale.yaml"),
+        "providers:\n  fake:\n    join: true\n    max_instances: 1\n",
+    )
+    .unwrap();
+    let state = board.path("state");
+    let gautier = board.register("gautier", "human", &[]);
+    let scaler = board.register("scaler", "scaler", &["drafters"]);
+    for _ in 0..3 {
+        board.classify(&gautier);
+    }
+
+    let said = board.scale_once(&scaler, &state);
+    assert!(said.contains("drafters: 0 -> 1"), "{said}");
+    assert!(said.contains("capped by provider capacity at 1"), "{said}");
+    assert_eq!(
+        caps(&board, "drafters"),
+        [("pool_capped".into(), "provider".into())]
+    );
+    // The same look records nothing more.
+    board.scale_once(&scaler, &state);
+    assert_eq!(board.steps("drafters"), [(0, 1)]);
+    assert_eq!(caps(&board, "drafters").len(), 1);
+
+    // The machine allows three now; the board allows two.
+    std::fs::write(
+        board.path("scale.yaml"),
+        "providers:\n  fake:\n    join: true\n    max_instances: 3\n",
+    )
+    .unwrap();
+    let said = board.scale_once(&scaler, &state);
+    assert!(said.contains("drafters: 1 -> 2"), "{said}");
+    assert!(
+        said.contains("capped by the board's --max-scaled at 2"),
+        "{said}"
+    );
+    assert_eq!(
+        caps(&board, "drafters"),
+        [
+            ("pool_capped".into(), "provider".into()),
+            ("pool_capped".into(), "board".into())
+        ]
+    );
+    let (status, demand) = board.http("GET", "/demand", Some(&board.admin), None);
+    assert_eq!(status, 200);
+    let share = &demand["pools"][0];
+    assert_eq!(share["asked"], 3);
+    assert_eq!(share["running"], 2);
+    assert_eq!(share["size"], 2);
+    assert_eq!(share["limits"]["provider"], 3);
+    assert_eq!(share["capped_by"], "board");
+
+    // The board refuses a third slot itself, whoever asks.
+    let (status, refused) =
+        board.http("POST", "/pools/drafters/slots/3/start", Some(&scaler), None);
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["rule"], "pool.capped");
+    board.replay_check();
+}
+
 /// A slot whose instance is gone is disabled on the next look, so its
 /// token is useless; and a scaler token that may not scale a pool leaves
 /// it alone.
@@ -417,7 +508,9 @@ scale:
     let second = board.classify(&gautier);
     let said = board.scale_once(&scaler, &state);
     assert!(said.contains("sleepers: 0 -> 1"), "{said}");
-    assert!(said.contains("no room"), "{said}");
+    // The machine's room is the limit that binds (week 7, day 6), so the
+    // scaler does not even try a second.
+    assert!(said.contains("capped by provider capacity at 1"), "{said}");
 
     let dir = state.join("process").join("sleepers-1");
     let record: Value =

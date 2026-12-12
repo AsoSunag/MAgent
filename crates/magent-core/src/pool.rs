@@ -78,8 +78,19 @@ pub fn apply_pool(
             }))
         }
         (EventKind::PoolCreated { .. }, Some(_)) => Err(bad("the pool already exists")),
-        (EventKind::PoolScaled { .. }, None) => Err(bad("the pool does not exist yet")),
-        (EventKind::CommandRejected { .. } | EventKind::PoolScaled { .. }, record) => {
+        (
+            EventKind::PoolScaled { .. }
+            | EventKind::PoolCapped { .. }
+            | EventKind::PoolUncapped { .. },
+            None,
+        ) => Err(bad("the pool does not exist yet")),
+        (
+            EventKind::CommandRejected { .. }
+            | EventKind::PoolScaled { .. }
+            | EventKind::PoolCapped { .. }
+            | EventKind::PoolUncapped { .. },
+            record,
+        ) => {
             if event.version.is_some() {
                 return Err(ApplyError::VersionGap {
                     expected: None,

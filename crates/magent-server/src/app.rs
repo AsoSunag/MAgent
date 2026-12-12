@@ -11,7 +11,8 @@ use magent_policy::{
     check_scope, may_claim,
 };
 use magent_store::{
-    Appended, AppendedWorker, NewChild, NewEvent, SampleGuard, Store, StoreError, TokenOwner,
+    Appended, AppendedWorker, ConcurrencyGuard, Guards, NewChild, NewEvent, SampleGuard, Store,
+    StoreError, TokenOwner,
 };
 use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
@@ -172,6 +173,14 @@ pub enum Outcome {
         worker: Option<Worker>,
         join: Option<crate::pools::SlotJoin>,
     },
+    /// A scaler reported its provider's room for a pool (week 7, day 6).
+    /// `events` is the `pool_capped` or `pool_uncapped` it set off, if the
+    /// limit that binds the pool changed; `demand` the pool's share of
+    /// demand with the report applied.
+    CapacityAccepted {
+        events: Vec<Event>,
+        demand: crate::pools::PoolDemand,
+    },
 }
 
 /// The id of the human an admin token acts as. Its commands are recorded
@@ -231,6 +240,13 @@ pub struct App {
     /// When each worker last reached the board, and from where: for the
     /// Workers tab, kept in memory only (week 6, day 5).
     presence: Arc<Presence>,
+    /// The most scaled workers the board lets run at once, over every pool
+    /// (`board serve --max-scaled`, week 7, day 6): a safety net, not
+    /// board state.
+    max_scaled: Option<u32>,
+    /// What each pool's provider last said it has room for, as its scaler
+    /// reported it: a fact about a machine, kept in memory only.
+    capacities: Arc<crate::pools::Capacities>,
     /// The tracer of `board serve`, when `OTEL_EXPORTER_OTLP_ENDPOINT` is
     /// set (week 6, design decision 14); `None`, tracing is off.
     pub(crate) tracer: Option<SdkTracer>,
@@ -395,6 +411,8 @@ impl App {
             tls_root: None,
             trace_ui: None,
             presence: Arc::new(Presence::default()),
+            max_scaled: None,
+            capacities: Arc::new(crate::pools::Capacities::default()),
             tracer: None,
             trace_roots: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -426,6 +444,23 @@ impl App {
     pub fn with_trace_ui(mut self, url: Option<String>) -> App {
         self.trace_ui = url.map(|u| Arc::from(u.trim_end_matches('/')));
         self
+    }
+
+    /// Let at most `max` scaled workers run at once over every pool
+    /// (`board serve --max-scaled`, week 7, day 6).
+    #[must_use]
+    pub fn with_max_scaled(mut self, max: Option<u32>) -> App {
+        self.max_scaled = max;
+        self
+    }
+
+    /// The board-wide ceiling on scaled workers, if any.
+    pub fn max_scaled(&self) -> Option<u32> {
+        self.max_scaled
+    }
+
+    pub(crate) fn capacities(&self) -> &crate::pools::Capacities {
+        &self.capacities
     }
 
     /// The trace viewer the web UI links to, if any.
@@ -721,10 +756,19 @@ impl App {
         // 3. What the command does to the task. T2.3: an L3 submit is the
         // review sample when the type's L3 count says so; the append checks
         // the count again, so two submits racing cannot both skip review.
-        let guard = match &command {
+        let sample = match &command {
             Command::Submit { .. } if policy.autonomy() == Autonomy::L3 => Some(SampleGuard {
                 task_type: task_type.clone(),
                 prior: self.store.l3_results(&task_type).await?,
+            }),
+            _ => None,
+        };
+        // Week 7, day 6: a claim of a type with a limit is counted again
+        // in the append's transaction, so racing claims cannot pass it.
+        let concurrency = match (&command, policy.claim().max_concurrent) {
+            (Command::Claim { .. }, Some(max)) => Some(ConcurrencyGuard {
+                task_type: task_type.clone(),
+                max,
             }),
             _ => None,
         };
@@ -738,9 +782,13 @@ impl App {
                 now,
             )
             .await?;
-        if let Some(guard) = &guard {
+        if let Some(guard) = &sample {
             ctx.review = policy.review().samples(guard.prior + 1);
         }
+        let guards = Guards {
+            sample,
+            concurrency,
+        };
         let kinds = match decide(&command, task.as_ref(), &ctx) {
             Ok(kinds) => kinds,
             Err(rejection) => {
@@ -829,7 +877,7 @@ impl App {
                     events,
                     children,
                     Ulid::generate,
-                    guard,
+                    guards,
                 )
                 .await
             {
@@ -853,6 +901,15 @@ impl App {
                         Some(task) => Outcome::Existing { task },
                         None => return Err(StoreError::IdempotencyKeyTaken { key }.into()),
                     }
+                }
+                // Claims of the type landed since it was counted, and the
+                // limit is reached: refused like the count would have.
+                Err(StoreError::ConcurrencyCap { task_type, max }) => {
+                    let refusal = Refusal::State(Rejection::Concurrency { task_type, max });
+                    let id = task.as_ref().map(|t| t.id);
+                    return self
+                        .refuse(id, task.as_ref(), &actor, &command, refusal, now)
+                        .await;
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -891,10 +948,23 @@ impl App {
                 })
                 .cloned()
                 .collect();
+            // Week 7, day 6: a type with as many claims as its
+            // `claim.max_concurrent` allows has nothing to hand out now.
+            let mut open = Vec::with_capacity(claimable.len());
+            for task_type in &claimable {
+                if !self.at_concurrency_limit(policies, task_type).await? {
+                    open.push(task_type.clone());
+                }
+            }
+            if !claimable.is_empty() && open.is_empty() {
+                return Ok(Loaded::NothingQueued {
+                    task_types: task_types.to_vec(),
+                });
+            }
             let queues = if claimable.is_empty() {
                 task_types
             } else {
-                &claimable
+                &open
             };
             let none = Labels::new();
             let labels = worker.map_or(&none, |w| &w.labels);
@@ -943,6 +1013,22 @@ impl App {
         })
     }
 
+    /// Whether `task_type` has as many tasks claimed as its
+    /// `claim.max_concurrent` allows (week 7, day 6).
+    async fn at_concurrency_limit(
+        &self,
+        policies: &PolicySet,
+        task_type: &str,
+    ) -> Result<bool, StoreError> {
+        let Some(max) = policies
+            .get(task_type)
+            .and_then(|policy| policy.claim().max_concurrent)
+        else {
+            return Ok(false);
+        };
+        Ok(self.store.held_of_type(task_type).await? >= u64::from(max))
+    }
+
     /// Fill `Ctx` from the clock, the policy and the store.
     async fn context(
         &self,
@@ -966,6 +1052,12 @@ impl App {
         // registry holds for the worker (week 7).
         if let Some(worker) = worker {
             ctx.labels = worker.labels.clone();
+        }
+        // And no more claims of the type than its limit (week 7, day 6).
+        if let (Command::Claim { .. }, Some(task)) = (command, task)
+            && policy.claim().max_concurrent.is_some()
+        {
+            ctx.held_of_type = self.store.held_of_type(&task.task_type).await?;
         }
         if let Command::Create(new) = command {
             ctx.deps_met = self.deps_done(&new.deps).await?;

@@ -1,6 +1,6 @@
 //! Week 7, design decision 19: the pool streams and their projection.
 
-use magent_core::{EVENT_SCHEMA_VERSION, Event, PoolRecord, apply_pool};
+use magent_core::{EVENT_SCHEMA_VERSION, Event, EventKind, PoolRecord, apply_pool};
 use sqlx::{Sqlite, Transaction};
 
 use crate::error::{StoreError, unique_violation};
@@ -107,6 +107,26 @@ impl Store {
     }
 
     /// The events of one pool's stream, refusals included, in order.
+    /// The limit that holds the pool below what its queue asks for, as the
+    /// log last recorded it: the `limit` of its latest `pool_capped`, or
+    /// `None` if there is none or a `pool_uncapped` came after it (week 7,
+    /// day 6).
+    pub async fn pool_cap(&self, name: &str) -> Result<Option<String>, StoreError> {
+        let row = sqlx::query_as::<_, EventRow>(select_events!(
+            "WHERE stream = 'pool' AND stream_id = ? \
+             AND kind IN ('pool_capped', 'pool_uncapped') ORDER BY seq DESC LIMIT 1"
+        ))
+        .bind(name)
+        .fetch_optional(self.read_pool())
+        .await?;
+        Ok(
+            match row.map(Event::try_from).transpose()?.map(|e| e.kind) {
+                Some(EventKind::PoolCapped { limit, .. }) => Some(limit),
+                _ => None,
+            },
+        )
+    }
+
     pub async fn pool_events(&self, name: &str) -> Result<Vec<Event>, StoreError> {
         sqlx::query_as::<_, EventRow>(select_events!(
             "WHERE stream = 'pool' AND stream_id = ? ORDER BY seq"

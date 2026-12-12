@@ -15,6 +15,7 @@ pub const T0: OffsetDateTime = datetime!(2026-12-08 09:00 UTC);
 pub const LEASE_SECONDS: i64 = 300;
 pub const POLICY: TypePolicy = TypePolicy {
     requires: magent_core::Selector::EMPTY,
+    max_concurrent: None,
     lease_seconds: LEASE_SECONDS,
     autonomy: magent_core::Autonomy::L2,
 };

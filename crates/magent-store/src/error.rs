@@ -28,6 +28,10 @@ pub enum StoreError {
     /// Another writer appended to the pool's stream first (week 7).
     #[error("pool {pool} was changed concurrently")]
     PoolConflict { pool: String },
+    /// A claim would pass its type's `claim.max_concurrent`: claims of the
+    /// type landed since the caller counted them (week 7, day 6).
+    #[error("{max} {task_type} task(s) are claimed already")]
+    ConcurrencyCap { task_type: String, max: u32 },
     /// The token hash is already on record: the same secret twice.
     #[error("this token is already issued")]
     TokenTaken,

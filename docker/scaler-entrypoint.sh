@@ -5,7 +5,8 @@
 #
 # It reads the admin token the board wrote to the shared volume, registers
 # the `scaler` worker the first time (kind scaler: its capabilities are the
-# pools it may scale) or gives it a new token on every later start, and
+# pools it may scale), or on every later start brings its pools in line with
+# MAGENT_SCALER_POOLS and gives it a new token, and
 # runs the scaler with that token, kept in a private temp dir. On SIGTERM
 # (`docker compose stop` or `down`) the scaler stops every instance it
 # started and disables their slots.
@@ -41,7 +42,16 @@ token_of() {
 
 tokens="$(mktemp -d)"
 chmod 700 "$tokens"
-if call worker show "$id" >/dev/null 2>&1; then
+if shown="$(call worker show "$id" 2>/dev/null)"; then
+  # The pools it may scale follow MAGENT_SCALER_POOLS at every start, not
+  # only the first: a pool added to docker/pools/ later is scaled too.
+  current="$(printf '%s' "$shown" | node -e "process.stdout.write(JSON.parse(require('fs').readFileSync(0, 'utf8')).worker.capabilities.join(' '))")"
+  # shellcheck disable=SC2086 # one word per pool
+  set -- $pools
+  if [ "$current" != "$*" ]; then
+    call worker can "$id" "$@" >/dev/null
+    say "$id now scales: $pools (was: ${current:-none})"
+  fi
   reply="$(call worker rotate-token "$id")"
   say "new token for $id"
 else

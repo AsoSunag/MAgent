@@ -53,6 +53,7 @@ impl Log {
         };
         let policy = TypePolicy {
             requires: magent_core::Selector::EMPTY,
+            max_concurrent: None,
             lease_seconds: 300,
             autonomy,
         };
@@ -417,6 +418,7 @@ impl Life {
         log.now += Duration::seconds(1);
         let policy = TypePolicy {
             requires: magent_core::Selector::EMPTY,
+            max_concurrent: None,
             lease_seconds: 300,
             autonomy,
         };

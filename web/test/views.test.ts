@@ -141,6 +141,28 @@ describe("workers helpers", () => {
     expect(poolSize(one, { groups: [], pools: [] })).toBe("1 instance");
   });
 
+  it("names the limit that holds a pool back", () => {
+    const pool = {
+      name: "drafters",
+      revision: 1,
+      pool: {
+        pool: "drafters",
+        provider: "process",
+        worker: { kind: "agent", owner: "gautier", capabilities: ["release-notes.draft"], labels: {} },
+        scale: { min: 0, max: 3, tasks_per_worker: 1, idle_seconds: 300, cooldown_seconds: 30 },
+      },
+    };
+    const share = { pool: "drafters", queued: 3, wanted: 3, min: 0, max: 3, running: 1, asked: 3, size: 1, limits: { max: 3, provider: 1 } };
+    expect(poolSize(pool, { groups: [], pools: [{ ...share, capped_by: "provider" }] })).toBe(
+      "0 to 3 instances · 3 queued for it, 3 wanted, 1 running, capped by provider capacity at 1",
+    );
+    expect(poolSize(pool, { groups: [], pools: [{ ...share, size: 3 }] })).toBe("0 to 3 instances · 3 queued for it, 3 wanted, 1 running");
+    const spent = { ...share, size: 0, capped_by: "budget", budget: { hours_per_day: 8, used_hours: 8.04 } };
+    expect(poolSize(pool, { groups: [], pools: [spent] })).toBe(
+      "0 to 3 instances · 3 queued for it, 3 wanted, 1 running, capped by the daily budget at 0 · 8 of 8 worker-hours today",
+    );
+  });
+
   it("writes the join command", () => {
     expect(joinCommand({ code: "mgj_x" }, "https://board.lan/")).toBe("board worker join \\\n  --url https://board.lan \\\n  --code mgj_x");
     expect(joinCommand({ code: "mgj_x", ca_fingerprint: "ab:cd" }, "https://b")).toContain("--fingerprint ab:cd");

@@ -1,0 +1,21 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: event
+---
+{
+  "seq": 0,
+  "id": "01M9AE35M000000000000009RG",
+  "task_id": null,
+  "pool": "drafters",
+  "version": null,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "scaler",
+    "name": "scaler"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "pool_uncapped",
+    "limit": "provider"
+  }
+}

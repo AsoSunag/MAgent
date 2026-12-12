@@ -522,9 +522,11 @@ async fn demand_groups_the_queue_and_names_who_can_take_it() {
         demand["pools"],
         json!([
             { "pool": "classifiers", "provider": "process", "min": 0, "max": 3,
-              "tasks_per_worker": 2, "queued": 2, "wanted": 1 },
+              "tasks_per_worker": 2, "queued": 2, "wanted": 1, "running": 0,
+              "asked": 1, "size": 1, "limits": { "max": 3 } },
             { "pool": "gpu", "provider": "process", "min": 0, "max": 1,
-              "tasks_per_worker": 1, "queued": 1, "wanted": 1 },
+              "tasks_per_worker": 1, "queued": 1, "wanted": 1, "running": 0,
+              "asked": 1, "size": 1, "limits": { "max": 1 } },
         ])
     );
 

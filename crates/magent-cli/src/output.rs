@@ -383,6 +383,20 @@ pub fn event_line(event: &Event) -> String {
             channel,
             ..
         } => format!("{from:?} to {to:?} through {channel}: {reason}"),
+        EventKind::MaxConcurrentChanged {
+            from,
+            to,
+            reason,
+            channel,
+        } => {
+            let limit =
+                |n: &Option<u32>| n.map_or_else(|| "no limit".to_owned(), |n| n.to_string());
+            format!(
+                "claims at once {} -> {} through {channel}: {reason}",
+                limit(from),
+                limit(to)
+            )
+        }
         EventKind::PoolCreated { source, .. } => match source {
             Some(source) => format!("from {source}"),
             None => String::new(),
@@ -396,6 +410,13 @@ pub fn event_line(event: &Event) -> String {
             queued,
             wanted,
         } => format!("{from} -> {to} instances ({queued} queued, {wanted} wanted)"),
+        EventKind::PoolCapped { limit, asked, size } => format!(
+            "capped by {} at {size} ({asked} wanted)",
+            crate::client::limit_words(limit)
+        ),
+        EventKind::PoolUncapped { limit } => {
+            format!("no longer capped by {}", crate::client::limit_words(limit))
+        }
         EventKind::WorkerVersionChanged { from, to } => format!("{from} -> {to}"),
         EventKind::WorkerTokenRotated { token } => format!("token {token}"),
         EventKind::CommandRejected { rule, reason, .. } => format!("{rule}: {reason}"),

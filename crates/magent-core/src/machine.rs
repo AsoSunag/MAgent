@@ -48,6 +48,10 @@ pub struct TypePolicy {
     /// The type's `claim.requires` (week 7, design decision 18): the floor
     /// of every task's requirements. A create joins the creator's to it.
     pub requires: Selector,
+    /// The type's `claim.max_concurrent` (week 7, day 6): how many of its
+    /// tasks may be claimed at once, whoever claims them. `None` is no
+    /// limit.
+    pub max_concurrent: Option<u32>,
 }
 
 /// Everything `decide` needs besides the command and the task. The handler
@@ -88,6 +92,10 @@ pub struct Ctx {
     /// task's requirements (week 7, design decision 18). Empty until the
     /// caller reads the worker, so a task that requires anything is refused.
     pub labels: Labels,
+    /// For a claim: how many tasks of the type are claimed or in progress
+    /// now, which the type's `max_concurrent` bounds (week 7, day 6). The
+    /// store checks it again inside the claim's transaction.
+    pub held_of_type: u64,
 }
 
 impl Ctx {
@@ -115,6 +123,7 @@ impl Ctx {
             review: false,
             expiring: None,
             labels: Labels::new(),
+            held_of_type: 0,
         }
     }
 }
@@ -166,6 +175,11 @@ pub enum Rejection {
     /// written. HTTP answers 403.
     #[error("the worker's labels do not meet the task's requirements: {}", unmet.join(", "))]
     Requirements { unmet: Vec<String> },
+    /// As many tasks of the type as its `claim.max_concurrent` allows are
+    /// claimed already (week 7, day 6). HTTP answers 409: a claim may
+    /// succeed once one of them ends.
+    #[error("{max} {task_type} task(s) are claimed already, the type's claim.max_concurrent")]
+    Concurrency { task_type: String, max: u32 },
 }
 
 impl Rejection {
@@ -186,6 +200,7 @@ impl Rejection {
             Rejection::WorkerNotFound => "worker_not_found",
             Rejection::WorkerState { .. } => "invalid_state",
             Rejection::Requirements { .. } => "claim.requirements",
+            Rejection::Concurrency { .. } => "claim.max_concurrent",
         }
     }
 
@@ -327,7 +342,8 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         Command::Claim { target } => {
             // Checked in this order, so the refusal rule is predictable:
             // actor kind, then state, then task type, then the worker's
-            // labels against the task's requirements, then the lease length.
+            // labels against the task's requirements, then the type's
+            // concurrency, then the lease length.
             let worker = ctx
                 .actor
                 .worker()
@@ -343,6 +359,15 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
             if !unmet.is_empty() {
                 return Err(Rejection::Requirements {
                     unmet: unmet.iter().map(ToString::to_string).collect(),
+                });
+            }
+            // Week 7, day 6: no more claims of the type than its limit.
+            if let Some(max) = ctx.policy.max_concurrent
+                && ctx.held_of_type >= u64::from(max)
+            {
+                return Err(Rejection::Concurrency {
+                    task_type: task.task_type.clone(),
+                    max,
                 });
             }
             if ctx.policy.lease_seconds <= 0 {
@@ -437,10 +462,12 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         | Command::RotateToken { .. }
         | Command::CreateTaskType { .. }
         | Command::SetRung { .. }
+        | Command::SetMaxConcurrent { .. }
         | Command::ChangePool { .. }
         | Command::StartSlot { .. }
         | Command::StopSlot { .. }
-        | Command::RecordScale { .. } => unreachable!("refused above"),
+        | Command::RecordScale { .. }
+        | Command::ReportCapacity { .. } => unreachable!("refused above"),
     }
 }
 
@@ -806,6 +833,9 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
         | EventKind::PoolCreated { .. }
         | EventKind::PoolChanged { .. }
         | EventKind::PoolScaled { .. }
+        | EventKind::PoolCapped { .. }
+        | EventKind::PoolUncapped { .. }
+        | EventKind::MaxConcurrentChanged { .. }
         // Both handled before the version check.
         | EventKind::TaskCreated { .. }
         | EventKind::CommandRejected { .. } => unreachable!("handled above")
@@ -927,6 +957,9 @@ pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Work
         | EventKind::PoolCreated { .. }
         | EventKind::PoolChanged { .. }
         | EventKind::PoolScaled { .. }
+        | EventKind::PoolCapped { .. }
+        | EventKind::PoolUncapped { .. }
+        | EventKind::MaxConcurrentChanged { .. }
         // Handled before the version check.
         | EventKind::WorkerRegistered { .. }
         | EventKind::CommandRejected { .. } => unreachable!("handled above"),

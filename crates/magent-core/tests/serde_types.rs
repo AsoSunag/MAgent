@@ -844,3 +844,120 @@ fn the_scalers_event_actor_and_commands_are_frozen() {
     }
     insta::assert_json_snapshot!("scaler_commands", commands);
 }
+
+/// Week 7, day 6: a type's concurrency limit, the scaler's records of the
+/// limit that binds a pool, and the commands behind them.
+#[test]
+fn the_limits_events_and_commands_are_frozen() {
+    let mut changed = event(
+        2,
+        EventKind::MaxConcurrentChanged {
+            from: None,
+            to: Some(2),
+            reason: "the GitHub API rate limit".into(),
+            channel: "cli".into(),
+        },
+    );
+    changed.task_id = None;
+    changed.policy = Some("release-notes.collect".into());
+    changed.actor = Actor::Human {
+        id: "gautier".into(),
+        worker: None,
+    };
+    assert_eq!(changed.stream(), magent_core::Stream::Policy);
+    assert!(changed.kind.bumps_version());
+    round_trip(&changed);
+    insta::assert_json_snapshot!("max_concurrent_changed", changed);
+
+    let records = vec![
+        EventKind::PoolCapped {
+            limit: "provider".into(),
+            asked: 3,
+            size: 1,
+        },
+        EventKind::PoolUncapped {
+            limit: "provider".into(),
+        },
+    ];
+    for kind in records {
+        let mut event = event(0, kind);
+        event.task_id = None;
+        event.version = None;
+        event.pool = Some("drafters".into());
+        event.actor = Actor::Scaler {
+            name: "scaler".into(),
+        };
+        assert_eq!(event.stream(), magent_core::Stream::Pool);
+        assert!(!event.kind.bumps_version(), "a record changes no pool");
+        round_trip(&event);
+        insta::assert_json_snapshot!(event.kind.name(), event);
+    }
+
+    let report = Command::ReportCapacity {
+        pool: "drafters".into(),
+        running: 1,
+        fits: 2,
+    };
+    assert_eq!(report.name(), "pool.capacity");
+    assert!(report.is_scaler() && report.is_pool());
+    round_trip(&report);
+    let limit = Command::SetMaxConcurrent {
+        task_type: "release-notes.collect".into(),
+        max: Some(2),
+        reason: "the GitHub API rate limit".into(),
+        channel: "cli".into(),
+        expected_revision: Some(1),
+    };
+    assert_eq!(limit.name(), "policy.max_concurrent");
+    assert!(limit.is_policy() && !limit.is_pool());
+    round_trip(&limit);
+    insta::assert_json_snapshot!("limits_commands", vec![report, limit]);
+
+    let refusal = Rejection::Concurrency {
+        task_type: "release-notes.collect".into(),
+        max: 2,
+    };
+    assert_eq!(refusal.rule(), "claim.max_concurrent");
+}
+
+/// Week 7, day 6: `max_concurrent_changed` sets or takes away the type's
+/// `claim.max_concurrent`, starting from the limit on record.
+#[test]
+fn a_max_concurrent_change_folds_into_the_claim_rule() {
+    use magent_core::{PolicyRecord, apply_policy};
+    let record = PolicyRecord {
+        task_type: "chore".into(),
+        autonomy: Autonomy::L0,
+        policy: json!({ "type": "chore", "autonomy": "L0", "claim": { "kinds": ["human"] } }),
+        revision: 1,
+    };
+    let change = |from: Option<u32>, to: Option<u32>, version: u64| {
+        let mut event = event(
+            version,
+            EventKind::MaxConcurrentChanged {
+                from,
+                to,
+                reason: "rate limit".into(),
+                channel: "cli".into(),
+            },
+        );
+        event.task_id = None;
+        event.policy = Some("chore".into());
+        event.version = Some(version);
+        event
+    };
+    let set = apply_policy(Some(record.clone()), &change(None, Some(2), 2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(set.policy["claim"]["max_concurrent"], 2);
+    assert_eq!(set.revision, 2);
+    let cleared = apply_policy(Some(set.clone()), &change(Some(2), None, 3))
+        .unwrap()
+        .unwrap();
+    assert!(cleared.policy["claim"].get("max_concurrent").is_none());
+    assert_eq!(cleared.policy["claim"], record.policy["claim"]);
+    // From a limit the record does not hold, to the same, or to 0: refused.
+    assert!(apply_policy(Some(set.clone()), &change(Some(3), Some(4), 3)).is_err());
+    assert!(apply_policy(Some(set.clone()), &change(Some(2), Some(2), 3)).is_err());
+    assert!(apply_policy(Some(set), &change(Some(2), Some(0), 3)).is_err());
+}

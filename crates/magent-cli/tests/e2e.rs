@@ -1601,7 +1601,7 @@ fn pools_are_seeded_changed_by_admin_people_and_shown_in_demand() {
     );
     assert!(stdout.contains("pools classifiers"), "{stdout}");
     assert!(
-        stdout.contains("pool classifiers: 1 queued, wants 1 (min 1, max 4)"),
+        stdout.contains("pool classifiers: 1 queued, 1 wanted, 0 running (min 1, max 4)"),
         "{stdout}"
     );
 

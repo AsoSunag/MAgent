@@ -130,6 +130,19 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_revision: Option<u64>,
     },
+    /// Set or clear a task type's `claim.max_concurrent` (week 7, day 6):
+    /// how many of its tasks may be claimed at once, whoever claims them.
+    /// `None` takes the limit away. Only an admin person may issue it.
+    SetMaxConcurrent {
+        task_type: String,
+        max: Option<u32>,
+        reason: String,
+        channel: String,
+        /// The policy's revision when the person read it. With one, a change
+        /// based on a stale read is refused as a version conflict.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
     /// Change a pool (week 7, design decision 19). `changes` is a JSON
     /// merge patch (RFC 7396) over the pool as a pool file holds it, such
     /// as `{"scale": {"max": 5}}`; the pool's name cannot change. Only an
@@ -169,6 +182,16 @@ pub enum Command {
         to: u32,
         queued: u64,
         wanted: u32,
+    },
+    /// Tell the board what a pool's provider has room for (week 7, day 6):
+    /// the instances of the pool it runs and how many more fit. The board
+    /// keeps it in memory, as a fact about the machine, applies it as the
+    /// pool's provider limit, and records `pool_capped` or `pool_uncapped`
+    /// when the limit that binds the pool changes.
+    ReportCapacity {
+        pool: String,
+        running: u32,
+        fits: u32,
     },
 }
 
@@ -254,10 +277,12 @@ impl Command {
             Command::RotateToken { .. } => "worker.rotate_token",
             Command::CreateTaskType { .. } => "policy.create",
             Command::SetRung { .. } => "policy.set_rung",
+            Command::SetMaxConcurrent { .. } => "policy.max_concurrent",
             Command::ChangePool { .. } => "pool.change",
             Command::StartSlot { .. } => "pool.slot_start",
             Command::StopSlot { .. } => "pool.slot_stop",
             Command::RecordScale { .. } => "pool.scale",
+            Command::ReportCapacity { .. } => "pool.capacity",
         }
     }
 
@@ -290,10 +315,12 @@ impl Command {
             | Command::RotateToken { .. } => None,
             Command::CreateTaskType { .. }
             | Command::SetRung { .. }
+            | Command::SetMaxConcurrent { .. }
             | Command::ChangePool { .. }
             | Command::StartSlot { .. }
             | Command::StopSlot { .. }
-            | Command::RecordScale { .. } => None,
+            | Command::RecordScale { .. }
+            | Command::ReportCapacity { .. } => None,
         }
     }
 
@@ -319,7 +346,9 @@ impl Command {
     pub fn policy_type(&self) -> Option<&str> {
         match self {
             Command::CreateTaskType { new, .. } => Some(&new.name),
-            Command::SetRung { task_type, .. } => Some(task_type),
+            Command::SetRung { task_type, .. } | Command::SetMaxConcurrent { task_type, .. } => {
+                Some(task_type)
+            }
             _ => None,
         }
     }
@@ -336,18 +365,22 @@ impl Command {
             Command::ChangePool { pool, .. }
             | Command::StartSlot { pool, .. }
             | Command::StopSlot { pool, .. }
-            | Command::RecordScale { pool, .. } => Some(pool),
+            | Command::RecordScale { pool, .. }
+            | Command::ReportCapacity { pool, .. } => Some(pool),
             _ => None,
         }
     }
 
     /// A scaler's command (week 7, design decision 19): start or stop a
-    /// pool's slot, or record a scale step. The only commands a scaler's
+    /// pool's slot, record a scale step, or report the provider's room. The only commands a scaler's
     /// token may issue, and only the admin token issues them besides.
     pub fn is_scaler(&self) -> bool {
         matches!(
             self,
-            Command::StartSlot { .. } | Command::StopSlot { .. } | Command::RecordScale { .. }
+            Command::StartSlot { .. }
+                | Command::StopSlot { .. }
+                | Command::RecordScale { .. }
+                | Command::ReportCapacity { .. }
         )
     }
 
