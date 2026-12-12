@@ -70,6 +70,7 @@ async fn api_with(configure: impl FnOnce(App) -> App) -> Api {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies: repo("policies"),
+        pools: None,
     };
     let app = configure(App::open(&config, clock.clone()).await.unwrap());
     let admin = app.bootstrap_admin().await.unwrap().unwrap();

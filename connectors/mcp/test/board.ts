@@ -14,6 +14,17 @@ import { createInterface } from "node:readline";
 const REPO = resolve(import.meta.dirname, "../../..");
 
 /** A type a person, or their copilot, may create and claim: the repo's own, which the Claude quickstart works. */
+/** A pool of summarise-pr agents, as a pool file holds it (week 7, design decision 19). */
+const SUMMARISERS = `pool: summarisers
+provider: process
+worker:
+  kind: agent
+  owner: gautier
+  capabilities: [summarise-pr]
+scale:
+  max: 2
+`;
+
 const CHORE = readFileSync(join(REPO, "policies", "chore.yaml"), "utf8");
 
 /** Like a chore, with a lease short enough that only heartbeats keep it. */
@@ -57,6 +68,10 @@ export class Board {
       }
     }
     await writeFile(join(policies, "quick.yaml"), QUICK);
+    // One pool (week 7): the change_pool tool's.
+    const pools = join(dir, "pools");
+    await mkdir(pools);
+    await writeFile(join(pools, "summarisers.yaml"), SUMMARISERS);
     const child = spawn(
       boardBinary(),
       [
@@ -65,6 +80,8 @@ export class Board {
         join(dir, "board.sqlite"),
         "--policies",
         policies,
+        "--pools",
+        pools,
         "--addr",
         "127.0.0.1:0",
         "--sweep-ms",

@@ -176,6 +176,7 @@ fn event(n: u64, kind: EventKind) -> Event {
         task_id: Some(task_id(1)),
         worker_id: None,
         policy: None,
+        pool: None,
         version: if rejected { None } else { Some(n) },
         at: T0,
         actor: human(),
@@ -728,4 +729,66 @@ fn a_person_created_type_and_the_policy_commands_are_frozen() {
         assert_eq!(cmd.task_id(), None);
     }
     insta::assert_json_snapshot!("policy_commands", commands);
+}
+
+/// Week 7, design decision 19: a pool's events are frozen on the pool's own
+/// stream, and so is the command that changes one.
+#[test]
+fn pool_events_and_the_pool_command_are_frozen() {
+    let pool = json!({
+        "pool": "drafters",
+        "provider": "docker",
+        "start": { "image": "ghcr.io/asosunag/magent-demo:1.3.0" },
+        "worker": {
+            "kind": "agent",
+            "owner": "gautier",
+            "capabilities": ["release-notes.draft"],
+            "labels": { "model": "opus", "net": "internal" },
+        },
+        "scale": {
+            "min": 0, "max": 3, "tasks_per_worker": 1,
+            "idle_seconds": 300, "cooldown_seconds": 30,
+        },
+    });
+    let mut changed = pool.clone();
+    changed["scale"]["max"] = json!(5);
+    let kinds = vec![
+        EventKind::PoolCreated {
+            pool,
+            source: Some("pools/drafters.yaml".into()),
+        },
+        EventKind::PoolChanged {
+            pool: changed,
+            reason: "release week".into(),
+            channel: "mcp".into(),
+        },
+    ];
+    for (n, kind) in kinds.into_iter().enumerate() {
+        let mut event = event(n as u64 + 1, kind);
+        event.task_id = None;
+        event.pool = Some("drafters".into());
+        event.actor = if n == 0 {
+            Actor::System
+        } else {
+            Actor::Human {
+                id: "gautier".into(),
+                worker: Some("gautier-copilot".into()),
+            }
+        };
+        assert_eq!(event.stream(), magent_core::Stream::Pool);
+        round_trip(&event);
+        insta::assert_json_snapshot!(event.kind.name(), event);
+    }
+
+    let command = Command::ChangePool {
+        pool: "drafters".into(),
+        changes: json!({ "scale": { "max": 5 } }),
+        reason: "release week".into(),
+        channel: "cli".into(),
+        expected_revision: Some(1),
+    };
+    assert_eq!(command.name(), "pool.change");
+    assert!(command.is_pool() && !command.is_policy() && !command.is_registry());
+    round_trip(&command);
+    insta::assert_json_snapshot!("pool_command", command);
 }

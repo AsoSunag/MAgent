@@ -325,6 +325,7 @@ async fn the_ladder_route_serves_what_board_metrics_prints() {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies"),
+        pools: None,
     };
     let app = App::open(&config, std::sync::Arc::new(SystemClock))
         .await
@@ -451,6 +452,7 @@ impl Life {
                 task_id: Some(self.id),
                 worker_id: None,
                 policy: None,
+                pool: None,
                 version: bumped,
                 at: log.now,
                 actor: actor.clone(),

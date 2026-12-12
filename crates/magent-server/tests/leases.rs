@@ -42,6 +42,7 @@ async fn open(dir: TempDir, policies: PathBuf) -> Harness {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies,
+        pools: None,
     };
     let app = App::open(&config, clock.clone()).await.expect("app starts");
     register_workers(&app).await;

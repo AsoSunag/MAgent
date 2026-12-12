@@ -84,6 +84,7 @@ async fn harness() -> Harness {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies,
+        pools: None,
     };
     let clock = Arc::new(FakeClock::new(
         OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap(),
@@ -641,6 +642,7 @@ async fn the_release_notes_run_spawns_its_tree() {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies: common::repo("policies"),
+        pools: None,
     };
     let clock = Arc::new(FakeClock::new(
         OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap(),

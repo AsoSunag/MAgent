@@ -86,6 +86,34 @@ export const PolicyCommandBody = z.looseObject({
 });
 export type PolicyCommandBody = z.infer<typeof PolicyCommandBody>;
 
+/** One pool, from `GET /pools` (week 7, design decision 19): the pool file as the log holds it. */
+export const PoolInfo = z.looseObject({
+  name: z.string(),
+  revision: z.number().int(),
+  pool: z.looseObject({
+    pool: z.string(),
+    provider: z.string(),
+    worker: z.looseObject({
+      capabilities: z.array(z.string()),
+      labels: z.record(z.string(), z.string()).optional(),
+    }),
+    scale: z.looseObject({
+      min: z.number().int(),
+      max: z.number().int(),
+      tasks_per_worker: z.number().int(),
+      idle_seconds: z.number().int(),
+    }),
+  }),
+});
+export type PoolInfo = z.infer<typeof PoolInfo>;
+
+/** What a pool change answers: the pool after it, and the event. */
+export const PoolCommandBody = z.looseObject({
+  pool: z.looseObject({ name: z.string(), revision: z.number().int(), pool: z.unknown() }),
+  events: z.array(Event),
+});
+export type PoolCommandBody = z.infer<typeof PoolCommandBody>;
+
 /** One row of `GET /metrics/ladder`: a type's counts and rates. */
 export const LadderRow = z.looseObject({
   task_type: z.string(),

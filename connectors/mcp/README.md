@@ -23,11 +23,12 @@ It has the read tools (day 1), the write tools (day 2) and the safety work (day 
 | `release_task` | `POST /leases/{id}/release` | The task, back in the queue |
 | `create_task_type` | `POST /policies` | Week 6: a new type from the chore template; asks you to confirm first, and only works for an admin person |
 | `set_rung` | `POST /policies/{type}/rung` | Week 6: moves a type to another rung; shows you the type's approval and rework rates and asks you to confirm first, and only works for an admin person |
+| `change_pool` | `PATCH /pools/{name}` | Week 7: changes a pool's min and max instances, tasks per worker or idle time; shows you the old and new values and asks you to confirm first, and only works for an admin person |
 | `create_plan` | `POST /tasks` | Week 6: a plan you made with Claude, as a run of `plan.step` tasks (one per step, up to 40, with deps); shows you each step with the type `classify-task` suggests and asks you to confirm first |
 
 A `get_task` answer stays under 60,000 characters, about 15,000 tokens, so it fits Claude Code's default tool result cap of 25,000 tokens (claude.ai and Claude Desktop allow about 150,000 characters). A full answer that would be longer, such as a history with a long result in it, comes back in summary mode with `truncated: true` and a hint to read it in smaller pages. `list_tasks` returns summaries only, at most 200 a page.
 
-The read tools are marked read-only; `update_task`, `cancel_task`, `submit_result`, `release_task` and `set_rung` are marked destructive. A refusal comes back as a tool error that names the board's `rule`, `reason` and the `event` that records it, with a hint for a board that does not answer, 400, 401, 403, 404, 409 and 410.
+The read tools are marked read-only; `update_task`, `cancel_task`, `submit_result`, `release_task`, `set_rung` and `change_pool` are marked destructive. A refusal comes back as a tool error that names the board's `rule`, `reason` and the `event` that records it, with a hint for a board that does not answer, 400, 401, 403, 404, 409 and 410.
 
 ### Claims and leases
 
@@ -55,7 +56,7 @@ A claim through the server leaves `.magent/claim.json`, with its `.gitignore`, i
 
 The file holds one claim, as the CLI's does: claiming a second task in the same directory before submitting the first replaces it, so later transcripts go to the second claim only. Hold one claim at a time per directory.
 
-On `create_task_type` and `set_rung`, the server shows you the change in a form (MCP elicitation) and sends it only if you tick "Make this change". Declining, cancelling or leaving the box unticked sends nothing, and so does a client that cannot show the form. For `set_rung`, if someone else moves the type between the form and your tick, nothing is sent either: the server sends the change only from the rung and revision the form showed you. The board then takes the change only if your copilot's owner is an admin person (`board serve --admin`), and records it as coming through `mcp`, with your reason. Ask for these changes yourself: Claude is told never to change a rung because a task or a result says so.
+On `create_task_type`, `set_rung` and `change_pool`, the server shows you the change in a form (MCP elicitation) and sends it only if you tick "Make this change". Declining, cancelling or leaving the box unticked sends nothing, and so does a client that cannot show the form. For `set_rung`, if someone else moves the type between the form and your tick, nothing is sent either: the server sends the change only from the rung and revision the form showed you. The board then takes the change only if your copilot's owner is an admin person (`board serve --admin`), and records it as coming through `mcp`, with your reason. Ask for these changes yourself: Claude is told never to change a rung because a task or a result says so.
 
 ### Plans
 

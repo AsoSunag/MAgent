@@ -433,7 +433,8 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         | Command::EnableWorker { .. }
         | Command::RotateToken { .. }
         | Command::CreateTaskType { .. }
-        | Command::SetRung { .. } => unreachable!("refused above"),
+        | Command::SetRung { .. }
+        | Command::ChangePool { .. } => unreachable!("refused above"),
     }
 }
 
@@ -633,6 +634,8 @@ pub enum ApplyError {
     },
     #[error("{event} event does not fit the policy: {reason}")]
     InvalidPolicyEvent { event: &'static str, reason: String },
+    #[error("{event} event does not fit the pool: {reason}")]
+    InvalidPoolEvent { event: &'static str, reason: String },
     #[error("{event} event does not belong in a {stream} stream")]
     WrongStream {
         event: &'static str,
@@ -794,6 +797,8 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
         | EventKind::WorkerTokenRotated { .. }
         | EventKind::PolicyCreated { .. }
         | EventKind::AutonomyChanged { .. }
+        | EventKind::PoolCreated { .. }
+        | EventKind::PoolChanged { .. }
         // Both handled before the version check.
         | EventKind::TaskCreated { .. }
         | EventKind::CommandRejected { .. } => unreachable!("handled above")
@@ -912,6 +917,8 @@ pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Work
         | EventKind::TranscriptExpired { .. }
         | EventKind::PolicyCreated { .. }
         | EventKind::AutonomyChanged { .. }
+        | EventKind::PoolCreated { .. }
+        | EventKind::PoolChanged { .. }
         // Handled before the version check.
         | EventKind::WorkerRegistered { .. }
         | EventKind::CommandRejected { .. } => unreachable!("handled above"),

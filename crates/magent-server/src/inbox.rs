@@ -4,12 +4,13 @@
 //! checks a command would meet ([`check_scope`] then [`authorize_as`]), so
 //! the inbox never offers what the board would refuse.
 
-use magent_core::{ClaimTarget, Command, Task, TaskState, Worker, WorkerStatus};
-use magent_policy::{PolicySet, authorize, authorize_as, check_scope};
+use magent_core::{ClaimTarget, Command, Task, TaskState, Worker};
+use magent_policy::{PolicySet, PoolSet, authorize_as, check_scope};
 use magent_store::StoreError;
 use serde::Serialize;
 
 use crate::app::{App, Principal};
+use crate::pools::{could_claim, pool_could_claim};
 
 /// The tasks a principal may act on, newest first.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -32,30 +33,30 @@ pub struct TaskView {
     #[serde(flatten)]
     pub task: Task,
     /// A blocked or queued task with requirements that no active worker
-    /// may claim: none is allowed by the type's policy, lists the type and
-    /// has labels that meet them. It would wait silently, so the view says
-    /// so. Absent when false.
+    /// and no pool's worker may claim: none is allowed by the type's
+    /// policy, lists the type and has labels that meet them. It would wait
+    /// silently, so the view says so. Absent when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unmatched: bool,
 }
 
 /// Whether `task` waits for a worker that does not exist: see
-/// [`TaskView::unmatched`]. `workers` is every registered worker.
-pub fn unmatched(task: &Task, policies: &PolicySet, workers: &[Worker]) -> bool {
+/// [`TaskView::unmatched`]. `workers` is every registered worker and
+/// `pools` every pool on the board (week 7, day 3): a pool whose worker
+/// could claim the task means the scaler can start one.
+pub fn unmatched(task: &Task, policies: &PolicySet, workers: &[Worker], pools: &PoolSet) -> bool {
     if task.requires.is_empty() || !matches!(task.state, TaskState::Blocked | TaskState::Queued) {
         return false;
     }
-    let Some(policy) = policies.get(&task.task_type) else {
+    if policies.get(&task.task_type).is_none() {
         return false;
-    };
-    let claim = Command::Claim {
-        target: ClaimTarget::Task { id: task.id },
-    };
-    !workers.iter().any(|worker| {
-        worker.status == WorkerStatus::Active
-            && task.requires.matches(&worker.labels)
-            && authorize(&claim, &worker.actor(), Some(task), policy, Some(worker)).is_allowed()
-    })
+    }
+    !workers
+        .iter()
+        .any(|worker| could_claim(task, policies, worker))
+        && !pools
+            .iter()
+            .any(|pool| pool_could_claim(task, policies, pool))
 }
 
 impl App {
@@ -63,15 +64,15 @@ impl App {
     /// registry as it is now.
     pub async fn task_views(&self, tasks: Vec<Task>) -> Result<Vec<TaskView>, StoreError> {
         let policies = self.policies();
-        let workers = if tasks.iter().any(|t| !t.requires.is_empty()) {
-            self.store().workers().await?
+        let (workers, pools) = if tasks.iter().any(|t| !t.requires.is_empty()) {
+            (self.store().workers().await?, self.pool_set().await?)
         } else {
-            Vec::new()
+            (Vec::new(), PoolSet::default())
         };
         Ok(tasks
             .into_iter()
             .map(|task| TaskView {
-                unmatched: unmatched(&task, &policies, &workers),
+                unmatched: unmatched(&task, &policies, &workers, &pools),
                 task,
             })
             .collect())

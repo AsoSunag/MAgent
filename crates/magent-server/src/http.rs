@@ -115,8 +115,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use magent_core::{
     Actor, Autonomy, ClaimTarget, Command, Event, EventKind, Labels, LeaseId, LiveLease, NewTask,
-    NewTaskType, NewWorker, PolicyRecord, Rejection, Task, TaskId, TaskPatch, TaskState,
-    TranscriptId, Worker, WorkerId, WorkerKind,
+    NewTaskType, NewWorker, PolicyRecord, PoolRecord, Rejection, Task, TaskId, TaskPatch,
+    TaskState, TranscriptId, Worker, WorkerId, WorkerKind,
 };
 use magent_policy::{IntakeRule, Policy, check_type_name};
 use magent_store::{StoreError, StoredTranscript};
@@ -171,6 +171,9 @@ pub fn router(app: App) -> Router {
         .route("/policies", get(list_policies).post(create_task_type))
         .route("/policies/{type}", get(show_policy))
         .route("/policies/{type}/rung", post(set_rung))
+        .route("/pools", get(list_pools))
+        .route("/pools/{name}", get(show_pool).patch(change_pool))
+        .route("/demand", get(show_demand))
         .route("/metrics/ladder", get(ladder_metrics))
         .route("/session", post(sign_in).get(show_session).delete(sign_out))
         .route("/workers", get(list_workers).post(register_worker))
@@ -900,6 +903,10 @@ async fn run_with(
             let body = PolicyCommandBody { policy, events };
             Ok((success, Json(body)).into_response())
         }
+        Outcome::PoolAccepted { events, pool } => {
+            let body = PoolCommandBody { pool, events };
+            Ok((success, Json(body)).into_response())
+        }
         Outcome::NothingToClaim => Ok(StatusCode::NO_CONTENT.into_response()),
         Outcome::WorkerAccepted {
             events,
@@ -1531,6 +1538,125 @@ async fn set_rung(
         expected_revision,
     };
     run(&state, principal, command, StatusCode::OK).await
+}
+
+// ---- pools and demand (week 7, design decision 19) -------------------------
+
+/// One pool as a client sees it: the pool document as the log holds it,
+/// every default filled in, and its revision, to send back as
+/// `expected_revision`.
+#[derive(Serialize)]
+struct PoolBody {
+    name: String,
+    pool: Value,
+    revision: u64,
+}
+
+impl From<PoolRecord> for PoolBody {
+    fn from(record: PoolRecord) -> Self {
+        PoolBody {
+            name: record.name,
+            pool: record.pool,
+            revision: record.revision,
+        }
+    }
+}
+
+/// Every pool, in name order, for any valid token.
+async fn list_pools(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+) -> Result<Json<Vec<PoolBody>>, ApiError> {
+    let pools = state.app.store().pools().await?;
+    Ok(Json(pools.into_iter().map(PoolBody::from).collect()))
+}
+
+/// One pool and the events of its stream, refusals included, so its
+/// history shows who changed it, when, why and through which channel.
+#[derive(Serialize)]
+struct PoolDetailBody {
+    #[serde(flatten)]
+    pool: PoolBody,
+    events: Vec<Event>,
+}
+
+fn unknown_pool(name: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "pool.unknown",
+        format!("no pool named {name:?}"),
+    )
+}
+
+async fn show_pool(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+    Path(name): Path<String>,
+) -> Result<Json<PoolDetailBody>, ApiError> {
+    let Some(pool) = state.app.store().pool(&name).await? else {
+        return Err(unknown_pool(&name));
+    };
+    let events = state.app.store().pool_events(&name).await?;
+    Ok(Json(PoolDetailBody {
+        pool: pool.into(),
+        events,
+    }))
+}
+
+/// `PATCH /pools/{name}`: `changes` is a JSON merge patch over the pool
+/// file, such as `{"scale": {"max": 5}}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangePoolBody {
+    changes: Value,
+    reason: String,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+/// What an accepted pool command returns: the pool after it, and the
+/// event it wrote.
+#[derive(Serialize)]
+struct PoolCommandBody {
+    pool: PoolRecord,
+    events: Vec<Event>,
+}
+
+async fn change_pool(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let ChangePoolBody {
+        changes,
+        reason,
+        channel,
+        expected_revision,
+    } = parse(&body)?;
+    if state.app.store().pool(&name).await?.is_none() {
+        return Err(unknown_pool(&name));
+    }
+    let command = Command::ChangePool {
+        pool: name,
+        changes,
+        reason,
+        channel: channel_of(&headers, channel),
+        expected_revision,
+    };
+    run(&state, principal, command, StatusCode::OK).await
+}
+
+/// The queued and claimed work, grouped by type and requirements, with
+/// the workers and pools that could take it, for any valid token.
+async fn show_demand(
+    State(state): State<ApiState>,
+    Caller(_): Caller,
+) -> Result<Json<crate::pools::Demand>, ApiError> {
+    Ok(Json(state.app.demand().await?))
 }
 
 #[derive(Deserialize)]

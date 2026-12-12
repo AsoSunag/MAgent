@@ -27,6 +27,7 @@ async fn board() -> (Router, TempDir) {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies: repo("policies"),
+        pools: None,
     };
     let app = App::open(&config, clock).await.unwrap();
     (router(app), dir)

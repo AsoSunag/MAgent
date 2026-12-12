@@ -14,6 +14,7 @@ mod inbox;
 mod join;
 mod limits;
 mod policies;
+mod pools;
 mod presence;
 mod sessions;
 mod sweeper;
@@ -35,6 +36,7 @@ pub use join::{
 };
 pub use limits::{Cidr, FAILED_TOKENS_PER_MINUTE, JOIN_TRIES_PER_MINUTE, Limiter, Limits};
 pub use policies::CHANNELS;
+pub use pools::{Demand, DemandGroup, PoolDemand, demand};
 pub use presence::{Presence, Seen};
 pub use sessions::{
     CSRF_HEADER, LiveSession, SESSION_COOKIE, SESSION_HOURS, SESSION_PREFIX, SignInRefusal,

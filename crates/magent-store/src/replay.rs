@@ -1,18 +1,19 @@
-//! T2.3, week 2 T1.1 and week 6: fold the event log back into the
-//! projections: tasks, workers and policies.
+//! T2.3, week 2 T1.1, week 6 and week 7: fold the event log back into the
+//! projections: tasks, workers, policies and pools.
 
 use std::collections::BTreeMap;
 use std::pin::pin;
 
 use futures_util::{Stream as LogStream, TryStreamExt};
 use magent_core::{
-    Event, Metrics, MetricsFold, PolicyRecord, Stream, Task, TaskId, Worker, WorkerId, apply,
-    apply_policy, apply_worker,
+    Event, Metrics, MetricsFold, PolicyRecord, PoolRecord, Stream, Task, TaskId, Worker, WorkerId,
+    apply, apply_policy, apply_pool, apply_worker,
 };
 
 use crate::error::StoreError;
 use crate::policies::insert_policy;
-use crate::rows::{PolicyRow, TaskRow, WorkerRow};
+use crate::pools::insert_pool;
+use crate::rows::{PolicyRow, PoolRow, TaskRow, WorkerRow};
 use crate::store::{Store, event_stream, insert_task};
 use crate::workers::insert_worker;
 
@@ -34,6 +35,10 @@ pub struct ProjectionDiff {
     pub missing_policies: Vec<String>,
     pub extra_policies: Vec<String>,
     pub changed_policies: Vec<String>,
+    /// And for the pools table, by name (week 7).
+    pub missing_pools: Vec<String>,
+    pub extra_pools: Vec<String>,
+    pub changed_pools: Vec<String>,
 }
 
 impl ProjectionDiff {
@@ -47,6 +52,9 @@ impl ProjectionDiff {
             && self.missing_policies.is_empty()
             && self.extra_policies.is_empty()
             && self.changed_policies.is_empty()
+            && self.missing_pools.is_empty()
+            && self.extra_pools.is_empty()
+            && self.changed_pools.is_empty()
     }
 }
 
@@ -56,6 +64,7 @@ pub struct Rebuilt {
     pub tasks: usize,
     pub workers: usize,
     pub policies: usize,
+    pub pools: usize,
 }
 
 /// The projections, as the log folds into them.
@@ -64,6 +73,7 @@ struct Folded {
     tasks: BTreeMap<TaskId, Task>,
     workers: BTreeMap<WorkerId, Worker>,
     policies: BTreeMap<String, PolicyRecord>,
+    pools: BTreeMap<String, PoolRecord>,
 }
 
 /// Fold a log, in `seq` order, into one task per task id, one worker per
@@ -102,6 +112,12 @@ async fn fold(
                     .and_then(|task_type| out.policies.remove(task_type));
                 if let Some(policy) = apply_policy(current, &event).map_err(replay)? {
                     out.policies.insert(policy.task_type.clone(), policy);
+                }
+            }
+            Stream::Pool => {
+                let current = event.pool.as_ref().and_then(|name| out.pools.remove(name));
+                if let Some(pool) = apply_pool(current, &event).map_err(replay)? {
+                    out.pools.insert(pool.name.clone(), pool);
                 }
             }
         }
@@ -181,7 +197,13 @@ impl Store {
             .collect())
     }
 
-    /// Throw the `tasks`, `workers` and `policies` tables away and fill them
+    /// The pools the log folds into, in name order, without touching the
+    /// `pools` table.
+    pub async fn replay_pools(&self) -> Result<Vec<PoolRecord>, StoreError> {
+        Ok(fold(self.log_stream()).await?.pools.into_values().collect())
+    }
+
+    /// Throw the `tasks`, `workers`, `policies` and `pools` tables away and fill them
     /// again from the log, in one transaction. Leases and tokens are operational state,
     /// not projection, and stay as they are.
     pub async fn rebuild_projection(&self) -> Result<Rebuilt, StoreError> {
@@ -192,6 +214,7 @@ impl Store {
         sqlx::query("DELETE FROM policies")
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM pools").execute(&mut *tx).await?;
         for task in folded.tasks.values() {
             insert_task(&mut tx, task).await?;
         }
@@ -201,15 +224,19 @@ impl Store {
         for policy in folded.policies.values() {
             insert_policy(&mut tx, policy).await?;
         }
+        for pool in folded.pools.values() {
+            insert_pool(&mut tx, pool).await?;
+        }
         tx.commit().await?;
         Ok(Rebuilt {
             tasks: folded.tasks.len(),
             workers: folded.workers.len(),
             policies: folded.policies.len(),
+            pools: folded.pools.len(),
         })
     }
 
-    /// Compare the live `tasks`, `workers` and `policies` tables, row by row and column
+    /// Compare the live `tasks`, `workers`, `policies` and `pools` tables, row by row and column
     /// by column, with the fold of the log. Reads everything in one
     /// transaction, so a concurrent append cannot show up as a difference.
     pub async fn check_projection(&self) -> Result<ProjectionDiff, StoreError> {
@@ -236,6 +263,13 @@ impl Store {
                 .into_iter()
                 .map(|row| (row.task_type.clone(), row))
                 .collect();
+        let live_pools: BTreeMap<String, PoolRow> =
+            sqlx::query_as::<_, PoolRow>(select_pools!("ORDER BY name"))
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .map(|row| (row.name.clone(), row))
+                .collect();
         tx.commit().await?;
 
         let tasks: BTreeMap<String, TaskRow> = folded
@@ -253,6 +287,11 @@ impl Store {
             .values()
             .map(|policy| (policy.task_type.clone(), PolicyRow::from(policy)))
             .collect();
+        let pools: BTreeMap<String, PoolRow> = folded
+            .pools
+            .values()
+            .map(|pool| (pool.name.clone(), PoolRow::from(pool)))
+            .collect();
         let task_id = |text: &String| {
             text.parse::<TaskId>()
                 .map_err(|e| StoreError::corrupt("tasks", format!("id {text:?}: {e}")))
@@ -261,6 +300,7 @@ impl Store {
         let tasks = diff_rows(&tasks, &live_tasks, task_id)?;
         let workers = diff_rows(&workers, &live_workers, worker_id)?;
         let policies = diff_rows(&policies, &live_policies, |text: &String| Ok(text.clone()))?;
+        let pools = diff_rows(&pools, &live_pools, |text: &String| Ok(text.clone()))?;
         Ok(ProjectionDiff {
             missing: tasks.missing,
             extra: tasks.extra,
@@ -271,6 +311,9 @@ impl Store {
             missing_policies: policies.missing,
             extra_policies: policies.extra,
             changed_policies: policies.changed,
+            missing_pools: pools.missing,
+            extra_pools: pools.extra,
+            changed_pools: pools.changed,
         })
     }
 }
