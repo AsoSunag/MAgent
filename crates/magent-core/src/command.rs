@@ -130,6 +130,21 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_revision: Option<u64>,
     },
+    /// Change a pool (week 7, design decision 19). `changes` is a JSON
+    /// merge patch (RFC 7396) over the pool as a pool file holds it, such
+    /// as `{"scale": {"max": 5}}`; the pool's name cannot change. Only an
+    /// admin person may issue it.
+    ChangePool {
+        pool: String,
+        changes: Value,
+        reason: String,
+        /// Where the person made the change: `cli`, `ui` or `mcp`.
+        channel: String,
+        /// The pool's revision when the person read it. With one, a change
+        /// based on a stale read is refused as a version conflict.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
 }
 
 /// A task type a person creates on the board (week 6, design decision 16):
@@ -214,6 +229,7 @@ impl Command {
             Command::RotateToken { .. } => "worker.rotate_token",
             Command::CreateTaskType { .. } => "policy.create",
             Command::SetRung { .. } => "policy.set_rung",
+            Command::ChangePool { .. } => "pool.change",
         }
     }
 
@@ -244,7 +260,9 @@ impl Command {
             | Command::DisableWorker { .. }
             | Command::EnableWorker { .. }
             | Command::RotateToken { .. } => None,
-            Command::CreateTaskType { .. } | Command::SetRung { .. } => None,
+            Command::CreateTaskType { .. }
+            | Command::SetRung { .. }
+            | Command::ChangePool { .. } => None,
         }
     }
 
@@ -279,6 +297,19 @@ impl Command {
     /// decision 16).
     pub fn is_policy(&self) -> bool {
         self.policy_type().is_some()
+    }
+
+    /// The pool a pool command acts on; `None` for the rest.
+    pub fn pool_name(&self) -> Option<&str> {
+        match self {
+            Command::ChangePool { pool, .. } => Some(pool),
+            _ => None,
+        }
+    }
+
+    /// A pool command, on a pool's stream (week 7, design decision 19).
+    pub fn is_pool(&self) -> bool {
+        self.pool_name().is_some()
     }
 
     /// The lease a lease command acts on.

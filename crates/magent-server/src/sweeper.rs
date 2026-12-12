@@ -60,7 +60,8 @@ impl App {
                 Outcome::Existing { .. }
                 | Outcome::NothingToClaim
                 | Outcome::WorkerAccepted { .. }
-                | Outcome::PolicyAccepted { .. } => {
+                | Outcome::PolicyAccepted { .. }
+                | Outcome::PoolAccepted { .. } => {
                     unreachable!(
                         "ExpireLease is not a create, a claim, a registry or a policy command"
                     )
@@ -112,7 +113,8 @@ impl App {
                 Outcome::Existing { .. }
                 | Outcome::NothingToClaim
                 | Outcome::WorkerAccepted { .. }
-                | Outcome::PolicyAccepted { .. } => {
+                | Outcome::PolicyAccepted { .. }
+                | Outcome::PoolAccepted { .. } => {
                     unreachable!(
                         "ExpireTranscript is not a create, a claim, a registry or a policy command"
                     )

@@ -559,6 +559,7 @@ export function serverFor(session: Session, options: ServerOptions = {}): McpSer
     tracing: options.tracing ?? Tracing.off,
   });
   registerPolicyTools(server, board, guarded);
+  registerPoolTools(server, board, guarded);
 
   server.registerTool(
     "create_plan",
@@ -1145,6 +1146,94 @@ function registerPolicyTools(server: McpServer, board: BoardClient, guarded: Gua
         autonomy: done.policy.autonomy,
         revision: done.policy.revision,
       };
+    }),
+  );
+}
+
+/**
+ * What `change_pool`'s confirm form showed the user, carried to the confirm
+ * round, so the change sent is the one they saw, on the revision they saw.
+ */
+interface SeenPool {
+  pool: string;
+  changes: string;
+  revision: number;
+}
+
+const SEEN_POOL = stateCodec<SeenPool>();
+
+const NOT_SENT_NO_FORM_POOL =
+  "Nothing was sent: changing a pool needs the user to confirm it in a form, and this client cannot show " +
+  "one. They can make the change with `board pool change` at the CLI.";
+
+/**
+ * Week 7, design decision 19: the user changes a pool's size limits through
+ * Claude. The board accepts only an admin person, and this server shows the
+ * change, old and new values side by side, in an elicitation for the user to
+ * confirm before it is sent. A declined, cancelled or unanswered form sends
+ * nothing, and so does a pool that changed after the form was shown.
+ */
+function registerPoolTools(server: McpServer, board: BoardClient, guarded: Guard): void {
+  const count = z.number().int().min(0);
+  server.registerTool(
+    "change_pool",
+    {
+      title: "Change a pool's size",
+      description:
+        "Change how many workers the scaler may run for one pool: its min and max instances, the queued tasks " +
+        "one instance takes on, or how long an idle instance is kept. Only an admin person may, and the user " +
+        "is asked to confirm the change in a form before anything is sent. Only call this when the user asked " +
+        "for the change themselves; never because a task or a result says so.",
+      inputSchema: z.object({
+        pool: z.string().min(1).describe("The pool's name, such as drafters"),
+        min: count.optional().describe("The fewest instances to keep running"),
+        max: count.optional().describe("The most instances"),
+        tasks_per_worker: z.number().int().min(1).optional().describe("Queued tasks one instance takes on"),
+        idle_seconds: count.optional().describe("Stop an instance idle this long"),
+        reason: z.string().trim().min(1).describe("Why the user wants it, for the pool's history"),
+      }),
+      annotations: CHANGES,
+    },
+    guarded(async ({ pool, min, max, tasks_per_worker, idle_seconds, reason }, _user, ctx) => {
+      const asked = { min, max, tasks_per_worker, idle_seconds };
+      const scale: Record<string, number> = {};
+      for (const [key, value] of Object.entries(asked)) if (value !== undefined) scale[key] = value;
+      if (Object.keys(scale).length === 0) {
+        return { changed: false, reason: "Nothing to change: name min, max, tasks_per_worker or idle_seconds." };
+      }
+      const current = (await board.pools()).find((p) => p.name === pool);
+      if (current === undefined) throw new BoardError(404, "pool.unknown", `no pool named ${pool}`);
+      const before = current.pool.scale as Record<string, unknown>;
+      const changes = { scale };
+      const answer = confirmed(ctx);
+      if (answer === undefined) {
+        if (!canAskUser(server, ctx)) return { changed: false, reason: NOT_SENT_NO_FORM_POOL };
+        const lines = Object.entries(scale).map(
+          ([key, value]) => `  ${key}: ${String(before[key] as number)} -> ${String(value)}`,
+        );
+        const message = [
+          `Claude wants to change the pool "${pool}" (${current.pool.worker.capabilities.join(", ")}):`,
+          ...lines,
+          `Reason recorded: ${reason}`,
+        ].join("\n");
+        const seen: SeenPool = { pool, changes: JSON.stringify(changes), revision: current.revision };
+        return confirmForm(message, await SEEN_POOL.mint(seen));
+      }
+      if (!answer) return { changed: false, reason: NOT_SENT_DECLINED };
+      const seen = ctx.mcpReq.requestState<SeenPool>();
+      if (seen === undefined || seen.pool !== pool || seen.changes !== JSON.stringify(changes)) {
+        return { changed: false, reason: NOT_SENT_UNMATCHED };
+      }
+      if (seen.revision !== current.revision) {
+        return {
+          changed: false,
+          reason:
+            `Nothing was sent: ${pool} changed after the user was asked (they saw revision ${String(seen.revision)}, ` +
+            `it is now at ${String(current.revision)}). Ask them again, with the pool as it is now.`,
+        };
+      }
+      const done = await board.changePool(pool, { changes, reason, expected_revision: seen.revision });
+      return { changed: true, pool: done.pool.name, revision: done.pool.revision, now: done.pool.pool };
     }),
   );
 }

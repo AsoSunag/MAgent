@@ -71,6 +71,7 @@ async fn api() -> Api {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies,
+        pools: None,
     };
     let app = App::open(&config, clock).await.unwrap();
     let tokens = register_workers(&app).await;
@@ -434,6 +435,7 @@ mod ladder {
             data_dir: dir.path().join("board.data"),
             admins: Vec::new(),
             policies,
+            pools: None,
         };
         let clock = Arc::new(FakeClock::new(
             OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap(),

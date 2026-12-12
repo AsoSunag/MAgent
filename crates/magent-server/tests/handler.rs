@@ -35,6 +35,7 @@ async fn harness() -> Harness {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies: repo("policies"),
+        pools: None,
     };
     let app = App::open(&config, clock.clone()).await.expect("app starts");
     register_workers(&app).await;
@@ -426,6 +427,7 @@ async fn a_task_with_done_deps_is_queued() {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies,
+        pools: None,
     };
     let app = App::open(&config, Arc::new(FakeClock::new(start())))
         .await
@@ -482,6 +484,7 @@ async fn startup_fails_fast_on_a_broken_policy() {
         data_dir: database.with_extension("data"),
         admins: Vec::new(),
         policies,
+        pools: None,
     };
     let err = App::open(&config, Arc::new(FakeClock::new(start())))
         .await
@@ -502,6 +505,7 @@ async fn a_new_board_has_no_workers_until_registered() {
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
         policies: repo("policies"),
+        pools: None,
     };
     let app = App::open(&config, Arc::new(FakeClock::new(start())))
         .await

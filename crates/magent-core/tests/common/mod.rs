@@ -177,6 +177,7 @@ impl Board {
             task_id,
             worker_id: None,
             policy: None,
+            pool: None,
             version,
             at,
             actor,

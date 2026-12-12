@@ -53,6 +53,7 @@ impl Store {
                 task_id: None,
                 worker_id: None,
                 policy: Some(task_type.to_owned()),
+                pool: None,
                 version,
                 at: new.at,
                 actor: new.actor,

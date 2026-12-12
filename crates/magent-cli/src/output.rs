@@ -382,6 +382,13 @@ pub fn event_line(event: &Event) -> String {
             channel,
             ..
         } => format!("{from:?} to {to:?} through {channel}: {reason}"),
+        EventKind::PoolCreated { source, .. } => match source {
+            Some(source) => format!("from {source}"),
+            None => String::new(),
+        },
+        EventKind::PoolChanged {
+            reason, channel, ..
+        } => format!("through {channel}: {reason}"),
         EventKind::WorkerVersionChanged { from, to } => format!("{from} -> {to}"),
         EventKind::WorkerTokenRotated { token } => format!("token {token}"),
         EventKind::CommandRejected { rule, reason, .. } => format!("{rule}: {reason}"),

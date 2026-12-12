@@ -227,6 +227,30 @@ test("an admin person invites a worker and sees a one-time code, never a token",
   await expect(page.getByRole("dialog", { name: "New code for translate-agent" }).getByTestId("join-command")).toContainText("--code mgj_");
 });
 
+test("an admin person changes a pool's size from the Workers tab, with a reason", async ({ page }) => {
+  await signIn(page, board.humanToken);
+  await page.getByRole("link", { name: "Workers" }).click();
+  const pool = page.locator('[data-pool="summarisers"]');
+  await expect(pool).toContainText("summarise-pr");
+  await expect(pool).toContainText("net=internal");
+  await expect(pool.getByTestId("pool-size")).toContainText("0 to 2 instances");
+  await pool.getByRole("button", { name: "Change size" }).click();
+  const dialog = page.getByRole("dialog", { name: "Change summarisers" });
+  await dialog.getByLabel("Fewest instances").fill("1");
+  await dialog.getByLabel("Most instances").fill("3");
+  await dialog.getByLabel(/Reason/).fill("Release week");
+  await dialog.getByRole("button", { name: "Change pool" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(pool.getByTestId("pool-size")).toContainText("1 to 3 instances");
+
+  const detail = (await board.call(board.adminToken, "GET", "/pools/summarisers")) as {
+    events: { actor: { id?: string }; kind: { type: string; channel?: string; reason?: string } }[];
+  };
+  const change = detail.events.find((e) => e.kind.type === "pool_changed");
+  expect(change?.kind).toMatchObject({ channel: "ui", reason: "Release week" });
+  expect(change?.actor.id).toBe("gautier");
+});
+
 test("a person who is not an admin sees the ladder and workers without changes", async ({ page }) => {
   await signIn(page, other);
   await page.getByRole("link", { name: "Ladder" }).click();
@@ -236,4 +260,6 @@ test("a person who is not an admin sees the ladder and workers without changes",
   await expect(page.getByRole("button", { name: "Invite a worker" })).toBeHidden();
   await page.locator('[data-worker="release-notes-agent"]').click();
   await expect(page.getByRole("button", { name: "Disable" })).toHaveCount(0);
+  await expect(page.locator('[data-pool="summarisers"]')).toBeVisible();
+  await expect(page.getByRole("button", { name: "Change size" })).toHaveCount(0);
 });

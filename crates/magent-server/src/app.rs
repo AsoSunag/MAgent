@@ -3,11 +3,12 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use magent_core::{
     ADMIN_ID, Actor, Autonomy, ClaimTarget, Command, Ctx, Event, EventKind, Labels, LeaseId,
-    NewTask, PolicyRecord, Rejection, Task, TaskId, TaskState, TokenId, Worker, WorkerId,
-    WorkerKind, child_key, decide, decide_worker, plan_children,
+    NewTask, PolicyRecord, PoolRecord, Rejection, Task, TaskId, TaskState, TokenId, Worker,
+    WorkerId, WorkerKind, child_key, decide, decide_worker, plan_children,
 };
 use magent_policy::{
-    Decision, Denial, LoadError, Policy, PolicySet, Scope, authorize_as, check_scope, may_claim,
+    Decision, Denial, LoadError, Policy, PolicySet, PoolLoadError, PoolSet, Scope, authorize_as,
+    check_scope, may_claim,
 };
 use magent_store::{
     Appended, AppendedWorker, NewChild, NewEvent, SampleGuard, Store, StoreError, TokenOwner,
@@ -40,6 +41,11 @@ pub struct Config {
     /// `policy_created` at startup, and from then on the log is the policy
     /// (week 6, design decision 16).
     pub policies: PathBuf,
+    /// The directory of pool files, one per pool (week 7, design decision
+    /// 19). They seed the board the same way: a pool the log does not know
+    /// yet is written as `pool_created` at startup, and from then on the log
+    /// is the pool. `None`, or a directory that does not exist, seeds none.
+    pub pools: Option<PathBuf>,
     /// Where uploaded session transcripts are kept (D8), created on the
     /// first upload. `board serve` defaults it to the database's name with
     /// a `.data` extension.
@@ -55,6 +61,8 @@ pub struct Config {
 pub enum StartError {
     #[error(transparent)]
     Policies(#[from] LoadError),
+    #[error(transparent)]
+    Pools(#[from] PoolLoadError),
     /// The policies in the board's log do not load. Only a log written by a
     /// newer board, or a damaged one, gives this.
     #[error("the board's policies: {0}")]
@@ -148,6 +156,11 @@ pub enum Outcome {
     PolicyAccepted {
         events: Vec<Event>,
         policy: PolicyRecord,
+    },
+    /// A pool command's event was appended to the pool's stream (week 7).
+    PoolAccepted {
+        events: Vec<Event>,
+        pool: PoolRecord,
     },
 }
 
@@ -307,6 +320,9 @@ impl App {
                 .map(|record| (record.task_type.as_str(), &record.policy)),
         )
         .map_err(StartError::BoardPolicies)?;
+        if let Some(dir) = &config.pools {
+            seed_pools(&store, dir, &policies, clock.as_ref(), &mut notes).await?;
+        }
         let mut app = App::new(store, policies, clock, config.data_dir.clone());
         app.notes = Arc::new(notes);
         app.admins = Arc::new(config.admins.clone());
@@ -565,7 +581,8 @@ impl App {
                     | StoreError::LeaseTaken { .. }
                     | StoreError::WorkerConflict { .. }
                     | StoreError::WorkerExists { .. }
-                    | StoreError::PolicyConflict { .. },
+                    | StoreError::PolicyConflict { .. }
+                    | StoreError::PoolConflict { .. },
                 )) if attempt < MAX_ATTEMPTS => attempt += 1,
                 outcome => return outcome,
             }
@@ -591,6 +608,9 @@ impl App {
             if command.is_policy() {
                 return self.refuse_policy(&actor, &command, refusal, now).await;
             }
+            if command.is_pool() {
+                return self.refuse_pool(&actor, &command, refusal, now).await;
+            }
             return self
                 .refuse(command.task_id(), None, &actor, &command, refusal, now)
                 .await;
@@ -600,6 +620,9 @@ impl App {
         }
         if command.is_policy() {
             return self.handle_policy(scope, actor, command, now).await;
+        }
+        if command.is_pool() {
+            return self.handle_pool(scope, actor, command, now).await;
         }
         // The policies as they are now, for the whole command.
         let policies = self.policies();
@@ -1420,4 +1443,62 @@ enum Loaded {
         task: Box<Task>,
         lease: LeaseId,
     },
+}
+
+/// Seed the log with each pool file it does not know yet, as
+/// `pool_created` by the system (week 7, design decision 19), and note the
+/// files that differ from the board's pools: the log wins, as for policies.
+async fn seed_pools(
+    store: &Store,
+    dir: &Path,
+    policies: &PolicySet,
+    clock: &dyn Clock,
+    notes: &mut Vec<String>,
+) -> Result<(), StartError> {
+    let files = PoolSet::load_dir(dir, policies)?;
+    let mut seeded = Vec::new();
+    for pool in files.iter() {
+        let name = pool.name();
+        let source = files.source(name).map(|path| path.display().to_string());
+        let on_board = match store.pool(name).await? {
+            Some(record) => Some(record),
+            None => {
+                let event = NewEvent {
+                    id: Ulid::generate(),
+                    at: clock.now(),
+                    actor: Actor::System,
+                    kind: EventKind::PoolCreated {
+                        pool: pool.doc().clone(),
+                        source: source.clone(),
+                    },
+                };
+                match store.append_pool(name, None, vec![event]).await {
+                    Ok(_) => {
+                        seeded.push(name.to_owned());
+                        None
+                    }
+                    Err(StoreError::PoolConflict { .. }) => store.pool(name).await?,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        };
+        if let Some(record) = on_board
+            && record.pool != *pool.doc()
+        {
+            let file = source.unwrap_or_else(|| name.to_owned());
+            notes.push(format!(
+                "{file} differs from the board's pool {name}; the board keeps its own. \
+                 `board pool export` writes the board's pools back to the files"
+            ));
+        }
+    }
+    if !seeded.is_empty() {
+        notes.push(format!(
+            "seeded {} pool(s) from {}: {}",
+            seeded.len(),
+            dir.display(),
+            seeded.join(", ")
+        ));
+    }
+    Ok(())
 }

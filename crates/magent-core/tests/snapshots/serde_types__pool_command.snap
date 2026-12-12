@@ -1,0 +1,16 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: command
+---
+{
+  "type": "change_pool",
+  "pool": "drafters",
+  "changes": {
+    "scale": {
+      "max": 5
+    }
+  },
+  "reason": "release week",
+  "channel": "cli",
+  "expected_revision": 1
+}
