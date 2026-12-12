@@ -349,6 +349,26 @@ async fn a_started_slot_follows_the_pool_and_never_takes_a_worker_that_is_not_it
         "active"
     );
 
+    // Nor one that looks like the pool's own: an agent of the pool's owner
+    // with a slot's id, registered by hand, keeps its token, capabilities
+    // and labels.
+    let record = json!({
+        "id": "classifiers-3", "kind": "agent", "owner": "gautier",
+        "capabilities": [CLASSIFY], "version": "1",
+    });
+    let (status, _) = board.post("/workers", &board.admin, record).await;
+    assert_eq!(status, StatusCode::CREATED);
+    for (status, body) in [
+        board.start(&board.scaler, "classifiers", 3).await,
+        board.stop(&board.scaler, "classifiers", 3).await,
+    ] {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["rule"], "pool.slot");
+    }
+    let hand = board.worker("classifiers-3").await;
+    assert_eq!(hand["worker"]["status"], "active");
+    assert_eq!(hand["worker"]["labels"], json!({}));
+
     // A slot past the pool's max does not start.
     let (status, body) = board.start(&board.scaler, "classifiers", 4).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -358,8 +378,8 @@ async fn a_started_slot_follows_the_pool_and_never_takes_a_worker_that_is_not_it
         .iter()
         .filter(|e| e["kind"]["type"] == "command_rejected")
         .collect();
-    assert_eq!(rejected.len(), 3, "each refusal is on the pool's stream");
-    assert_eq!(rejected[2]["kind"]["command"]["type"], "start_slot");
+    assert_eq!(rejected.len(), 5, "each refusal is on the pool's stream");
+    assert_eq!(rejected[4]["kind"]["command"]["type"], "start_slot");
 
     board.assert_projection_exact().await;
 }

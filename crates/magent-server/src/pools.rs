@@ -236,8 +236,11 @@ impl App {
     }
 
     /// The slot's worker as it is, or a refusal if a worker of that id is
-    /// not the pool's: another kind, or another owner. The scaler never
-    /// takes over a worker someone registered by hand.
+    /// not the pool's: another kind, another owner, or not registered by a
+    /// slot start. The scaler never takes over a worker someone registered
+    /// by hand, even an agent of the pool's owner: only a slot start
+    /// registers a worker with [`SLOT_VERSION`], and the worker's first
+    /// event keeps that after its instance reports its own version.
     async fn slot_worker(
         &self,
         pool: &Pool,
@@ -255,6 +258,17 @@ impl App {
                 worker.owner,
                 pool.name(),
                 template.owner
+            )));
+        }
+        let events = self.store().worker_events(&id).await?;
+        let from_slot = matches!(
+            events.first().map(|e| &e.kind),
+            Some(EventKind::WorkerRegistered { worker }) if worker.version == SLOT_VERSION
+        );
+        if !from_slot {
+            return Ok(Err(format!(
+                "worker {id} was registered by hand, not by a start of pool {}'s slot {slot}",
+                pool.name()
             )));
         }
         Ok(Ok(Some(worker)))
