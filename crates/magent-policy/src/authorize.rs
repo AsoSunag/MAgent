@@ -275,6 +275,10 @@ fn check(
             ),
         ));
     }
+    // A claim's rights depend on the type, not on which task of it.
+    if let Command::Claim { .. } = command {
+        return check_may_claim(actor, policy, worker);
+    }
 
     let worker = known_worker(actor, worker)?;
     let kind = actor.kind();
@@ -305,6 +309,7 @@ fn check(
         // Any actor the board knows may comment; an agent's worker was
         // checked above.
         Command::Comment { .. } => return Ok(()),
+        // A claim returned above, through check_may_claim.
         Command::Claim { .. }
         | Command::Heartbeat { .. }
         | Command::Release { .. }
@@ -339,15 +344,6 @@ fn check(
 
     match command {
         Command::Create(new) => check_inputs(policy, &new.inputs),
-        Command::Claim { .. } => {
-            // Agents and people claim (change A); either acts through a
-            // worker record, checked both ways. A person with no record
-            // cannot claim.
-            let worker = worker.ok_or_else(|| {
-                Denial::new(DenyRule::UnknownWorker, "a claim needs a registered worker")
-            })?;
-            check_claim(policy, worker)
-        }
         Command::Submit { result, .. } => match policy.output_schema() {
             Some(schema) => schema.check(result).map_err(|reason| {
                 Denial::new(
@@ -361,8 +357,10 @@ fn check(
             let task = task.expect("a task command reaches here with its task");
             check_review(command, actor, scope, task, policy, worker)
         }
-        // Update and cancel returned after the creator check.
-        Command::Update { .. }
+        // Update and cancel returned after the creator check, a claim
+        // before the actor kind.
+        Command::Claim { .. }
+        | Command::Update { .. }
         | Command::Cancel { .. }
         | Command::Comment { .. }
         | Command::Heartbeat { .. }
@@ -407,6 +405,38 @@ fn known_worker<'w>(
         ));
     }
     Ok(Some(worker))
+}
+
+/// May `actor`, through `worker`, claim tasks of the policy's type? The
+/// rights [`authorize`] checks on a claim, which depend on the type alone:
+/// a claim of the next task over several types asks this of each type
+/// before it reads the queue, so a type the actor may not claim does not
+/// hide the others.
+pub fn may_claim(actor: &Actor, policy: &Policy, worker: Option<&Worker>) -> Decision {
+    match check_may_claim(actor, policy, worker) {
+        Ok(()) => Decision::Allow,
+        Err(denial) => Decision::Deny(denial),
+    }
+}
+
+fn check_may_claim(actor: &Actor, policy: &Policy, worker: Option<&Worker>) -> Result<(), Denial> {
+    let worker = known_worker(actor, worker)?;
+    let kind = actor.kind();
+    if !policy.claim().kinds.contains(&kind) {
+        return Err(Denial::new(
+            DenyRule::ActorKind,
+            format!(
+                "{} actors cannot claim {} tasks",
+                kind.as_str(),
+                policy.task_type()
+            ),
+        ));
+    }
+    // Agents and people claim (change A); either acts through a worker
+    // record, checked both ways. A person with no record cannot claim.
+    let worker = worker
+        .ok_or_else(|| Denial::new(DenyRule::UnknownWorker, "a claim needs a registered worker"))?;
+    check_claim(policy, worker)
 }
 
 /// A claim is checked both ways: the type's policy must allow the worker,

@@ -15,7 +15,7 @@ mod policy;
 
 pub use authorize::{
     Decision, Denial, DenyRule, Scope, authorize, authorize_as, authorize_policy, check_scope,
-    check_transcript_read,
+    check_transcript_read, may_claim,
 };
 pub use policy::{
     ApproveRule, ClaimRule, CreateRule, GithubIntake, IntakeRule, LoadError, MAX_DESCRIPTION_CHARS,

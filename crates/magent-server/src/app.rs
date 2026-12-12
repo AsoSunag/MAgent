@@ -7,7 +7,7 @@ use magent_core::{
     WorkerKind, child_key, decide, decide_worker, plan_children,
 };
 use magent_policy::{
-    Decision, Denial, LoadError, Policy, PolicySet, Scope, authorize_as, check_scope,
+    Decision, Denial, LoadError, Policy, PolicySet, Scope, authorize_as, check_scope, may_claim,
 };
 use magent_store::{
     Appended, AppendedWorker, NewChild, NewEvent, SampleGuard, Store, StoreError, TokenOwner,
@@ -612,7 +612,10 @@ impl App {
         };
 
         // 1. The task the command acts on.
-        let (task_id, task_type, task) = match self.load_task(&command, worker.as_ref()).await? {
+        let loaded = self
+            .load_task(&command, &actor, worker.as_ref(), &policies)
+            .await?;
+        let (task_id, task_type, task) = match loaded {
             Loaded::Create { task_type } => (self.mint_task_id(), task_type, None),
             Loaded::Task(task) => (task.id, task.task_type.clone(), Some(*task)),
             Loaded::Missing { task_id, rejection } => {
@@ -824,7 +827,9 @@ impl App {
     async fn load_task(
         &self,
         command: &Command,
+        actor: &Actor,
         worker: Option<&Worker>,
+        policies: &PolicySet,
     ) -> Result<Loaded, StoreError> {
         if let Command::Create(new) = command {
             return Ok(Loaded::Create {
@@ -838,10 +843,27 @@ impl App {
         } = command
         {
             let task_types = target.task_types();
+            // Only the types the actor may claim, so one it may not does
+            // not hide the others. If it may claim none, the queue is read
+            // over them all and the task found is refused as before.
+            let claimable: Vec<String> = task_types
+                .iter()
+                .filter(|t| {
+                    policies
+                        .get(t)
+                        .is_some_and(|policy| may_claim(actor, policy, worker).is_allowed())
+                })
+                .cloned()
+                .collect();
+            let queues = if claimable.is_empty() {
+                task_types
+            } else {
+                &claimable
+            };
             let none = Labels::new();
             let labels = worker.map_or(&none, |w| &w.labels);
             return Ok(
-                match self.store.next_queued_matching(task_types, labels).await? {
+                match self.store.next_queued_matching(queues, labels).await? {
                     Some(task) => Loaded::Task(Box::new(task)),
                     None => Loaded::NothingQueued {
                         task_types: task_types.to_vec(),
