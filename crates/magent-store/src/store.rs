@@ -64,8 +64,8 @@ pub struct SampleGuard {
 }
 
 /// How many L3 results of a type the log holds.
-/// How many queued tasks a claim of the next task looks through for one
-/// the worker's labels match (week 7).
+/// How many queued tasks a claim of the next task reads at a time while it
+/// looks for one the worker's labels match (week 7).
 pub const QUEUE_WINDOW: i64 = 200;
 
 const COUNT_L3_RESULTS: &str = "SELECT COUNT(*) FROM events e JOIN tasks t ON t.id = e.stream_id \
@@ -497,29 +497,42 @@ impl Store {
 
     /// The highest-priority queued task of any of `task_types` whose
     /// requirements `labels` meet; the oldest wins a tie (week 7, design
-    /// decision 18). Tasks the labels do not meet are skipped. Only the
-    /// first [`QUEUE_WINDOW`] queued tasks, in that order, are looked at, so
-    /// a claim reads a bounded number of rows however long the queue is.
+    /// decision 18). Tasks the labels do not meet are skipped. The queue is
+    /// read in pages of [`QUEUE_WINDOW`] tasks, each starting after the last
+    /// task of the one before, until a task matches or the queue ends, so a
+    /// claim holds at most one page in memory and never misses a task it
+    /// could take because tasks it could not fill the first page.
     pub async fn next_queued_matching(
         &self,
         task_types: &[String],
         labels: &Labels,
     ) -> Result<Option<Task>, StoreError> {
-        let window = sqlx::query_as::<_, TaskRow>(select_tasks!(
-            "WHERE task_type IN (SELECT value FROM json_each(?)) AND state = 'queued' \
-             ORDER BY priority DESC, id LIMIT ?"
-        ))
-        .bind(serde_json::to_string(task_types).expect("strings serialise"))
-        .bind(QUEUE_WINDOW)
-        .fetch_all(&self.read)
-        .await?;
-        for row in window {
-            let task = Task::try_from(row)?;
-            if task.requires.matches(labels) {
-                return Ok(Some(task));
+        let task_types = serde_json::to_string(task_types).expect("strings serialise");
+        let mut after: Option<(i64, String)> = None;
+        loop {
+            let page = sqlx::query_as::<_, TaskRow>(select_tasks!(
+                "WHERE task_type IN (SELECT value FROM json_each(?1)) AND state = 'queued' \
+                 AND (?2 IS NULL OR priority < ?2 OR (priority = ?2 AND id > ?3)) \
+                 ORDER BY priority DESC, id LIMIT ?4"
+            ))
+            .bind(&task_types)
+            .bind(after.as_ref().map(|(priority, _)| *priority))
+            .bind(after.as_ref().map(|(_, id)| id.as_str()))
+            .bind(QUEUE_WINDOW)
+            .fetch_all(&self.read)
+            .await?;
+            let full = page.len() as i64 == QUEUE_WINDOW;
+            after = page.last().map(|row| (row.priority, row.id.clone()));
+            for row in page {
+                let task = Task::try_from(row)?;
+                if task.requires.matches(labels) {
+                    return Ok(Some(task));
+                }
+            }
+            if !full {
+                return Ok(None);
             }
         }
-        Ok(None)
     }
 
     /// The task streams' events, refusals of task commands included, in

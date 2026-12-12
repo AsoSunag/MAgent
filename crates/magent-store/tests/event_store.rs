@@ -346,6 +346,45 @@ async fn next_queued_takes_the_highest_priority_then_the_oldest() {
     assert_eq!(h.store.next_queued("nothing").await.unwrap(), None);
 }
 
+/// Week 7: a full page of tasks the worker cannot take does not hide the
+/// one behind it that it can.
+#[tokio::test]
+async fn next_queued_matching_looks_past_a_full_page_it_cannot_take() {
+    let mut h = Harness::new().await;
+    let gpu = magent_core::Selector::parse(["gpu=true"]).unwrap();
+    for i in 0..magent_store::QUEUE_WINDOW {
+        let mut task = new_task(&format!("gpu {i}"));
+        task.requires = gpu.clone();
+        h.create(task).await;
+    }
+    let plain = h.create(new_task("plain")).await;
+    let types = [common::TASK_TYPE.to_string()];
+
+    let next = h
+        .store
+        .next_queued_matching(&types, &magent_core::Labels::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.id, plain);
+    let labels = magent_core::Labels::from([("gpu".to_string(), "false".to_string())]);
+    let mut cpu_only = new_task("never");
+    cpu_only.task_type = "triage".into();
+    h.create(cpu_only).await;
+    h.run(
+        Command::Claim {
+            target: ClaimTarget::Task { id: plain },
+        },
+        agent("a"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        h.store.next_queued_matching(&types, &labels).await.unwrap(),
+        None
+    );
+}
+
 /// Change C: cancelling a claimed task deletes its lease row in the same
 /// append, and the store can still say which cancel ended the lease.
 #[tokio::test]
