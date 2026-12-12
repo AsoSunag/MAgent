@@ -28,7 +28,7 @@ use serde_json::{Map, Value};
 
 /// The providers built into the `board` binary, run as `board provider
 /// <name>`. They speak the same protocol as any other.
-pub const BUILT_IN: [&str; 2] = ["process", "fake"];
+pub const BUILT_IN: [&str; 3] = ["process", "docker", "fake"];
 
 /// The file, read.
 #[derive(Debug, Clone, Default, PartialEq)]

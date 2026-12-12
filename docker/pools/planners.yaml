@@ -1,0 +1,23 @@
+# The plan worker the MCP server's create_plan needs (week 5): it turns a
+# confirmed plan into its plan.step tasks. A pool since week 7, day 5, in
+# place of `plan-agent` in the static `agents` service: one instance always
+# runs (min: 1), started by the scaler with the docker provider.
+pool: planners
+description: Turns a confirmed plan into its plan.step tasks (code, no model).
+provider: docker
+start:
+  # The image is the scaler's MAGENT_DOCKER_IMAGE: the demo image of this
+  # release (compose.yaml).
+  entrypoint: [/magent/scripts/instance-entrypoint.sh]
+  command: [node, dist/main.js, --role, plan]
+  cwd: /magent/workers/release-notes-agent
+  env:
+    MAGENT_OTEL_COLLECTOR: jaeger
+worker:
+  kind: agent
+  owner: magent
+  capabilities: [plan]
+resources: { cpus: 0.5, memory: 512M }
+scale:
+  min: 1
+  max: 2

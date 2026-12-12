@@ -27,6 +27,7 @@
 //! person: a pool only starts `agent` workers.
 
 pub mod config;
+pub mod docker;
 pub mod protocol;
 pub mod providers;
 
@@ -114,14 +115,34 @@ pub async fn scale(args: ScaleArgs) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     eprintln!("scale: watching the queue");
-    scaler
-        .run(async {
-            if tokio::signal::ctrl_c().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        })
-        .await?;
+    scaler.run(stop_signal()).await?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Ctrl-C, or SIGTERM where there is one: `docker stop` and a service
+/// manager stop the scaler with SIGTERM, and it then stops its instances
+/// as it does on Ctrl-C (`--stop-on-exit`).
+async fn stop_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    () = ctrl_c => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => ctrl_c.await,
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c.await;
 }
 
 /// The pool's share of demand, as `GET /demand` gives it.
