@@ -313,15 +313,25 @@ impl Settings {
 
     async fn start(&self, context: &Context, start: Start) -> anyhow::Result<Started> {
         let id = instance_id(&start.pool, start.slot);
+        let existing = self.containers(None, Some(&id)).await?;
         // A slot's container that runs is its instance: a second start
         // answers with it, and spends nothing.
-        if self
-            .containers(None, Some(&id))
-            .await?
-            .iter()
-            .any(Container::running)
-        {
+        if existing.iter().any(Container::running) {
             return Ok(Started { instance: id });
+        }
+        // A container an earlier start created but never started (its
+        // start never reached the daemon, or the scaler stopped in
+        // between) is not removed by AutoRemove, and the proxy allows no
+        // DELETE. Its join code is dead: the board dropped it when it
+        // opened this start's code for the same worker. So start it: the
+        // join is refused, it exits and AutoRemove removes it.
+        for leftover in existing.iter().filter(|c| c.state == "created") {
+            if let Err(err) = self.start_leftover(&leftover.id).await {
+                eprintln!(
+                    "docker: {id}: could not clear the never-started container {}: {err:#}",
+                    leftover.id
+                );
+            }
         }
         let block = StartBlock::of(&start.start)?;
         let image = block
@@ -430,12 +440,30 @@ impl Settings {
             )
             .await?;
         if status != 204 && status != 304 {
-            // The container stays created, never started, with a code it
-            // never spent: the next list shows it exited, and the next
-            // start of the slot makes a new one with a new code.
+            // A start the daemon tried and failed removes the container
+            // (AutoRemove). One that never reached it leaves the container
+            // created: the next start of the slot clears it (above).
             bail!("starting {id}: {}", engine_error(status, &answer));
         }
         Ok(Started { instance: id })
+    }
+
+    /// Start a never-started container of a slot so that it exits on its
+    /// dead join code and Docker removes it.
+    async fn start_leftover(&self, container: &str) -> anyhow::Result<()> {
+        let (status, answer) = self
+            .call(
+                "POST",
+                &format!("/containers/{container}/start"),
+                None,
+                Duration::ZERO,
+            )
+            .await?;
+        // 304: already started; 404: already gone.
+        match status {
+            204 | 304 | 404 => Ok(()),
+            _ => bail!("{}", engine_error(status, &answer)),
+        }
     }
 
     async fn stop(&self, container: &str, grace_seconds: u64) -> anyhow::Result<()> {
@@ -776,6 +804,9 @@ mod tests {
         calls: Vec<String>,
         containers: Vec<(String, String, Value)>, // id, state, create body
         images: Vec<String>,
+        /// Starts that fail before they reach the daemon, leaving the
+        /// container created.
+        lost_starts: u32,
     }
 
     type Shared = Arc<Mutex<Engine>>;
@@ -838,6 +869,10 @@ mod tests {
             return StatusCode::NOT_FOUND;
         };
         match verb.as_str() {
+            "start" if engine.lost_starts > 0 => {
+                engine.lost_starts -= 1;
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             "start" => {
                 engine.containers[at].1 = "running".into();
                 StatusCode::NO_CONTENT
@@ -967,6 +1002,50 @@ mod tests {
         for never in ["Binds", "Mounts", "Privileged", "PortBindings", "CapAdd"] {
             assert!(host.get(never).is_none(), "{never}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_never_started_container_is_cleared_by_the_slots_next_start() {
+        let (engine, context) = engine().await;
+        engine.lock().unwrap().lost_starts = 1;
+        let failed = docker(Request::Start {
+            context: context.clone(),
+            start: start(1, block()),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{failed:#}").contains("starting planners-1"),
+            "{failed:#}"
+        );
+        assert_eq!(engine.lock().unwrap().containers[0].1, "created");
+
+        docker(Request::Start {
+            context: context.clone(),
+            start: start(1, block()),
+        })
+        .await
+        .unwrap();
+        let engine = engine.lock().unwrap();
+        assert_eq!(
+            engine.calls,
+            [
+                "GET /containers/json",
+                "POST /containers/create",
+                "POST /containers/c1/start",
+                "GET /containers/json",
+                // The leftover, started so that it exits on its dead code.
+                "POST /containers/c1/start",
+                "POST /containers/create",
+                "POST /containers/c2/start",
+            ]
+        );
+        assert!(
+            engine
+                .containers
+                .iter()
+                .all(|(_, state, _)| state != "created")
+        );
     }
 
     #[tokio::test]
