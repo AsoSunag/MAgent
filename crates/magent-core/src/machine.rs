@@ -9,11 +9,12 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
 use crate::actor::{ADMIN_ID, Actor, ActorKind};
-use crate::command::{ClaimTarget, Command};
+use crate::command::Command;
 use crate::event::{Event, EventKind, Stream};
 use crate::ids::{LeaseId, TaskId, TokenId, TranscriptId, WorkerId};
+use crate::selector::Selector;
 use crate::task::{Autonomy, NewTask, Submission, Task, TaskPatch, TaskState};
-use crate::worker::{NewWorker, Worker, WorkerKind, WorkerStatus, check_labels};
+use crate::worker::{Labels, NewWorker, Worker, WorkerKind, WorkerStatus, check_labels};
 
 /// The live lease on a task, read from the leases table by the handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,12 +39,15 @@ pub struct UploadedTranscript {
 /// The values `decide` takes from the task type's policy file. Core has no
 /// defaults for them: the caller reads them from the policy and passes them
 /// in, so a missing policy value is a compile error, not a silent 300 or L2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypePolicy {
     /// How long a claim lasts without a heartbeat. Must be positive.
     pub lease_seconds: i64,
     /// Decides where a submitted result goes: approval or done.
     pub autonomy: Autonomy,
+    /// The type's `claim.requires` (week 7, design decision 18): the floor
+    /// of every task's requirements. A create joins the creator's to it.
+    pub requires: Selector,
 }
 
 /// Everything `decide` needs besides the command and the task. The handler
@@ -80,6 +84,10 @@ pub struct Ctx {
     /// to the task and past its type's retention, attached at that time,
     /// with that retention (week 3, T2.4).
     pub expiring: Option<(TranscriptId, OffsetDateTime, u32)>,
+    /// For a claim: the claiming worker's labels, which must meet the
+    /// task's requirements (week 7, design decision 18). Empty until the
+    /// caller reads the worker, so a task that requires anything is refused.
+    pub labels: Labels,
 }
 
 impl Ctx {
@@ -106,6 +114,7 @@ impl Ctx {
             open_children: false,
             review: false,
             expiring: None,
+            labels: Labels::new(),
         }
     }
 }
@@ -152,6 +161,11 @@ pub enum Rejection {
         command: String,
         status: WorkerStatus,
     },
+    /// The claiming worker's labels do not meet the task's requirements
+    /// (week 7, design decision 18). `unmet` lists the ones they miss, as
+    /// written. HTTP answers 403.
+    #[error("the worker's labels do not meet the task's requirements: {}", unmet.join(", "))]
+    Requirements { unmet: Vec<String> },
 }
 
 impl Rejection {
@@ -171,6 +185,7 @@ impl Rejection {
             Rejection::InvalidPlan { .. } => "invalid_plan",
             Rejection::WorkerNotFound => "worker_not_found",
             Rejection::WorkerState { .. } => "invalid_state",
+            Rejection::Requirements { .. } => "claim.requirements",
         }
     }
 
@@ -198,6 +213,11 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
             return Err(Rejection::AlreadyExists);
         }
         validate_new_task(new)?;
+        // Week 7: the creator's requirements join the type's floor, so a
+        // creator can narrow who may claim the task, never widen it. The
+        // event records the effective set, so replay needs no policy.
+        let mut new = new.clone();
+        new.requires = ctx.policy.requires.join(&new.requires);
         // A blocked task joins the queue with task_unblocked once its deps
         // are done; the store writes it in the transaction that does so.
         let state = if new.deps.is_empty() || ctx.deps_met {
@@ -205,10 +225,7 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         } else {
             TaskState::Blocked
         };
-        return Ok(vec![EventKind::TaskCreated {
-            task: new.clone(),
-            state,
-        }]);
+        return Ok(vec![EventKind::TaskCreated { task: new, state }]);
     }
 
     let task = task.ok_or(Rejection::TaskNotFound)?;
@@ -306,17 +323,24 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         }
         Command::Claim { target } => {
             // Checked in this order, so the refusal rule is predictable:
-            // actor kind, then state, then task type, then the lease length.
+            // actor kind, then state, then task type, then the worker's
+            // labels against the task's requirements, then the lease length.
             let worker = ctx
                 .actor
                 .worker()
                 .cloned()
                 .ok_or_else(|| not_allowed(cmd, ctx))?;
             require_state(cmd, task, &[TaskState::Queued])?;
-            if let ClaimTarget::Next { task_type } = target
-                && *task_type != task.task_type
-            {
+            if !target.names_type(&task.task_type) {
                 return Err(invalid("task is not of the requested type"));
+            }
+            // Week 7: the worker's labels must meet every requirement,
+            // whichever route the claim took.
+            let unmet = task.requires.unmet(&ctx.labels);
+            if !unmet.is_empty() {
+                return Err(Rejection::Requirements {
+                    unmet: unmet.iter().map(ToString::to_string).collect(),
+                });
             }
             if ctx.policy.lease_seconds <= 0 {
                 return Err(invalid("lease_seconds must be positive"));
@@ -946,6 +970,7 @@ fn created(id: TaskId, new: &NewTask, state: TaskState, created_by: Actor) -> Ta
         submission: None,
         feedback: None,
         version: 1,
+        requires: new.requires.clone(),
     }
 }
 
@@ -978,6 +1003,9 @@ fn validate_new_task(new: &NewTask) -> Result<(), Rejection> {
     {
         return Err(invalid("idempotency_key is empty"));
     }
+    new.requires
+        .check_len()
+        .map_err(|reason| Rejection::InvalidInput { reason })?;
     Ok(())
 }
 

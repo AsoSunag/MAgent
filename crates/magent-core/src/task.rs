@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::actor::Actor;
 use crate::ids::{TaskId, WorkerId};
+use crate::selector::Selector;
 
 /// Where a task is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -136,6 +137,12 @@ pub struct Task {
     /// The latest rejection's feedback, for the next claimer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
+    /// What the claiming worker's labels must meet (week 7, design decision
+    /// 18): the type's `claim.requires` joined with what the creator added,
+    /// as `task_created` recorded them. Empty for a task that requires
+    /// nothing, and for every task created before week 7.
+    #[serde(default, skip_serializing_if = "Selector::is_empty")]
+    pub requires: Selector,
 }
 
 /// Who submitted a task's result, and from which worker at which version.
@@ -163,6 +170,13 @@ pub struct NewTask {
     pub source: Source,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Requirements on the claiming worker's labels (week 7, design
+    /// decision 18). In a create, what the creator adds to the type's
+    /// `claim.requires`: it can only narrow who may claim. In `task_created`,
+    /// the task's effective requirements, the policy's first. Absent when
+    /// empty, so events before week 7 read the same.
+    #[serde(default, skip_serializing_if = "Selector::is_empty")]
+    pub requires: Selector,
 }
 
 /// The fields an update may change. Absent fields stay as they are.

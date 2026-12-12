@@ -88,6 +88,7 @@ fn refused(outcome: Outcome) -> (Refusal, Event) {
 impl Harness {
     async fn create(&self) -> Task {
         let new = NewTask {
+            requires: Default::default(),
             task_type: TYPE.to_owned(),
             title: "Release notes for v1.3".to_owned(),
             inputs: json!({"range": "v1.2..v1.3"}),

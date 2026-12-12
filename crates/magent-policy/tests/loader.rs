@@ -41,6 +41,7 @@ fn repo_policies_load() {
     assert_eq!(
         policy.type_policy(),
         TypePolicy {
+            requires: magent_core::Selector::EMPTY,
             lease_seconds: 300,
             autonomy: Autonomy::L2
         }
@@ -438,4 +439,56 @@ fn an_intake_label_belongs_to_one_type() {
     );
     let err = Policy::from_yaml(&text("d", "x").replace("github:", "gitlab:")).unwrap_err();
     assert!(err.contains("gitlab"), "{err}");
+}
+
+/// Week 7, design decision 18: `claim.requires` is the floor of every
+/// task's requirements. It is checked like every other key, written back as
+/// text by export, and absent from a policy that has none.
+#[test]
+fn claim_requires_loads_checks_and_exports() {
+    let file = |requires: &str| {
+        format!(
+            "type: release-notes.draft\nautonomy: L2\ncreate:\n  kinds: [human]\n\
+             claim:\n  kinds: [agent]\n  requires: {requires}\nlease_seconds: 300\n\
+             input_schema:\n  type: object\n"
+        )
+    };
+    let policy = Policy::from_yaml(&file("[net=internal, \"region in (fr, eu)\", \"!spot\"]"))
+        .expect("loads");
+    assert_eq!(
+        policy.claim().requires.to_string(),
+        "net=internal, region in (eu, fr), !spot"
+    );
+    assert_eq!(policy.type_policy().requires, policy.claim().requires);
+    assert_eq!(
+        policy.doc()["claim"]["requires"],
+        json!(["net=internal", "region in (eu, fr)", "!spot"])
+    );
+    let again = Policy::from_yaml(&policy.to_yaml()).expect("an export loads back");
+    assert_eq!(again.doc(), policy.doc());
+
+    for (requires, names) in [
+        ("[\"gpu==true\"]", "gpu==true"),
+        ("[\"has space\"]", "has space"),
+    ] {
+        let err = Policy::from_yaml(&file(requires)).unwrap_err();
+        assert!(err.contains(names), "{err}");
+    }
+    let many = (0..33)
+        .map(|n| format!("k{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let err = Policy::from_yaml(&file(&format!("[{many}]"))).unwrap_err();
+    assert!(err.contains("claim.requires"), "{err}");
+
+    // The seed policies require nothing, and their documents say nothing.
+    let set = PolicySet::load_dir(repo("policies")).expect("policies/ loads");
+    for task_type in set.task_types() {
+        let policy = set.get(task_type).unwrap();
+        assert!(policy.claim().requires.is_empty(), "{task_type}");
+        assert!(
+            policy.doc()["claim"].get("requires").is_none(),
+            "{task_type}"
+        );
+    }
 }

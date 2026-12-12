@@ -79,21 +79,27 @@ pub fn check_labels(labels: &Labels) -> Result<(), String> {
     }
     for (key, value) in labels {
         check_label_key(key)?;
-        if value.is_empty()
-            || value.len() > MAX_LABEL_LEN
-            || !value
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        {
-            return Err(format!(
-                "label {key}: a value is 1 to {MAX_LABEL_LEN} letters, digits, dots, dashes or underscores"
-            ));
-        }
+        check_label_value(key, value)?;
     }
     Ok(())
 }
 
-fn check_label_key(key: &str) -> Result<(), String> {
+/// A label value: 1 to [`MAX_LABEL_LEN`] letters, digits, `.`, `_` or `-`.
+pub(crate) fn check_label_value(key: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.len() > MAX_LABEL_LEN
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!(
+            "label {key}: a value is 1 to {MAX_LABEL_LEN} letters, digits, dots, dashes or underscores"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_label_key(key: &str) -> Result<(), String> {
     let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
     if key.len() > MAX_LABEL_LEN
         || !edge(key.chars().next())

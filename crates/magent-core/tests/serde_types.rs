@@ -8,8 +8,8 @@ use std::fmt::Debug;
 use common::*;
 use magent_core::{
     Actor, ActorKind, Autonomy, ClaimTarget, Command, Counts, EVENT_SCHEMA_VERSION, Event,
-    EventKind, Labels, LeaseId, NewWorker, Rejection, Source, Task, TaskId, TaskPatch, TaskState,
-    TokenId, TranscriptId, Worker, WorkerId, WorkerKind, WorkerStatus,
+    EventKind, Labels, LeaseId, NewTask, NewWorker, Rejection, Selector, Source, Task, TaskId,
+    TaskPatch, TaskState, TokenId, TranscriptId, Worker, WorkerId, WorkerKind, WorkerStatus,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -246,6 +246,7 @@ fn task_types_round_trip() {
         priority: Some(-1),
     });
     let task = Task {
+        requires: Default::default(),
         id: task_id(1),
         task_type: "release-notes.draft".into(),
         title: "Draft release notes".into(),
@@ -321,6 +322,9 @@ fn rejections_round_trip() {
         Rejection::LeaseCancelled { lease },
         Rejection::InvalidPlan {
             reason: "step \"a\" depends on itself".into(),
+        },
+        Rejection::Requirements {
+            unmet: vec!["gpu=true".into(), "region in (eu, fr)".into()],
         },
     ];
     for rejection in all {
@@ -577,6 +581,55 @@ fn labels_json_is_frozen() {
     }))
     .unwrap();
     assert!(old.labels.is_empty());
+}
+
+/// Week 7, design decision 18: a task's effective requirements are an
+/// optional field of `task_created`, each written as text; a task with none
+/// reads and writes exactly as before (the `task_created` snapshot above
+/// is unchanged). The multi-type claim keeps its own shape.
+#[test]
+fn requirements_json_is_frozen() {
+    let mut task = common::new_task();
+    task.requires =
+        Selector::parse(["net=internal", "region in (fr, eu)", "gpu", "!spot"]).unwrap();
+    let event = event(
+        1,
+        EventKind::TaskCreated {
+            task,
+            state: TaskState::Queued,
+        },
+    );
+    round_trip(&event);
+    insta::assert_json_snapshot!("task_created_with_requirements", event);
+    let claim = Command::Claim {
+        target: ClaimTarget::Any {
+            task_types: vec!["release-notes.draft".into(), "chore".into()],
+        },
+    };
+    round_trip(&claim);
+    insta::assert_json_snapshot!("claim_any", claim);
+    let rejected = Rejection::Requirements {
+        unmet: vec!["gpu".into()],
+    };
+    assert_eq!(rejected.rule(), "claim.requirements");
+    insta::assert_json_snapshot!("command_rejected_requirements", rejected.to_event(&claim));
+
+    // A week 6 task_created, with no requirements, still reads and writes
+    // back the same JSON, and its task requires nothing.
+    let text = r#"{"type":"task_created","task":{"task_type":"chore","title":"t","inputs":{},"deps":[],"parent":null,"priority":0,"source":{"system":"cli"},"idempotency_key":null},"state":"queued"}"#;
+    let kind: EventKind = serde_json::from_str(text).unwrap();
+    let EventKind::TaskCreated { task, .. } = &kind else {
+        panic!("{kind:?}");
+    };
+    assert!(task.requires.is_empty());
+    assert_eq!(serde_json::to_string(&kind).unwrap(), text);
+    // A bad requirement is refused when read, naming it.
+    let err = serde_json::from_value::<NewTask>(json!({
+        "task_type": "chore", "title": "t", "source": { "system": "cli" },
+        "requires": ["gpu=="],
+    }))
+    .unwrap_err();
+    assert!(err.to_string().contains("gpu=="), "{err}");
 }
 
 #[test]

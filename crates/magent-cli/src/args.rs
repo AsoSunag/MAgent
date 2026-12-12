@@ -260,6 +260,11 @@ pub struct CreateArgs {
     /// The `source.system` recorded on the task.
     #[arg(long, default_value = "cli")]
     pub source: String,
+    /// A requirement on the claiming worker's labels, added to the type's
+    /// own (week 7): gpu=true, "region in (eu, fr)", gpu or !gpu.
+    /// Repeatable; it can only narrow who may claim.
+    #[arg(long = "require", value_name = "REQUIREMENT", value_parser = requirement)]
+    pub requires: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -285,9 +290,10 @@ pub struct ClaimArgs {
     pub remote: Remote,
     /// Claim this task.
     pub id: Option<TaskId>,
-    /// Or claim the next queued task of this type, highest priority first.
+    /// Or claim the next queued task of this type, highest priority first,
+    /// that the worker's labels match. Repeatable: the next of any of them.
     #[arg(long = "type")]
-    pub task_type: Option<String>,
+    pub task_type: Vec<String>,
     /// Keep the lease alive with heartbeats until interrupted, then release
     /// it. Starts the task with the first heartbeat.
     #[arg(long)]
@@ -662,6 +668,13 @@ fn json_input(raw: &str) -> Result<(String, Value), String> {
 
 fn json_value(raw: &str) -> Result<Value, String> {
     serde_json::from_str(raw).map_err(|e| format!("not valid JSON: {e}"))
+}
+
+/// A requirement such as `gpu=true`, checked as the board checks it and
+/// passed on as written.
+fn requirement(raw: &str) -> Result<String, String> {
+    raw.parse::<magent_core::Requirement>()?;
+    Ok(raw.trim().to_owned())
 }
 
 /// A `KEY=VALUE` label, checked as the board checks it.

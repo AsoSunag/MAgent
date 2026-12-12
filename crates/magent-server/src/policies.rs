@@ -310,5 +310,6 @@ fn probe_task(task_type: &str) -> NewTask {
             url: None,
         },
         idempotency_key: None,
+        requires: Default::default(),
     }
 }

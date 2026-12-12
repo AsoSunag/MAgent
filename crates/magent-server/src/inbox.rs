@@ -4,8 +4,8 @@
 //! checks a command would meet ([`check_scope`] then [`authorize_as`]), so
 //! the inbox never offers what the board would refuse.
 
-use magent_core::{ClaimTarget, Command, Task, TaskState, Worker};
-use magent_policy::{authorize_as, check_scope};
+use magent_core::{ClaimTarget, Command, Task, TaskState, Worker, WorkerStatus};
+use magent_policy::{PolicySet, authorize, authorize_as, check_scope};
 use magent_store::StoreError;
 use serde::Serialize;
 
@@ -16,15 +16,67 @@ use crate::app::{App, Principal};
 pub struct Inbox {
     /// The worker the token acts through, if any.
     pub worker: Option<Worker>,
-    /// Queued tasks the worker may claim: the type is in its capabilities
-    /// and the type's policy lets it claim.
+    /// Queued tasks the worker may claim: the type is in its capabilities,
+    /// the type's policy lets it claim, and its labels meet the task's
+    /// requirements.
     pub claim: Vec<Task>,
     /// Results awaiting approval that the principal may approve or reject:
     /// a person the type's approve rule allows, never the submitter.
     pub review: Vec<Task>,
 }
 
+/// A task as `GET /tasks` and `GET /tasks/{id}` show it (week 7): the task,
+/// and whether it is `unmatched`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaskView {
+    #[serde(flatten)]
+    pub task: Task,
+    /// A blocked or queued task with requirements that no active worker
+    /// may claim: none is allowed by the type's policy, lists the type and
+    /// has labels that meet them. It would wait silently, so the view says
+    /// so. Absent when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unmatched: bool,
+}
+
+/// Whether `task` waits for a worker that does not exist: see
+/// [`TaskView::unmatched`]. `workers` is every registered worker.
+pub fn unmatched(task: &Task, policies: &PolicySet, workers: &[Worker]) -> bool {
+    if task.requires.is_empty() || !matches!(task.state, TaskState::Blocked | TaskState::Queued) {
+        return false;
+    }
+    let Some(policy) = policies.get(&task.task_type) else {
+        return false;
+    };
+    let claim = Command::Claim {
+        target: ClaimTarget::Task { id: task.id },
+    };
+    !workers.iter().any(|worker| {
+        worker.status == WorkerStatus::Active
+            && task.requires.matches(&worker.labels)
+            && authorize(&claim, &worker.actor(), Some(task), policy, Some(worker)).is_allowed()
+    })
+}
+
 impl App {
+    /// Tasks as the API shows them, with `unmatched` worked out against the
+    /// registry as it is now.
+    pub async fn task_views(&self, tasks: Vec<Task>) -> Result<Vec<TaskView>, StoreError> {
+        let policies = self.policies();
+        let workers = if tasks.iter().any(|t| !t.requires.is_empty()) {
+            self.store().workers().await?
+        } else {
+            Vec::new()
+        };
+        Ok(tasks
+            .into_iter()
+            .map(|task| TaskView {
+                unmatched: unmatched(&task, &policies, &workers),
+                task,
+            })
+            .collect())
+    }
+
     /// The inbox of the holder of `principal`'s token.
     pub async fn inbox(&self, principal: &Principal) -> Result<Inbox, StoreError> {
         let worker = match principal.actor.worker() {
@@ -47,6 +99,10 @@ impl App {
                 )
                 .is_allowed()
         };
+        let labels = worker
+            .as_ref()
+            .map(|w| w.labels.clone())
+            .unwrap_or_default();
         let mut claim = Vec::new();
         let mut review = Vec::new();
         for task in self.store().tasks().await? {
@@ -60,7 +116,10 @@ impl App {
                 TaskState::AwaitingApproval => (Command::Approve { id: task.id }, &mut review),
                 _ => continue,
             };
-            if allowed(command, &task) {
+            // Week 7: a queued task is claimable only if the worker's labels
+            // meet its requirements, as the claim itself would check.
+            let labels_met = task.state != TaskState::Queued || task.requires.matches(&labels);
+            if labels_met && allowed(command, &task) {
                 list.push(task);
             }
         }

@@ -45,6 +45,7 @@ fn agent() -> Actor {
 
 fn keyed(key: &str, title: &str) -> Command {
     Command::Create(NewTask {
+        requires: Default::default(),
         task_type: TYPE.to_owned(),
         title: title.to_owned(),
         inputs: json!({"range": "v1.2..v1.3"}),

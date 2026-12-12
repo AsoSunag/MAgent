@@ -41,6 +41,7 @@ async fn current_board(db: &Path) {
     let actor = Actor::human("gautier");
     let id = TaskId(Ulid::from_parts(1_796_806_800_000, 1));
     let new = NewTask {
+        requires: Default::default(),
         task_type: "release-notes.draft".into(),
         title: "Notes".into(),
         inputs: json!({}),
@@ -51,6 +52,7 @@ async fn current_board(db: &Path) {
         idempotency_key: None,
     };
     let policy = TypePolicy {
+        requires: magent_core::Selector::EMPTY,
         lease_seconds: 300,
         autonomy: magent_core::Autonomy::L2,
     };

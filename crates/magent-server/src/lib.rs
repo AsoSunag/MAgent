@@ -28,7 +28,7 @@ pub use app::{
 };
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use http::{ApiError, refusal_status, router};
-pub use inbox::Inbox;
+pub use inbox::{Inbox, TaskView, unmatched};
 pub use join::{
     Invite, InviteRefusal, JOIN_CODE_MINUTES, JOIN_CODE_PREFIX, JoinRefusal, Joined,
     pem_fingerprint,

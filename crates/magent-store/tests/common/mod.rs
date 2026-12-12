@@ -17,6 +17,7 @@ use ulid::Ulid;
 pub const T0: OffsetDateTime = datetime!(2026-12-08 09:00 UTC);
 pub const TASK_TYPE: &str = "release-notes.draft";
 pub const POLICY: TypePolicy = TypePolicy {
+    requires: magent_core::Selector::EMPTY,
     lease_seconds: 300,
     autonomy: Autonomy::L2,
 };
@@ -34,6 +35,7 @@ pub fn agent(worker: &str) -> Actor {
 
 pub fn new_task(title: &str) -> NewTask {
     NewTask {
+        requires: Default::default(),
         task_type: TASK_TYPE.into(),
         title: title.into(),
         inputs: json!({ "range": "v1.2..v1.3", "notes": { "b": 2, "a": [1, 2] } }),
@@ -126,7 +128,12 @@ impl Harness {
             (_, Command::Create(_)) | (None, _) => None,
             (Some(id), _) => self.store.task(id).await?,
         };
-        let mut ctx = Ctx::new(actor.clone(), self.now, LeaseId(self.mint()), self.policy);
+        let mut ctx = Ctx::new(
+            actor.clone(),
+            self.now,
+            LeaseId(self.mint()),
+            self.policy.clone(),
+        );
         if let Some(task) = &current {
             ctx.lease = self.store.task_lease(task.id).await?;
         }

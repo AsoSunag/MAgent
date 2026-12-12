@@ -8,7 +8,7 @@ import { percent, resultText } from "../src/format";
 import { href, parseRoute } from "../src/router";
 import { changes, schemaFromFields, validTypeName } from "../src/views/ladder";
 import { progress, runTrees } from "../src/views/runs";
-import { isPerson, submissions, traceHref } from "../src/views/task";
+import { isPerson, submissions, traceHref, unmatchedNote } from "../src/views/task";
 import { holders, joinCommand, labelPairs, lastSeen, location, workerState } from "../src/views/workers";
 
 function task(id: string, parent: string | null, state: Task["state"] = "queued"): Task {
@@ -91,6 +91,15 @@ describe("task review helpers", () => {
     expect(resultText({ markdown: "# Notes\n- one" })).toBe("# Notes\n- one");
     expect(resultText({ decision: "ship", note: "ok" })).toBe("decision:\nship\n\nnote:\nok");
     expect(resultText({ n: 1 })).toBe('{\n  "n": 1\n}');
+  });
+});
+
+describe("task requirements", () => {
+  it("says why an unmatched task waits, and nothing otherwise", () => {
+    expect(unmatchedNote({ requires: ["gpu=true"], unmatched: true })).toContain("No active worker");
+    expect(unmatchedNote({ requires: ["gpu=true"] })).toBeNull();
+    expect(unmatchedNote({ requires: [], unmatched: true })).toBeNull();
+    expect(unmatchedNote({})).toBeNull();
   });
 });
 

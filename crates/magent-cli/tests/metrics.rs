@@ -52,6 +52,7 @@ impl Log {
             None => None,
         };
         let policy = TypePolicy {
+            requires: magent_core::Selector::EMPTY,
             lease_seconds: 300,
             autonomy,
         };
@@ -81,6 +82,7 @@ impl Log {
 
     async fn create(&mut self, task_type: &str, autonomy: Autonomy) -> TaskId {
         let new = NewTask {
+            requires: Default::default(),
             task_type: task_type.into(),
             title: format!("a {task_type}"),
             inputs: json!({}),
@@ -413,6 +415,7 @@ impl Life {
     ) {
         log.now += Duration::seconds(1);
         let policy = TypePolicy {
+            requires: magent_core::Selector::EMPTY,
             lease_seconds: 300,
             autonomy,
         };
@@ -506,6 +509,7 @@ async fn a_100k_event_log_streams() {
         let version = format!("v{}", n % 7);
         let worker = agent("worker", &version);
         let new = NewTask {
+            requires: Default::default(),
             task_type: task_type.into(),
             title: format!("task {n}"),
             inputs: json!({}),

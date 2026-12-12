@@ -296,6 +296,7 @@ async fn task_create(client: &Client, args: CreateArgs) -> anyhow::Result<()> {
         "priority": args.priority,
         "source": { "system": args.source },
         "idempotency_key": args.idempotency_key,
+        "requires": args.requires,
     });
     let reply = client
         .fetch(Method::POST, "/tasks", &[], Some(body))
@@ -351,14 +352,18 @@ async fn task_update(client: &Client, args: UpdateArgs) -> anyhow::Result<()> {
 pub async fn claim(args: ClaimArgs) -> anyhow::Result<ExitCode> {
     let client = Client::new(&args.remote)?;
     let version = args.version.worker_version.clone();
-    let answer = match (&args.id, &args.task_type) {
+    let answer = match (&args.id, args.task_type.as_slice()) {
         (Some(id), _) => {
             let path = format!("{}/claim", task_path(id));
             let body = version_body(version.as_deref());
             client.send(Method::POST, &path, &[], body).await?
         }
-        (None, Some(task_type)) => {
-            let mut body = json!({ "task_type": task_type });
+        (None, []) => unreachable!("clap requires a task id or --type"),
+        (None, types) => {
+            let mut body = match types {
+                [task_type] => json!({ "task_type": task_type }),
+                _ => json!({ "task_types": types }),
+            };
             if let Some(version) = &version {
                 body["version"] = json!(version);
             }
@@ -366,7 +371,6 @@ pub async fn claim(args: ClaimArgs) -> anyhow::Result<ExitCode> {
                 .send(Method::POST, "/tasks/claim", &[], Some(body))
                 .await?
         }
-        (None, None) => unreachable!("clap requires a task id or --type"),
     };
     let Some(reply) = answer else {
         // 204: nothing of that type is queued. Not an error: a worker polls.

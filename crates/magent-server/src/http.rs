@@ -128,7 +128,7 @@ use time::OffsetDateTime;
 use ulid::Ulid;
 
 use crate::app::{App, DepResult, HandleError, Outcome, Principal, Refusal};
-use crate::inbox::Inbox;
+use crate::inbox::{Inbox, TaskView};
 use crate::join::{InviteRefusal, JOIN_CODE_PREFIX, JoinRefusal};
 use crate::limits::{client_address, counts_failures, from_trusted_proxy};
 use crate::presence::Seen;
@@ -429,10 +429,15 @@ struct RejectBody {
     feedback: String,
 }
 
+/// `{"task_type": T}` for the next task of one type, or (week 7)
+/// `{"task_types": [T, U]}` for the next of any of them.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClaimNextBody {
-    task_type: String,
+    #[serde(default)]
+    task_type: Option<String>,
+    #[serde(default)]
+    task_types: Option<Vec<String>>,
     #[serde(default)]
     version: Option<String>,
 }
@@ -799,7 +804,9 @@ pub fn refusal_status(refusal: &Refusal) -> StatusCode {
             Rejection::InvalidInput { .. } | Rejection::InvalidPlan { .. } => {
                 StatusCode::BAD_REQUEST
             }
-            Rejection::ActorNotAllowed { .. } | Rejection::NotLeaseHolder => StatusCode::FORBIDDEN,
+            Rejection::ActorNotAllowed { .. }
+            | Rejection::NotLeaseHolder
+            | Rejection::Requirements { .. } => StatusCode::FORBIDDEN,
             // Change C: the task was cancelled under the worker.
             Rejection::LeaseCancelled { .. } => StatusCode::GONE,
             Rejection::AlreadyExists
@@ -1044,7 +1051,7 @@ async fn list_tasks(
     State(state): State<ApiState>,
     Caller(_): Caller,
     query: Result<Query<ListQuery>, QueryRejection>,
-) -> Result<Json<Vec<Task>>, ApiError> {
+) -> Result<Json<Vec<TaskView>>, ApiError> {
     let Query(query) = query
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_query", e.body_text()))?;
     let mut tasks = state.app.store().tasks().await?;
@@ -1055,7 +1062,7 @@ async fn list_tasks(
                 .as_deref()
                 .is_none_or(|t| task.task_type == t)
     });
-    Ok(Json(tasks))
+    Ok(Json(state.app.task_views(tasks).await?))
 }
 
 /// What the token's holder may do next: queued tasks it may claim and
@@ -1071,10 +1078,13 @@ async fn show_task(
     State(state): State<ApiState>,
     Caller(_): Caller,
     Path(id): Path<String>,
-) -> Result<Json<Task>, ApiError> {
+) -> Result<Json<TaskView>, ApiError> {
     let id = task_id(&id)?;
     match state.app.store().task(id).await? {
-        Some(task) => Ok(Json(task)),
+        Some(task) => {
+            let mut views = state.app.task_views(vec![task]).await?;
+            Ok(Json(views.remove(0)))
+        }
         None => Err(ApiError::not_found(id)),
     }
 }
@@ -1117,11 +1127,24 @@ async fn claim_next(
     Caller(principal): Caller,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let ClaimNextBody { task_type, version } = parse(&body)?;
-    let principal = with_version(&state, principal, version).await?;
-    let command = Command::Claim {
-        target: ClaimTarget::Next { task_type },
+    let ClaimNextBody {
+        task_type,
+        task_types,
+        version,
+    } = parse(&body)?;
+    let target = match (task_type, task_types) {
+        (Some(task_type), None) => ClaimTarget::Next { task_type },
+        (None, Some(task_types)) if !task_types.is_empty() => ClaimTarget::Any { task_types },
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "name the task type in task_type, or a non-empty list in task_types, not both",
+            ));
+        }
     };
+    let principal = with_version(&state, principal, version).await?;
+    let command = Command::Claim { target };
     run(&state, principal, command, StatusCode::CREATED).await
 }
 

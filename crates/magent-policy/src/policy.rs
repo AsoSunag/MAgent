@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use magent_core::{ActorKind, Autonomy, NewTaskType, SpawnLimits, TypePolicy, WorkerId};
+use magent_core::{ActorKind, Autonomy, NewTaskType, Selector, SpawnLimits, TypePolicy, WorkerId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -167,6 +167,11 @@ pub struct ClaimRule {
     /// capabilities list the type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<Vec<WorkerId>>,
+    /// What every task of the type requires of the claiming worker's labels
+    /// (week 7, design decision 18), such as `[net=internal]`. A task's
+    /// creator, or a plan, may add to it, never take away.
+    #[serde(default, skip_serializing_if = "Selector::is_empty")]
+    pub requires: Selector,
 }
 
 /// Who may approve or reject a result that awaits approval (week 2, the
@@ -428,6 +433,10 @@ impl Policy {
                 kind.as_str()
             ));
         }
+        file.claim
+            .requires
+            .check_len()
+            .map_err(|reason| format!("claim.{reason}"))?;
         if file.claim.workers.as_ref().is_some_and(Vec::is_empty) {
             return Err(
                 "claim.workers: must name at least one worker, or be left out to allow any capable worker"
@@ -617,6 +626,7 @@ impl Policy {
         TypePolicy {
             lease_seconds: self.lease_seconds,
             autonomy: self.autonomy,
+            requires: self.claim.requires.clone(),
         }
     }
 }
