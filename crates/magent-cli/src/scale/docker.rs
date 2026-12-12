@@ -517,10 +517,21 @@ struct StartBlock {
     pass_env: Vec<String>,
 }
 
+/// The variables the provider sets itself: Docker keeps the last of two
+/// with one name, so a pool's own would win over them.
+const PROVIDED: [&str; 5] = [
+    "BOARD_URL",
+    "BOARD_INSECURE",
+    "MAGENT_POOL",
+    "MAGENT_SLOT",
+    "MAGENT_WORKER",
+];
+
 /// A variable the pool may not set or pass: the instance's token, and the
-/// code it is traded for, come from the join only.
+/// code it is traded for, come from the join only, and the board it joins,
+/// and whether that board's certificate is checked, from the scaler.
 fn reserved(key: &str) -> bool {
-    SCRUBBED.contains(&key) || key == JOIN_CODE_VAR
+    SCRUBBED.contains(&key) || key == JOIN_CODE_VAR || PROVIDED.contains(&key)
 }
 
 fn strings(key: &str, value: &Value) -> anyhow::Result<Vec<String>> {
@@ -574,7 +585,8 @@ impl StartBlock {
             for (key, value) in vars {
                 if reserved(key) {
                     bail!(
-                        "start.env.{key}: the instance's token comes from its join, not the pool"
+                        "start.env.{key}: the provider sets it (the instance's board, slot and \
+                         join), not the pool"
                     );
                 }
                 let value = match value {
@@ -589,7 +601,8 @@ impl StartBlock {
             for key in strings("pass_env", v)? {
                 if reserved(&key) {
                     bail!(
-                        "start.pass_env: {key}: the instance's token comes from its join, not the scaler"
+                        "start.pass_env: {key}: the provider sets it (the instance's board, slot \
+                         and join), not the scaler's environment"
                     );
                 }
                 block.pass_env.push(key);
@@ -1082,7 +1095,16 @@ mod tests {
             let err = of(b).unwrap_err().to_string();
             assert!(err.contains(&format!("start.{key}")), "{err}");
         }
-        for key in ["BOARD_TOKEN", "BOARD_TOKEN_FILE", "BOARD_JOIN_CODE"] {
+        for key in [
+            "BOARD_TOKEN",
+            "BOARD_TOKEN_FILE",
+            "BOARD_JOIN_CODE",
+            "BOARD_URL",
+            "BOARD_INSECURE",
+            "MAGENT_POOL",
+            "MAGENT_SLOT",
+            "MAGENT_WORKER",
+        ] {
             let mut b = block();
             b["env"] = json!({ key: "x" });
             assert!(of(b).unwrap_err().to_string().contains(key));
