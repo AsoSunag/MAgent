@@ -6,7 +6,12 @@
 #   docker compose run --rm demo      # one release-notes run; you approve each review
 #   docker compose --profile mcp up -d  # also the MCP server, for Claude Code
 #                                       # at http://127.0.0.1:7800/mcp, and the
-#                                       # plan and classifier workers it needs
+#                                       # scaler, which keeps one plan and one
+#                                       # classifier worker running for it
+#   docker compose --profile scale up -d  # the scaler alone: pools of workers
+#                                       # started in containers as the queue
+#                                       # needs them, through a socket proxy
+#                                       # (docs/scaling.md)
 #   docker compose --profile remote up -d  # also Caddy, for workers on other
 #                                       # machines over HTTPS: see
 #                                       # docs/remote-workers.md
@@ -14,6 +19,8 @@
 #                                       # in it at http://127.0.0.1:16686:
 #                                       # see docs/tracing.md
 #   docker compose down -v            # stop, and delete the board's data
+#                                     # (name every profile you started, so
+#                                     # the scaler stops its instances first)
 #
 # The images are pulled from GHCR (published by a version tag); without
 # them, Compose builds them from the Dockerfile. docs/quickstart.md has the
@@ -72,6 +79,8 @@ services:
     networks:
       - default
       - edge
+      # Where the scaler's instances reach it.
+      - workers
     healthcheck:
       test: ["CMD", "board", "health"]
       interval: 2s
@@ -149,14 +158,22 @@ services:
     init: true
     restart: unless-stopped
 
-  # The two workers the MCP server's create_plan needs, always on beside it:
-  # `plan-agent` turns a confirmed plan into its plan.step tasks, and
-  # `task-classifier` suggests a type for each step (classify-task). Only
-  # `--profile mcp` starts them, with the MCP server. They run on the demo
-  # image, with fake models unless .env holds an ANTHROPIC_API_KEY, and
-  # register themselves with the admin token from the board's volume
-  # (docker/agents-entrypoint.sh).
-  agents:
+  # The scaler (week 7, day 5, design decision 19): `board scale` with the
+  # docker provider, one container per slot of the pools in docker/pools/.
+  # `--profile scale` starts it, and so does `--profile mcp`: its pools are
+  # the two workers the MCP server's create_plan needs, `planners` (works
+  # `plan`: a confirmed plan becomes its plan.step tasks) and `classifiers`
+  # (works `classify-task`: a type for each step, with Claude), each with
+  # min: 1, so one of each always runs, as the static `agents` service did
+  # before. More run while their queue is long, up to each pool's max.
+  #
+  # It registers the `scaler` worker with the admin token from the board's
+  # volume (docker/scaler-entrypoint.sh) and reaches Docker only through
+  # socket-proxy, never the raw socket. Each instance runs the demo image
+  # on the `workers` network, trades its join code for its own token, and
+  # gets ANTHROPIC_API_KEY from .env if the pool passes it (classifiers
+  # does). `docker compose stop` or `down` stops the instances first.
+  scaler:
     image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.2.1}
     pull_policy: missing
     build:
@@ -165,22 +182,70 @@ services:
     depends_on:
       board:
         condition: service_healthy
-    profiles: [mcp]
-    # The script is mounted from this clone, so the 1.2.1 image, which
-    # predates it, runs it too.
-    entrypoint: ["/magent/scripts/agents-entrypoint.sh"]
-    # The API key, as for the demo, from .env only, never from your shell.
+      socket-proxy:
+        condition: service_healthy
+    profiles: [scale, mcp]
+    entrypoint: ["/magent/scripts/scaler-entrypoint.sh"]
+    # The API key, as for the demo, from .env only, never from your shell;
+    # the scaler itself never uses it, it only passes it to the pools that
+    # name it in start.pass_env.
     env_file:
       - path: .env
         required: false
     environment:
       BOARD_URL: http://board:7700
       BOARD_INSECURE: "1"
-      MAGENT_OTEL_COLLECTOR: jaeger
+      DOCKER_HOST: tcp://socket-proxy:2375
+      # The instances' image: the demo image of this release, which the
+      # scaler runs on too, so it is on this machine already (the provider
+      # never pulls).
+      MAGENT_DOCKER_IMAGE: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.2.1}
+      MAGENT_DOCKER_NETWORK: magent-workers
+      MAGENT_DOCKER_SCOPE: magent
     volumes:
       - board-data:/var/lib/magent:ro
-      - ./docker/agents-entrypoint.sh:/magent/scripts/agents-entrypoint.sh:ro
+    networks:
+      - default
+      - docker-api
     init: true
+    # Time to stop every instance (10 s grace each, in turn) and disable
+    # its slot before Docker kills the scaler.
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  # Docker's API for the scaler, and only the four calls the docker
+  # provider makes: list containers, create one, start it and stop it. No
+  # pulls, exec, deletes, volumes or networks, and no bind mounts in a
+  # create. It is on the internal `docker-api` network with the scaler
+  # alone and answers only it: an instance, which runs model-driven code,
+  # cannot reach it. The socket is mounted here and nowhere else.
+  socket-proxy:
+    image: wollomatic/socket-proxy:1.13.1
+    profiles: [scale, mcp]
+    # Root in the container, to open the socket (root-owned on Docker
+    # Desktop, group docker on Linux), with every capability dropped.
+    user: "0:0"
+    command:
+      - -listenip=0.0.0.0
+      - -allowfrom=scaler
+      - -allowGET=/(v[0-9.]+/)?containers/json
+      - -allowPOST=/(v[0-9.]+/)?containers/(create|[a-zA-Z0-9_.-]+/(start|stop))
+      # Only from a folder that does not exist: no bind mounts at all.
+      - -allowbindmountfrom=/var/empty/magent-no-binds
+      - -allowhealthcheck
+      - -shutdowngracetime=5
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks:
+      - docker-api
+    healthcheck:
+      test: ["CMD", "./healthcheck"]
+      interval: 2s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
   # HTTPS for workers on other machines (week 6, design decision 17). Only
@@ -236,6 +301,10 @@ services:
     ports:
       - "127.0.0.1:16686:16686"
       - "127.0.0.1:4318:4318"
+    # The scaler's instances send their spans here too.
+    networks:
+      - default
+      - workers
     restart: unless-stopped
 
 networks:
@@ -245,6 +314,14 @@ networks:
     ipam:
       config:
         - subnet: 172.31.77.0/24
+  # The board and the instances the scaler starts (and Jaeger). Named, not
+  # prefixed with the project, because the docker provider names it to
+  # Docker for each container it creates (MAGENT_DOCKER_NETWORK).
+  workers:
+    name: magent-workers
+  # The scaler and the socket proxy only, with no way out of this machine.
+  docker-api:
+    internal: true
 
 volumes:
   board-data:

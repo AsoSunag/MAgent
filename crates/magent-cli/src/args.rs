@@ -140,7 +140,7 @@ pub struct UpArgs {
 
 #[derive(Debug, Args)]
 pub struct ProviderArgs {
-    /// The built-in provider: process or fake.
+    /// The built-in provider: process, docker or fake.
     pub name: String,
 }
 

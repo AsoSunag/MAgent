@@ -5,7 +5,8 @@
 #          runs `board serve`
 #   demo   both TypeScript packages built, git, and the `board` binary;
 #          runs scripts/demo.sh against the board service, or, as Compose's
-#          `agents` service, the plan and classifier workers
+#          `scaler` service, `board scale` with the docker provider, which
+#          starts the plan and classifier workers on this same image
 #   mcp    the MCP server (week 5), serving Streamable HTTP on port 7800
 #
 # A version tag publishes them to GHCR (.github/workflows/images.yml), so a
@@ -51,6 +52,10 @@ LABEL org.opencontainers.image.source="https://github.com/AsoSunag/MAgent" \
 RUN useradd --uid 1000 --user-group --home-dir /var/lib/magent --create-home --shell /usr/sbin/nologin magent
 COPY --from=rust-build /usr/local/bin/board /usr/local/bin/board
 COPY policies /etc/magent/policies
+# Compose's pools (week 7, day 5): the plan and classifier workers, started
+# by the scaler with the docker provider. They seed a board that lacks them;
+# a pool only runs while a scaler that may scale it runs.
+COPY docker/pools /etc/magent/pools
 COPY --chmod=755 docker/board-entrypoint.sh /usr/local/bin/board-entrypoint.sh
 USER magent
 WORKDIR /var/lib/magent
@@ -62,7 +67,8 @@ HEALTHCHECK --interval=2s --timeout=5s --start-period=30s --retries=3 \
 # Jaeger under `--profile otel` (docker/board-entrypoint.sh).
 ENTRYPOINT ["/usr/local/bin/board-entrypoint.sh"]
 CMD ["serve", "--addr", "0.0.0.0:7700", "--db", "/var/lib/magent/board.sqlite", \
-     "--policies", "/etc/magent/policies", "--admin-token-file", "/var/lib/magent/admin.token"]
+     "--policies", "/etc/magent/policies", "--pools", "/etc/magent/pools", \
+     "--admin-token-file", "/var/lib/magent/admin.token"]
 
 # ---- the TypeScript packages, built --------------------------------------
 FROM node:${NODE_VERSION}-bookworm-slim AS node-build
@@ -92,7 +98,8 @@ WORKDIR /magent
 COPY --from=node-build /magent/workers workers
 COPY --from=node-build /magent/connectors connectors
 COPY --from=rust-build /usr/local/bin/board target/release/board
-COPY --chmod=755 scripts/demo.sh docker/demo-entrypoint.sh docker/agents-entrypoint.sh scripts/
+COPY --chmod=755 scripts/demo.sh docker/demo-entrypoint.sh \
+    docker/scaler-entrypoint.sh docker/instance-entrypoint.sh scripts/
 # demo.sh keeps the workers' tokens and logs in .magent/, a volume in Compose.
 # /repo, the drafter's working directory, holds only a .git file that points
 # git at the clone's .git, which Compose mounts at /clone/.git. The git

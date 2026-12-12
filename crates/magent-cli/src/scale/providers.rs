@@ -1,5 +1,6 @@
 //! The providers built into the `board` binary (week 7, design decision
-//! 19), run as `board provider process` and `board provider fake`. Each
+//! 19), run as `board provider process`, `board provider docker` (in
+//! [`super::docker`]) and `board provider fake`. Each
 //! reads one request on stdin and writes one answer on stdout, the same
 //! protocol an external provider speaks ([`super::protocol`]).
 //!
@@ -43,6 +44,7 @@ pub async fn run(name: &str) -> anyhow::Result<ExitCode> {
         Ok(request) => match name {
             "process" => process(request).await,
             "fake" => fake(request).await,
+            "docker" => super::docker::docker(request).await,
             other => Err(anyhow::anyhow!("no built-in provider named {other}")),
         },
         Err(err) => Err(anyhow::anyhow!(
@@ -63,13 +65,13 @@ pub async fn run(name: &str) -> anyhow::Result<ExitCode> {
 
 /// An instance's id, by its pool and slot: a start of a slot whose
 /// instance runs answers with the same one.
-fn instance_id(pool: &str, slot: u32) -> String {
+pub(crate) fn instance_id(pool: &str, slot: u32) -> String {
     format!("{pool}-{slot}")
 }
 
 /// The board URL's settings an instance and a join need: `insecure` and
 /// `ca_cert` from the provider's block, else from the environment.
-fn board_settings(config: &Map<String, Value>) -> (bool, Option<PathBuf>) {
+pub(crate) fn board_settings(config: &Map<String, Value>) -> (bool, Option<PathBuf>) {
     let insecure = config
         .get("insecure")
         .and_then(Value::as_bool)
@@ -240,7 +242,7 @@ pub(crate) fn fits(free: &Capacity, one: &Resources) -> u32 {
 }
 
 /// Take what the running instances use from the capacity.
-fn free_of(capacity: &Capacity, used: &[Resources]) -> Capacity {
+pub(crate) fn free_of(capacity: &Capacity, used: &[Resources]) -> Capacity {
     let mut free = capacity.clone();
     let count = u32::try_from(used.len()).unwrap_or(u32::MAX);
     free.instances = free.instances.map(|n| n.saturating_sub(count));
@@ -309,6 +311,9 @@ fn start_block(start: &Map<String, Value>) -> anyhow::Result<StartBlock> {
             bail!("start.env: a mapping of variable to value");
         };
         for (key, value) in vars {
+            if SCRUBBED.contains(&key.as_str()) {
+                bail!("start.env.{key}: the instance's token comes from its join, not the pool");
+            }
             let value = match value {
                 Value::String(s) => s.clone(),
                 Value::Number(_) | Value::Bool(_) => value.to_string(),
@@ -323,7 +328,7 @@ fn start_block(start: &Map<String, Value>) -> anyhow::Result<StartBlock> {
 
 /// The variables an instance must not inherit from the scaler: its token is
 /// the scaler's, never the instance's.
-const SCRUBBED: [&str; 2] = ["BOARD_TOKEN", "BOARD_TOKEN_FILE"];
+pub(crate) const SCRUBBED: [&str; 2] = ["BOARD_TOKEN", "BOARD_TOKEN_FILE"];
 
 async fn process_start(context: &Context, start: Start) -> anyhow::Result<Started> {
     let id = instance_id(&start.pool, start.slot);
@@ -381,9 +386,6 @@ async fn process_start(context: &Context, start: Start) -> anyhow::Result<Starte
             .env("NODE_EXTRA_CA_CERTS", ca);
     }
     for (key, value) in &env {
-        if SCRUBBED.contains(&key.as_str()) {
-            bail!("start.env.{key}: the instance's token comes from its join, not the pool");
-        }
         child.env(key, value);
     }
     if let Some(cwd) = &cwd {
@@ -686,6 +688,17 @@ mod tests {
         assert_eq!(free.cpus, Some(1.5));
         assert_eq!(free.named["unreal"], 0.0);
         assert_eq!(fits(&free, &one), 0);
+    }
+
+    #[test]
+    fn a_start_block_cannot_set_the_instance_token() {
+        for key in SCRUBBED {
+            let mut start = Map::new();
+            start.insert("command".into(), json!(["agent"]));
+            start.insert("env".into(), json!({ key: "secret" }));
+            let err = start_block(&start).err().expect("refused before the join");
+            assert!(err.to_string().contains(key), "{err}");
+        }
     }
 
     #[test]

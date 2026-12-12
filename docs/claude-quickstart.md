@@ -14,7 +14,7 @@ cd MAgent
 docker compose --profile mcp up -d --wait   # the board, the MCP server at http://127.0.0.1:7800/mcp, and the plan and classifier workers
 ```
 
-`up` pulls the v1.2.1 images from GHCR. The `agents` service runs the two workers that `create_plan` needs: `plan-agent` turns a plan you confirmed into its tasks, and `task-classifier` suggests a type for each step. Without an `ANTHROPIC_API_KEY` in `.env` the classifier uses keyword fakes and costs nothing; with one, each suggestion is a Haiku call billed to that key. To run your clone's own code instead, set `MAGENT_TAG` to a tag no release uses, such as `dev`, and add `--build` to the `up` line.
+`up` pulls the v1.2.1 images from GHCR. The scaler keeps the two workers that `create_plan` needs running, one container each: `planners-1` turns a plan you confirmed into its tasks, and `classifiers-1` suggests a type for each step. It starts them through a socket proxy that can only list, create, start and stop containers ([scaling.md](scaling.md)). The v1.2.1 images predate the scaler, so until v1.3.0 is published, set `MAGENT_TAG=dev` and add `--build` as below. Without an `ANTHROPIC_API_KEY` in `.env` the classifier uses keyword fakes and costs nothing; with one, each suggestion is a Haiku call billed to that key. To run your clone's own code instead, set `MAGENT_TAG` to a tag no release uses, such as `dev`, and add `--build` to the `up` line.
 
 ## 2. Register your copilot
 

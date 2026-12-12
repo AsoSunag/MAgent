@@ -240,6 +240,9 @@ jobs:
       # Week 6, design decision 14: under --profile otel the same run is
       # one trace in Jaeger.
       - run: scripts/otel-ci.sh
+      # Week 7, day 5: under --profile scale the scaler keeps one container
+      # per pool through the socket proxy, and stops them when it stops.
+      - run: scripts/scale-ci.sh
 
   # T6.2: the publish gate's scans over the full history, on both shells.
   # gitleaks is pinned and its archive checked against the release checksum.

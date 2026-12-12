@@ -1,5 +1,5 @@
 # Only what the images build from: Cargo files, crates/, policies/, the
-# TypeScript packages, the web UI and the demo scripts.
+# TypeScript packages, the web UI, the demo scripts and Compose's pools.
 *
 !Cargo.toml
 !Cargo.lock
@@ -11,7 +11,9 @@
 !web/
 !scripts/demo.sh
 !docker/demo-entrypoint.sh
-!docker/agents-entrypoint.sh
+!docker/scaler-entrypoint.sh
+!docker/instance-entrypoint.sh
+!docker/pools/
 !docker/board-entrypoint.sh
 **/node_modules
 **/dist
