@@ -1287,3 +1287,98 @@ fn task_tree_shows_a_run_and_its_children() {
     assert_eq!(tree[0]["id"], run.as_str());
     board.replay_check().success();
 }
+
+/// Week 7, design decision 18, through the binary: `--label` on register,
+/// `board worker labels` with a reason, the labels in `worker show` and
+/// `worker list`, and a worker that cannot label itself.
+#[test]
+fn worker_labels_are_set_by_the_admin_with_a_reason() {
+    let board = Board::start(None);
+    let admin = board.admin.clone().unwrap();
+    let out = board
+        .cli(
+            &admin,
+            &[
+                "worker", "register", "--kind", "agent", "--owner", "gautier", "--can", TYPE,
+                "--label", "gpu=true", "--label", "os=linux",
+            ],
+        )
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(stdout.contains("labels gpu=true,os=linux"), "{stdout}");
+    let token = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("token (shown once, keep it safe): "))
+        .expect("the token is printed")
+        .to_owned();
+
+    // A bad or repeated label is refused before anything is sent.
+    for args in [
+        &["worker", "labels", "gautier-agent", "gpu", "--reason", "x"][..],
+        &[
+            "worker",
+            "labels",
+            "gautier-agent",
+            "gpu=true",
+            "gpu=false",
+            "--reason",
+            "x",
+        ][..],
+    ] {
+        board.cli(&admin, args).assert().failure();
+    }
+    // A worker never sets its own labels.
+    let out = board
+        .cli(
+            &token,
+            &[
+                "worker",
+                "labels",
+                "gautier-agent",
+                "data=confidential",
+                "--reason",
+                "mine",
+            ],
+        )
+        .assert()
+        .failure();
+    assert!(
+        stderr(&out).contains("403 policy.scope"),
+        "{}",
+        stderr(&out)
+    );
+
+    let reply = board.json(
+        &admin,
+        &[
+            "worker",
+            "labels",
+            "gautier-agent",
+            "gpu=true",
+            "net=internal",
+            "--reason",
+            "moved to the internal network",
+        ],
+    );
+    assert_eq!(
+        reply["worker"]["labels"],
+        json!({"gpu": "true", "net": "internal"})
+    );
+    let out = board
+        .cli(&admin, &["worker", "show", "gautier-agent"])
+        .assert()
+        .success();
+    let shown = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(shown.contains("gpu=true,net=internal"), "{shown}");
+    assert!(
+        shown.contains("worker_labels_changed")
+            && shown.contains("labels gpu=true,net=internal: moved to the internal network"),
+        "{shown}"
+    );
+    let out = board.cli(&admin, &["worker", "list"]).assert().success();
+    let listed = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(listed.contains("LABELS"), "{listed}");
+    assert!(listed.contains("gpu=true,net=internal"), "{listed}");
+    board.replay_check().success();
+}

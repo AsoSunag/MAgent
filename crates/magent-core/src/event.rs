@@ -8,7 +8,7 @@ use crate::command::Command;
 use crate::ids::{LeaseId, TaskId, TokenId, TranscriptId, WorkerId};
 use crate::metrics::Counts;
 use crate::task::{Autonomy, NewTask, TaskPatch, TaskState};
-use crate::worker::NewWorker;
+use crate::worker::{Labels, NewWorker};
 
 /// Payload schema version written into every new event.
 pub const EVENT_SCHEMA_VERSION: u16 = 1;
@@ -187,6 +187,12 @@ pub enum EventKind {
     WorkerCapabilitiesChanged {
         capabilities: Vec<String>,
     },
+    /// The whole new set of labels, not a difference, and why (week 7,
+    /// design decision 18). The event's actor is who.
+    WorkerLabelsChanged {
+        labels: Labels,
+        reason: String,
+    },
     WorkerDisabled {
         reason: Option<String>,
     },
@@ -259,6 +265,7 @@ impl EventKind {
             EventKind::ResultRejected { .. } => "result_rejected",
             EventKind::WorkerRegistered { .. } => "worker_registered",
             EventKind::WorkerCapabilitiesChanged { .. } => "worker_capabilities_changed",
+            EventKind::WorkerLabelsChanged { .. } => "worker_labels_changed",
             EventKind::WorkerDisabled { .. } => "worker_disabled",
             EventKind::WorkerEnabled => "worker_enabled",
             EventKind::WorkerVersionChanged { .. } => "worker_version_changed",
@@ -290,6 +297,7 @@ impl EventKind {
             | EventKind::ResultRejected { .. } => Some(Stream::Task),
             EventKind::WorkerRegistered { .. }
             | EventKind::WorkerCapabilitiesChanged { .. }
+            | EventKind::WorkerLabelsChanged { .. }
             | EventKind::WorkerDisabled { .. }
             | EventKind::WorkerEnabled
             | EventKind::WorkerVersionChanged { .. }

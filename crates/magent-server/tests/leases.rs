@@ -148,6 +148,7 @@ async fn only_one_worker_holds_a_claim() {
 
     let workers: Vec<NewWorker> = (0..CLAIMERS)
         .map(|n| NewWorker {
+            labels: Default::default(),
             id: WorkerId(format!("agent-{n:02}")),
             kind: WorkerKind::Agent,
             owner: "gautier".to_owned(),

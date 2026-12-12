@@ -296,6 +296,7 @@ pub(crate) struct WorkerRow {
     pub version: String,
     pub status: String,
     pub revision: i64,
+    pub labels: String,
 }
 
 impl From<&Worker> for WorkerRow {
@@ -308,6 +309,7 @@ impl From<&Worker> for WorkerRow {
             version: worker.version.clone(),
             status: worker.status.as_str().to_owned(),
             revision: version_to_db(worker.revision),
+            labels: json(&worker.labels),
         }
     }
 }
@@ -328,6 +330,7 @@ impl TryFrom<WorkerRow> for Worker {
             .ok_or_else(|| StoreError::corrupt(T, format!("kind {:?}", row.kind)))?;
         Ok(Worker {
             capabilities: from_json(T, "capabilities", &row.capabilities)?,
+            labels: from_json(T, "labels", &row.labels)?,
             id: WorkerId(row.id),
             kind,
             owner: row.owner,

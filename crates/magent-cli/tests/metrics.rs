@@ -333,6 +333,7 @@ async fn the_ladder_route_serves_what_board_metrics_prints() {
         .handle_as(
             Principal::admin(),
             Command::RegisterWorker(NewWorker {
+                labels: Default::default(),
                 id: WorkerId::from("gautier"),
                 kind: WorkerKind::Human,
                 owner: "gautier".into(),

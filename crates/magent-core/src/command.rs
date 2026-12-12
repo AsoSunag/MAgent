@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::ids::{LeaseId, TaskId, TranscriptId, WorkerId};
 use crate::task::{Autonomy, NewTask, TaskPatch};
-use crate::worker::NewWorker;
+use crate::worker::{Labels, NewWorker};
 
 /// Something an actor asks the board to do. [`crate::decide`] answers it with
 /// events or a [`crate::Rejection`].
@@ -84,6 +84,14 @@ pub enum Command {
     ChangeCapabilities {
         worker: WorkerId,
         capabilities: Vec<String>,
+    },
+    /// Replace the worker's labels with these (week 7, design decision
+    /// 18). An empty map removes them all. `reason` says why, for the
+    /// worker's history: labels decide which tasks it may claim.
+    ChangeLabels {
+        worker: WorkerId,
+        labels: Labels,
+        reason: String,
     },
     /// Revoke the worker's token and release its claims.
     DisableWorker {
@@ -174,6 +182,7 @@ impl Command {
             Command::Reject { .. } => "task.reject",
             Command::RegisterWorker(_) => "worker.register",
             Command::ChangeCapabilities { .. } => "worker.capabilities",
+            Command::ChangeLabels { .. } => "worker.labels",
             Command::DisableWorker { .. } => "worker.disable",
             Command::EnableWorker { .. } => "worker.enable",
             Command::RotateToken { .. } => "worker.rotate_token",
@@ -205,6 +214,7 @@ impl Command {
             | Command::ExpireLease { .. } => None,
             Command::RegisterWorker(_)
             | Command::ChangeCapabilities { .. }
+            | Command::ChangeLabels { .. }
             | Command::DisableWorker { .. }
             | Command::EnableWorker { .. }
             | Command::RotateToken { .. } => None,
@@ -217,6 +227,7 @@ impl Command {
         match self {
             Command::RegisterWorker(new) => Some(&new.id),
             Command::ChangeCapabilities { worker, .. }
+            | Command::ChangeLabels { worker, .. }
             | Command::DisableWorker { worker, .. }
             | Command::EnableWorker { worker }
             | Command::RotateToken { worker } => Some(worker),

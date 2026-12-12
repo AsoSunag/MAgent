@@ -1,7 +1,7 @@
 //! Human-readable output. `--json` skips all of this and prints the API's
 //! answer as it came.
 
-use magent_core::{Actor, Event, EventKind, Task, Worker};
+use magent_core::{Actor, Event, EventKind, Labels, Task, Worker};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -331,15 +331,24 @@ pub fn event_line(event: &Event) -> String {
             "result{}: {feedback}",
             version_suffix(worker_version.as_deref())
         ),
-        EventKind::WorkerRegistered { worker } => format!(
-            "{} {} for {}, can {}",
-            worker.kind.as_str(),
-            worker.id,
-            worker.owner,
-            worker.capabilities.join(", ")
-        ),
+        EventKind::WorkerRegistered { worker } => {
+            let mut line = format!(
+                "{} {} for {}, can {}",
+                worker.kind.as_str(),
+                worker.id,
+                worker.owner,
+                worker.capabilities.join(", ")
+            );
+            if !worker.labels.is_empty() {
+                line.push_str(&format!(", labels {}", labels(&worker.labels)));
+            }
+            line
+        }
         EventKind::WorkerCapabilitiesChanged { capabilities } => {
             format!("can {}", capabilities.join(", "))
+        }
+        EventKind::WorkerLabelsChanged { labels: l, reason } => {
+            format!("labels {}: {reason}", labels(l))
         }
         EventKind::WorkerDisabled { reason } => opt(reason.clone()),
         EventKind::WorkerEnabled => String::new(),
@@ -382,9 +391,10 @@ pub fn event_line(event: &Event) -> String {
     )
 }
 
-/// One line per worker: id, status, kind, owner, version, capabilities.
+/// One line per worker: id, status, kind, owner, version, capabilities,
+/// and its labels when it has any.
 pub fn worker_line(worker: &Worker) -> String {
-    format!(
+    let mut line = format!(
         "{}  {}  {}  owner {}  at {}  can {}",
         worker.id,
         worker.status.as_str(),
@@ -392,7 +402,24 @@ pub fn worker_line(worker: &Worker) -> String {
         worker.owner,
         worker.version,
         capabilities(&worker.capabilities)
-    )
+    );
+    if !worker.labels.is_empty() {
+        line.push_str(&format!("  labels {}", labels(&worker.labels)));
+    }
+    line
+}
+
+/// `key=value` pairs in key order, comma-separated; `-` for none.
+pub fn labels(labels: &Labels) -> String {
+    if labels.is_empty() {
+        "-".to_owned()
+    } else {
+        labels
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 fn capabilities(capabilities: &[String]) -> String {
@@ -405,17 +432,18 @@ fn capabilities(capabilities: &[String]) -> String {
 
 pub fn worker_table(workers: &[Worker]) -> String {
     let mut out = format!(
-        "{:<24}  {:<8}  {:<9}  {:<12}  {:<10}  {}\n",
-        "ID", "STATUS", "KIND", "OWNER", "VERSION", "CAN"
+        "{:<24}  {:<8}  {:<9}  {:<12}  {:<10}  {:<24}  {}\n",
+        "ID", "STATUS", "KIND", "OWNER", "VERSION", "LABELS", "CAN"
     );
     for w in workers {
         out.push_str(&format!(
-            "{:<24}  {:<8}  {:<9}  {:<12}  {:<10}  {}\n",
+            "{:<24}  {:<8}  {:<9}  {:<12}  {:<10}  {:<24}  {}\n",
             w.id,
             w.status.as_str(),
             w.kind.as_str(),
             w.owner,
             w.version,
+            labels(&w.labels),
             capabilities(&w.capabilities)
         ));
     }
@@ -431,6 +459,7 @@ pub fn worker_details(view: &WorkerView) -> String {
         ("status", w.status.as_str().to_owned()),
         ("version", w.version.clone()),
         ("can", capabilities(&w.capabilities)),
+        ("labels", labels(&w.labels)),
         ("revision", w.revision.to_string()),
     ];
     let mut out: String = rows.iter().map(|(k, v)| format!("{k:<16} {v}\n")).collect();

@@ -1,0 +1,12 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: "Command::ChangeLabels\n{\n    worker: WorkerId::from(WORKER), labels: labels(&[(\"net\", \"internal\")]),\n    reason: \"drafts read internal repos\".into(),\n}"
+---
+{
+  "type": "change_labels",
+  "worker": "release-notes-agent",
+  "labels": {
+    "net": "internal"
+  },
+  "reason": "drafts read internal repos"
+}

@@ -13,7 +13,7 @@ use crate::command::{ClaimTarget, Command};
 use crate::event::{Event, EventKind, Stream};
 use crate::ids::{LeaseId, TaskId, TokenId, TranscriptId, WorkerId};
 use crate::task::{Autonomy, NewTask, Submission, Task, TaskPatch, TaskState};
-use crate::worker::{NewWorker, Worker, WorkerKind, WorkerStatus};
+use crate::worker::{NewWorker, Worker, WorkerKind, WorkerStatus, check_labels};
 
 /// The live lease on a task, read from the leases table by the handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,6 +404,7 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         }
         Command::RegisterWorker(_)
         | Command::ChangeCapabilities { .. }
+        | Command::ChangeLabels { .. }
         | Command::DisableWorker { .. }
         | Command::EnableWorker { .. }
         | Command::RotateToken { .. }
@@ -495,6 +496,19 @@ pub fn decide_worker(
                 capabilities: capabilities.clone(),
             }])
         }
+        Command::ChangeLabels { labels, reason, .. } => {
+            check_labels(labels).map_err(|reason| Rejection::InvalidInput { reason })?;
+            if reason.trim().is_empty() {
+                return Err(invalid("a label change needs a reason"));
+            }
+            if *labels == worker.labels {
+                return Err(invalid("the labels are unchanged"));
+            }
+            Ok(vec![EventKind::WorkerLabelsChanged {
+                labels: labels.clone(),
+                reason: reason.clone(),
+            }])
+        }
         Command::DisableWorker { reason, .. } => {
             require(WorkerStatus::Active)?;
             Ok(vec![EventKind::WorkerDisabled {
@@ -538,7 +552,8 @@ fn validate_new_worker(new: &NewWorker) -> Result<(), Rejection> {
     if new.version.trim().is_empty() {
         return Err(invalid("version is empty"));
     }
-    validate_capabilities(&new.capabilities)
+    validate_capabilities(&new.capabilities)?;
+    check_labels(&new.labels).map_err(|reason| Rejection::InvalidInput { reason })
 }
 
 fn validate_capabilities(capabilities: &[String]) -> Result<(), Rejection> {
@@ -748,6 +763,7 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
         }
         EventKind::WorkerRegistered { .. }
         | EventKind::WorkerCapabilitiesChanged { .. }
+        | EventKind::WorkerLabelsChanged { .. }
         | EventKind::WorkerDisabled { .. }
         | EventKind::WorkerEnabled
         | EventKind::WorkerVersionChanged { .. }
@@ -796,6 +812,7 @@ pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Work
                 kind: new.kind,
                 owner: new.owner.clone(),
                 capabilities: new.capabilities.clone(),
+                labels: new.labels.clone(),
                 version: new.version.clone(),
                 status: WorkerStatus::Active,
                 revision: 1,
@@ -829,6 +846,9 @@ pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Work
     match &event.kind {
         EventKind::WorkerCapabilitiesChanged { capabilities } => {
             worker.capabilities = capabilities.clone();
+        }
+        EventKind::WorkerLabelsChanged { labels, .. } => {
+            worker.labels = labels.clone();
         }
         EventKind::WorkerDisabled { .. } => {
             if worker.status == WorkerStatus::Disabled {

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::actor::Actor;
@@ -50,6 +52,73 @@ pub struct NewWorker {
     /// worker in the type's policy: checked both ways.
     pub capabilities: Vec<String>,
     pub version: String,
+    /// Facts about the worker that tasks can require (week 7, design
+    /// decision 18): `gpu=true`, `net=internal`. Set by an admin, never by
+    /// the worker. Absent from registrations before week 7.
+    #[serde(default, skip_serializing_if = "Labels::is_empty")]
+    pub labels: Labels,
+}
+
+/// A worker's labels: `key=value` pairs, one value per key, kept in key
+/// order so the same labels always serialize the same way.
+pub type Labels = BTreeMap<String, String>;
+
+/// The longest label key or value.
+pub const MAX_LABEL_LEN: usize = 63;
+
+/// The most labels one worker may carry.
+pub const MAX_LABELS: usize = 32;
+
+/// Check a set of labels: at most [`MAX_LABELS`], each key 1 to
+/// [`MAX_LABEL_LEN`] letters, digits, `.`, `_`, `-` or `/`, starting and
+/// ending with a letter or digit, and each value 1 to [`MAX_LABEL_LEN`]
+/// letters, digits, `.`, `_` or `-`. The answer names the first bad label.
+pub fn check_labels(labels: &Labels) -> Result<(), String> {
+    if labels.len() > MAX_LABELS {
+        return Err(format!("a worker has at most {MAX_LABELS} labels"));
+    }
+    for (key, value) in labels {
+        check_label_key(key)?;
+        if value.is_empty()
+            || value.len() > MAX_LABEL_LEN
+            || !value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(format!(
+                "label {key}: a value is 1 to {MAX_LABEL_LEN} letters, digits, dots, dashes or underscores"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_label_key(key: &str) -> Result<(), String> {
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    if key.len() > MAX_LABEL_LEN
+        || !edge(key.chars().next())
+        || !edge(key.chars().last())
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+    {
+        return Err(format!(
+            "label key {key:?}: 1 to {MAX_LABEL_LEN} letters, digits, dots, dashes, underscores \
+             or slashes, starting and ending with a letter or digit"
+        ));
+    }
+    Ok(())
+}
+
+/// Parse `key=value` into a label, as `--label` takes it. The pair is
+/// checked as [`check_labels`] checks it.
+pub fn parse_label(raw: &str) -> Result<(String, String), String> {
+    let (key, value) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("label {raw:?} is not key=value"))?;
+    let (key, value) = (key.trim().to_owned(), value.trim().to_owned());
+    check_labels(&Labels::from([(key.clone(), value.clone())]))?;
+    Ok((key, value))
 }
 
 /// The projection of one registered worker: the fold of its events.
@@ -59,6 +128,9 @@ pub struct Worker {
     pub kind: WorkerKind,
     pub owner: String,
     pub capabilities: Vec<String>,
+    /// Set by an admin (week 7); empty for a worker that has none.
+    #[serde(default)]
+    pub labels: Labels,
     /// The worker's own software version, as it last reported it.
     pub version: String,
     pub status: WorkerStatus,

@@ -963,6 +963,7 @@ pub(crate) async fn sync_lease(
         // append() folds with apply(), which refuses worker events.
         EventKind::WorkerRegistered { .. }
         | EventKind::WorkerCapabilitiesChanged { .. }
+        | EventKind::WorkerLabelsChanged { .. }
         | EventKind::WorkerDisabled { .. }
         | EventKind::WorkerEnabled
         | EventKind::WorkerVersionChanged { .. }

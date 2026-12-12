@@ -34,4 +34,7 @@ pub use spawn::{
     Child, MAX_STEP_LEN, PIPELINE_SOURCE, Plan, PlanStep, SpawnLimits, child_key, plan_children,
 };
 pub use task::{Autonomy, NewTask, Source, Submission, Task, TaskPatch, TaskState};
-pub use worker::{NewWorker, Worker, WorkerKind, WorkerStatus};
+pub use worker::{
+    Labels, MAX_LABEL_LEN, MAX_LABELS, NewWorker, Worker, WorkerKind, WorkerStatus, check_labels,
+    parse_label,
+};

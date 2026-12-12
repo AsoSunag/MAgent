@@ -344,6 +344,7 @@ pub async fn busy_board() -> Harness {
 
 pub fn new_worker(id: &str, kind: WorkerKind, capabilities: &[&str]) -> NewWorker {
     NewWorker {
+        labels: Default::default(),
         id: WorkerId::from(id),
         kind,
         owner: "gautier".into(),
@@ -400,11 +401,14 @@ impl Harness {
 /// Every worker event kind, written through the store: three workers, one
 /// that changed in every way a worker can, one disabled, one untouched.
 pub async fn busy_registry(h: &mut Harness) {
-    h.register(new_worker(
-        "release-notes-agent",
-        WorkerKind::Agent,
-        &["release-notes.draft"],
-    ))
+    h.register(NewWorker {
+        labels: [("net".to_owned(), "internal".to_owned())].into(),
+        ..new_worker(
+            "release-notes-agent",
+            WorkerKind::Agent,
+            &["release-notes.draft"],
+        )
+    })
     .await;
     h.rotate("release-notes-agent", &"a".repeat(64)).await;
     h.advance(10);
@@ -417,6 +421,14 @@ pub async fn busy_registry(h: &mut Harness) {
             },
             EventKind::WorkerCapabilitiesChanged {
                 capabilities: vec!["release-notes.draft".into(), "changelog.draft".into()],
+            },
+            EventKind::WorkerLabelsChanged {
+                labels: [
+                    ("net".to_owned(), "internal".to_owned()),
+                    ("model".to_owned(), "opus".to_owned()),
+                ]
+                .into(),
+                reason: "moved to the opus drafter".into(),
             },
         ],
         None,

@@ -6,8 +6,9 @@ mod common;
 
 use common::*;
 use magent_core::{
-    Actor, ClaimTarget, Command, EventKind, NewWorker, Rejection, TaskState, TokenId, Worker,
-    WorkerId, WorkerKind, WorkerStatus, decide, decide_worker,
+    Actor, ClaimTarget, Command, Event, EventKind, Labels, NewWorker, Rejection, TaskState,
+    TokenId, Worker, WorkerId, WorkerKind, WorkerStatus, apply_worker, decide, decide_worker,
+    parse_label,
 };
 use serde_json::json;
 
@@ -17,6 +18,7 @@ fn token() -> TokenId {
 
 fn new_worker(id: &str) -> NewWorker {
     NewWorker {
+        labels: Default::default(),
         id: WorkerId::from(id),
         kind: WorkerKind::Agent,
         owner: "gautier".to_owned(),
@@ -28,6 +30,7 @@ fn new_worker(id: &str) -> NewWorker {
 fn registered(status: WorkerStatus) -> Worker {
     let new = new_worker(WORKER);
     Worker {
+        labels: Default::default(),
         id: new.id,
         kind: new.kind,
         owner: new.owner,
@@ -84,6 +87,14 @@ fn register_refuses_a_taken_id_and_bad_records() {
         },
         NewWorker {
             capabilities: vec!["a".to_owned(), "a".to_owned()],
+            ..new_worker(WORKER)
+        },
+        NewWorker {
+            labels: labels(&[("gpu", "")]),
+            ..new_worker(WORKER)
+        },
+        NewWorker {
+            labels: labels(&[("has space", "true")]),
             ..new_worker(WORKER)
         },
     ];
@@ -162,6 +173,146 @@ fn capabilities_must_change_and_be_valid() {
     for same_or_bad in [&["release-notes.draft"][..], &["x", "x"], &[" "]] {
         let err = decide_worker(&change(same_or_bad), Some(&active), token()).unwrap_err();
         assert_eq!(err.rule(), "invalid_input", "{same_or_bad:?}");
+    }
+}
+
+fn labels(pairs: &[(&str, &str)]) -> Labels {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+/// Week 7, design decision 18: labels are replaced whole, with a reason,
+/// and only by a change that changes them.
+#[test]
+fn labels_must_change_be_valid_and_say_why() {
+    let active = registered(WorkerStatus::Active);
+    let change = |pairs: &[(&str, &str)], reason: &str| Command::ChangeLabels {
+        worker: WorkerId::from(WORKER),
+        labels: labels(pairs),
+        reason: reason.to_owned(),
+    };
+    assert_eq!(
+        decide_worker(
+            &change(&[("gpu", "true"), ("net", "internal")], "new GPU box"),
+            Some(&active),
+            token()
+        )
+        .unwrap(),
+        vec![EventKind::WorkerLabelsChanged {
+            labels: labels(&[("gpu", "true"), ("net", "internal")]),
+            reason: "new GPU box".to_owned(),
+        }]
+    );
+    // A disabled worker's labels can change: they say what it is, not
+    // whether it works.
+    let disabled = registered(WorkerStatus::Disabled);
+    assert!(decide_worker(&change(&[("gpu", "true")], "why"), Some(&disabled), token()).is_ok());
+
+    let refused = [
+        // Unchanged: the worker has no labels.
+        change(&[], "nothing"),
+        change(&[("gpu", "true")], " "),
+        change(&[("gpu", "")], "empty value"),
+        change(&[("-gpu", "true")], "key starts with a dash"),
+        change(&[("gpu/", "true")], "key ends with a slash"),
+        change(&[("gpu", "a b")], "space in value"),
+        change(&[(&"k".repeat(64), "v")], "key too long"),
+        change(&[("k", &"v".repeat(64))], "value too long"),
+    ];
+    for cmd in &refused {
+        let err = decide_worker(cmd, Some(&active), token()).unwrap_err();
+        assert_eq!(err.rule(), "invalid_input", "{cmd:?}");
+    }
+    let many: Vec<(String, String)> = (0..33).map(|n| (format!("k{n}"), "v".into())).collect();
+    let too_many = Command::ChangeLabels {
+        worker: WorkerId::from(WORKER),
+        labels: many.into_iter().collect(),
+        reason: "too many".into(),
+    };
+    assert_eq!(
+        decide_worker(&too_many, Some(&active), token())
+            .unwrap_err()
+            .rule(),
+        "invalid_input"
+    );
+    assert_eq!(
+        decide_worker(&change(&[("gpu", "true")], "why"), None, token()),
+        Err(Rejection::WorkerNotFound)
+    );
+    assert_eq!(change(&[], "x").name(), "worker.labels");
+}
+
+/// The worker's labels are the fold of its registration and its label
+/// changes; an empty change clears them.
+#[test]
+fn apply_worker_folds_labels() {
+    let new = NewWorker {
+        labels: labels(&[("os", "linux")]),
+        ..new_worker(WORKER)
+    };
+    let at = |n: u64, kind: EventKind| Event {
+        seq: n as i64,
+        id: ulid(u128::from(n)),
+        task_id: None,
+        worker_id: Some(WorkerId::from(WORKER)),
+        policy: None,
+        version: Some(n),
+        at: T0,
+        actor: Actor::human("admin"),
+        schema: magent_core::EVENT_SCHEMA_VERSION,
+        kind,
+    };
+    let w = apply_worker(None, &at(1, EventKind::WorkerRegistered { worker: new }))
+        .unwrap()
+        .unwrap();
+    assert_eq!(w.labels, labels(&[("os", "linux")]));
+    let w = apply_worker(
+        Some(w),
+        &at(
+            2,
+            EventKind::WorkerLabelsChanged {
+                labels: labels(&[("gpu", "true"), ("os", "linux")]),
+                reason: "GPU added".into(),
+            },
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(w.labels, labels(&[("gpu", "true"), ("os", "linux")]));
+    assert_eq!(w.revision, 2);
+    let w = apply_worker(
+        Some(w),
+        &at(
+            3,
+            EventKind::WorkerLabelsChanged {
+                labels: Labels::new(),
+                reason: "repurposed".into(),
+            },
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(w.labels.is_empty());
+}
+
+#[test]
+fn parse_label_takes_key_equals_value() {
+    assert_eq!(
+        parse_label("gpu=true"),
+        Ok(("gpu".to_owned(), "true".to_owned()))
+    );
+    assert_eq!(
+        parse_label("app.unreal=5.5"),
+        Ok(("app.unreal".to_owned(), "5.5".to_owned()))
+    );
+    assert_eq!(
+        parse_label("example.com/zone=eu-west-1"),
+        Ok(("example.com/zone".to_owned(), "eu-west-1".to_owned()))
+    );
+    for bad in ["gpu", "=true", "gpu=", "gpu=a=b", "g pu=true"] {
+        assert!(parse_label(bad).is_err(), "{bad}");
     }
 }
 
