@@ -126,10 +126,7 @@ pub async fn docker(request: Request) -> anyhow::Result<Value> {
         } => {
             let settings = Settings::of(&context)?;
             for container in settings.containers(None, Some(&instance)).await? {
-                if container.state == "running"
-                    || container.state == "restarting"
-                    || container.state == "paused"
-                {
+                if container.running() {
                     settings.stop(&container.id, grace_seconds).await?;
                 }
             }
@@ -654,8 +651,11 @@ struct Container {
 }
 
 impl Container {
+    /// The container is its slot's instance: it holds the slot and its
+    /// CPUs and memory. A paused one does too, so a start makes no second
+    /// container beside it, and a stop stops it.
     fn running(&self) -> bool {
-        self.state == "running" || self.state == "restarting"
+        matches!(self.state.as_str(), "running" | "restarting" | "paused")
     }
 
     fn instance(&self) -> Option<Instance> {
@@ -1046,6 +1046,46 @@ mod tests {
                 .iter()
                 .all(|(_, state, _)| state != "created")
         );
+    }
+
+    #[tokio::test]
+    async fn a_paused_container_is_still_its_slots_instance() {
+        let (engine, context) = engine().await;
+        docker(Request::Start {
+            context: context.clone(),
+            start: start(1, block()),
+        })
+        .await
+        .unwrap();
+        engine.lock().unwrap().containers[0].1 = "paused".into();
+
+        // A start answers the paused container and creates no second one.
+        docker(Request::Start {
+            context: context.clone(),
+            start: start(1, block()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(engine.lock().unwrap().containers.len(), 1);
+        let listed: Listed = serde_json::from_value(
+            docker(Request::List {
+                context: context.clone(),
+                pool: Some("planners".into()),
+            })
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed.instances[0].state, InstanceState::Running);
+
+        docker(Request::Stop {
+            context: context.clone(),
+            instance: "planners-1".into(),
+            grace_seconds: 5,
+        })
+        .await
+        .unwrap();
+        assert!(engine.lock().unwrap().containers.is_empty());
     }
 
     #[tokio::test]
