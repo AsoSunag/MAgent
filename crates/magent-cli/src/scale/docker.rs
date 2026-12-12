@@ -313,15 +313,24 @@ impl Settings {
 
     async fn start(&self, context: &Context, start: Start) -> anyhow::Result<Started> {
         let id = instance_id(&start.pool, start.slot);
+        let containers = self.containers(None, Some(&id)).await?;
         // A slot's container that runs is its instance: a second start
         // answers with it, and spends nothing.
-        if self
-            .containers(None, Some(&id))
-            .await?
-            .iter()
-            .any(Container::running)
-        {
+        if containers.iter().any(Container::running) {
             return Ok(Started { instance: id });
+        }
+        // A container of the slot that was created but never started stays:
+        // `AutoRemove` acts only when a container exits, and the provider
+        // cannot remove one (no DELETE through the proxy). Make no other, so
+        // a start that keeps failing leaves one such container per slot, not
+        // one per try. Its join code is dead: the scaler disabled the slot.
+        if let Some(stale) = containers.iter().find(|c| c.state == "created") {
+            let short = stale.id.get(..12).unwrap_or(&stale.id);
+            bail!(
+                "starting {id}: its container {short} was created but never started, and the \
+                 docker provider cannot remove it: `docker rm {short}` on the Docker host, and \
+                 the slot can start again"
+            );
         }
         let block = StartBlock::of(&start.start)?;
         let image = block
@@ -430,9 +439,9 @@ impl Settings {
             )
             .await?;
         if status != 204 && status != 304 {
-            // The container stays created, never started, with a code it
-            // never spent: the next list shows it exited, and the next
-            // start of the slot makes a new one with a new code.
+            // The container stays created, never started: the next list
+            // shows it exited, and the next start of the slot refuses to
+            // make another until it is removed (above).
             bail!("starting {id}: {}", engine_error(status, &answer));
         }
         Ok(Started { instance: id })
@@ -776,6 +785,8 @@ mod tests {
         calls: Vec<String>,
         containers: Vec<(String, String, Value)>, // id, state, create body
         images: Vec<String>,
+        /// Answer every `start` with a 500, as a daemon that refuses it.
+        refuse_start: bool,
     }
 
     type Shared = Arc<Mutex<Engine>>;
@@ -838,6 +849,7 @@ mod tests {
             return StatusCode::NOT_FOUND;
         };
         match verb.as_str() {
+            "start" if engine.refuse_start => StatusCode::INTERNAL_SERVER_ERROR,
             "start" => {
                 engine.containers[at].1 = "running".into();
                 StatusCode::NO_CONTENT
@@ -1083,6 +1095,64 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("never pulls"), "{err}");
         assert!(engine.lock().unwrap().containers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_container_that_never_started_is_not_made_again() {
+        let (engine, context) = engine().await;
+        engine.lock().unwrap().refuse_start = true;
+        for _ in 0..3 {
+            docker(Request::Start {
+                context: context.clone(),
+                start: start(1, block()),
+            })
+            .await
+            .unwrap_err();
+        }
+        {
+            let engine = engine.lock().unwrap();
+            assert_eq!(engine.containers.len(), 1, "one left over, not one per try");
+            assert_eq!(
+                engine
+                    .calls
+                    .iter()
+                    .filter(|c| *c == "POST /containers/create")
+                    .count(),
+                1
+            );
+        }
+        let err = docker(Request::Start {
+            context: context.clone(),
+            start: start(1, block()),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("docker rm c1"), "{err}");
+        // The next list shows it exited, so the scaler stops its slot.
+        let listed: Listed = serde_json::from_value(
+            docker(Request::List {
+                context: context.clone(),
+                pool: None,
+            })
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed.instances.len(), 1);
+        assert_eq!(listed.instances[0].state, InstanceState::Exited);
+        // Once it is removed, the slot starts again.
+        {
+            let mut engine = engine.lock().unwrap();
+            engine.containers.clear();
+            engine.refuse_start = false;
+        }
+        docker(Request::Start {
+            context,
+            start: start(1, block()),
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
