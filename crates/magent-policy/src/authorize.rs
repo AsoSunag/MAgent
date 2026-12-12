@@ -65,6 +65,13 @@ pub enum DenyRule {
     InvalidPool,
     /// A pool command names a pool the board does not have (week 7).
     UnknownPool,
+    /// A scaler's command (start or stop a slot, record a scale step) by
+    /// anyone but the admin token or a scaler whose capabilities name the
+    /// pool (week 7, design decision 19).
+    NotScaler,
+    /// A slot the scaler may not use: past the pool's `max`, or a worker
+    /// of that id that is not the pool's (week 7).
+    InvalidSlot,
 }
 
 impl DenyRule {
@@ -88,6 +95,8 @@ impl DenyRule {
             DenyRule::InvalidPolicy => "policy.invalid_policy",
             DenyRule::InvalidPool => "pool.invalid",
             DenyRule::UnknownPool => "pool.unknown",
+            DenyRule::NotScaler => "pool.not_scaler",
+            DenyRule::InvalidSlot => "pool.slot",
         }
     }
 
@@ -102,6 +111,7 @@ impl DenyRule {
                 | DenyRule::InvalidPolicy
                 | DenyRule::InvalidPool
                 | DenyRule::UnknownPool
+                | DenyRule::InvalidSlot
         )
     }
 }
@@ -137,6 +147,11 @@ impl Denial {
         Denial::new(DenyRule::UnknownPool, format!("no pool named {pool:?}"))
     }
 
+    /// A slot the scaler may not use.
+    pub fn invalid_slot(reason: impl Into<String>) -> Self {
+        Denial::new(DenyRule::InvalidSlot, reason)
+    }
+
     /// The `command_rejected` event that records this refusal.
     pub fn to_event(&self, command: &Command) -> EventKind {
         EventKind::CommandRejected {
@@ -159,6 +174,11 @@ pub enum Scope {
     Worker,
     /// A connector's token: create, update, cancel and comment only.
     Connector,
+    /// A scaler's token (week 7, design decision 19): start and stop its
+    /// pools' slots and record scale steps, and read demand and pools. It
+    /// never claims, submits, approves, creates a task or changes a policy
+    /// or a pool.
+    Scaler,
 }
 
 impl Scope {
@@ -167,6 +187,7 @@ impl Scope {
             Scope::Admin => "admin",
             Scope::Worker => "worker",
             Scope::Connector => "connector",
+            Scope::Scaler => "scaler",
         }
     }
 }
@@ -180,9 +201,13 @@ impl Scope {
 pub fn check_scope(scope: Scope, command: &Command) -> Result<(), Denial> {
     let allowed = match scope {
         Scope::Admin => true,
+        // A scaler's token issues a scaler's commands and nothing else.
+        Scope::Scaler => command.is_scaler(),
         // The registry is the admin's alone: no worker can register another
         // or widen its own capabilities.
         _ if command.is_registry() => false,
+        // Nor does any other token start or stop a pool's workers.
+        _ if command.is_scaler() => false,
         Scope::Worker => true,
         Scope::Connector => matches!(
             command,
@@ -219,6 +244,49 @@ pub fn authorize_policy(actor: &Actor, scope: Scope, admins: &[String]) -> Resul
 /// confirm. Never an agent, a connector, or the scaler.
 pub fn authorize_pool(actor: &Actor, scope: Scope, admins: &[String]) -> Result<(), Denial> {
     authorize_admin_person(actor, scope, admins, "change pools")
+}
+
+/// May `actor`, holding a token of `scope`, issue a scaler's command on
+/// `pool` (week 7, design decision 19)? `scaler` is the worker record
+/// behind a scaler's token, as the handler read it.
+///
+/// The admin token may, and a scaler whose capabilities name the pool. No
+/// one else: not an admin person, an agent or a connector, so starting a
+/// worker stays with the process people set up to do it.
+pub fn authorize_scaler(
+    actor: &Actor,
+    scope: Scope,
+    scaler: Option<&Worker>,
+    pool: &str,
+) -> Result<(), Denial> {
+    if scope == Scope::Admin {
+        return Ok(());
+    }
+    match (actor, scaler) {
+        (Actor::Scaler { name }, Some(worker))
+            if scope == Scope::Scaler
+                && worker.id.as_str() == name
+                && worker.kind == WorkerKind::Scaler
+                && worker.status == WorkerStatus::Active =>
+        {
+            if worker.can_do(pool) {
+                Ok(())
+            } else {
+                Err(Denial::new(
+                    DenyRule::NotScaler,
+                    format!("scaler {name} does not scale pool {pool}"),
+                ))
+            }
+        }
+        _ => Err(Denial::new(
+            DenyRule::NotScaler,
+            format!(
+                "only the admin token or a scaler of pool {pool} starts or stops its workers, \
+                 and this {} is neither",
+                actor.kind().as_str()
+            ),
+        )),
+    }
 }
 
 fn authorize_admin_person(
@@ -365,6 +433,13 @@ fn check(
                 "a policy command is authorised by authorize_policy, against the board's admins",
             ));
         }
+        // A scaler's command names no task's policy: see authorize_scaler.
+        Command::StartSlot { .. } | Command::StopSlot { .. } | Command::RecordScale { .. } => {
+            return Err(Denial::new(
+                DenyRule::NotScaler,
+                "a scaler's command is authorised by authorize_scaler, against its pools",
+            ));
+        }
     };
     if !allowed.contains(&kind) {
         return Err(Denial::new(
@@ -411,7 +486,10 @@ fn check(
         | Command::RotateToken { .. }
         | Command::CreateTaskType { .. }
         | Command::SetRung { .. }
-        | Command::ChangePool { .. } => Ok(()),
+        | Command::ChangePool { .. }
+        | Command::StartSlot { .. }
+        | Command::StopSlot { .. }
+        | Command::RecordScale { .. } => Ok(()),
     }
 }
 

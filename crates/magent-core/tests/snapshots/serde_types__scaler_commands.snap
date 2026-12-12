@@ -1,0 +1,25 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: commands
+---
+[
+  {
+    "type": "start_slot",
+    "pool": "drafters",
+    "slot": 1
+  },
+  {
+    "type": "stop_slot",
+    "pool": "drafters",
+    "slot": 1,
+    "reason": "idle for 300s"
+  },
+  {
+    "type": "record_scale",
+    "pool": "drafters",
+    "from": 0,
+    "to": 2,
+    "queued": 2,
+    "wanted": 2
+  }
+]

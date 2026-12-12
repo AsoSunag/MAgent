@@ -49,6 +49,8 @@ export function describe(actor: unknown): string {
       return `agent ${String(a.worker)}`;
     case "connector":
       return `connector ${String(a.name)}`;
+    case "scaler":
+      return `scaler ${String(a.name)}`;
     case "pipeline":
       return `pipeline ${String(a.task)}`;
     default:

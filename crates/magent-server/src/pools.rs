@@ -17,16 +17,19 @@
 use std::collections::BTreeMap;
 
 use magent_core::{
-    Actor, ClaimTarget, Command, EventKind, Rejection, Selector, Task, TaskState, Worker, WorkerId,
-    WorkerStatus,
+    Actor, ClaimTarget, Command, Event, EventKind, NewWorker, Rejection, Selector, Task, TaskId,
+    TaskState, Worker, WorkerId, WorkerKind, WorkerStatus,
 };
-use magent_policy::{Denial, PolicySet, Pool, PoolSet, Scope, authorize, authorize_pool};
+use magent_policy::{
+    Denial, MAX_POOL_SIZE, PolicySet, Pool, PoolSet, Scope, authorize, authorize_pool,
+    authorize_scaler,
+};
 use magent_store::{NewEvent, StoreError};
 use serde::Serialize;
 use time::OffsetDateTime;
 use ulid::Ulid;
 
-use crate::app::{App, HandleError, Outcome, Refusal};
+use crate::app::{App, HandleError, Outcome, Principal, Refusal};
 use crate::policies::CHANNELS;
 
 impl App {
@@ -39,6 +42,9 @@ impl App {
         command: Command,
         now: OffsetDateTime,
     ) -> Result<Outcome, HandleError> {
+        if command.is_scaler() {
+            return self.handle_scaler(scope, actor, command, now).await;
+        }
         if let Err(denial) = authorize_pool(&actor, scope, self.admins()) {
             return self
                 .refuse_pool(&actor, &command, Refusal::Policy(denial), now)
@@ -120,6 +126,335 @@ impl App {
         })
     }
 
+    /// Run a scaler's command (week 7, design decision 19): the admin token
+    /// or a scaler of the pool, a pool that loads, then the slot's worker
+    /// brought in line, disabled, or the scale step recorded.
+    async fn handle_scaler(
+        &self,
+        scope: Scope,
+        actor: Actor,
+        command: Command,
+        now: OffsetDateTime,
+    ) -> Result<Outcome, HandleError> {
+        let name = command
+            .pool_name()
+            .expect("a scaler's command names a pool");
+        let scaler = match &actor {
+            Actor::Scaler { name } => self.store().worker(&WorkerId(name.clone())).await?,
+            _ => None,
+        };
+        if let Err(denial) = authorize_scaler(&actor, scope, scaler.as_ref(), name) {
+            return self
+                .refuse_pool(&actor, &command, Refusal::Policy(denial), now)
+                .await;
+        }
+        let Some(record) = self.store().pool(name).await? else {
+            let refusal = Refusal::Policy(Denial::unknown_pool(name));
+            return self.refuse_pool(&actor, &command, refusal, now).await;
+        };
+        let pool = match Pool::from_value(&record.pool) {
+            Ok(pool) => pool,
+            Err(err) => {
+                let refusal = Refusal::Policy(Denial::invalid_pool(format!(
+                    "the pool on record no longer loads: {err}"
+                )));
+                return self.refuse_pool(&actor, &command, refusal, now).await;
+            }
+        };
+        let invalid = |reason: String| Refusal::Policy(Denial::invalid_slot(reason));
+        match &command {
+            Command::RecordScale {
+                from,
+                to,
+                queued,
+                wanted,
+                ..
+            } => {
+                let max = pool.scale().max;
+                let refusal = if from == to {
+                    Some(invalid(format!(
+                        "a scale step changes the size, and {from} is {to}"
+                    )))
+                } else if *to > max {
+                    Some(invalid(format!("to: {to} is above the pool's max {max}")))
+                } else if *wanted > max {
+                    Some(invalid(format!(
+                        "wanted: {wanted} is above the pool's max {max}"
+                    )))
+                } else {
+                    None
+                };
+                if let Some(refusal) = refusal {
+                    return self.refuse_pool(&actor, &command, refusal, now).await;
+                }
+                let event = NewEvent {
+                    id: Ulid::generate(),
+                    at: now,
+                    actor,
+                    kind: EventKind::PoolScaled {
+                        from: *from,
+                        to: *to,
+                        queued: *queued,
+                        wanted: *wanted,
+                    },
+                };
+                let appended = self
+                    .store()
+                    .append_pool(name, Some(&record), vec![event])
+                    .await?;
+                tracing::info!(pool = name, from, to, "pool scaled");
+                Ok(Outcome::PoolAccepted {
+                    events: appended.events,
+                    pool: appended.pool.expect("a scaled pool exists"),
+                })
+            }
+            Command::StartSlot { slot, .. } => {
+                let max = pool.scale().max;
+                if *slot == 0 || *slot > max {
+                    let refusal = invalid(format!("slot: {name} has slots 1 to {max}, not {slot}"));
+                    return self.refuse_pool(&actor, &command, refusal, now).await;
+                }
+                self.start_slot(actor, command.clone(), &pool, record.revision, *slot, now)
+                    .await
+            }
+            Command::StopSlot { slot, reason, .. } => {
+                if *slot == 0 || *slot > MAX_POOL_SIZE {
+                    let refusal = invalid(format!(
+                        "slot: a pool has slots 1 to {MAX_POOL_SIZE}, not {slot}"
+                    ));
+                    return self.refuse_pool(&actor, &command, refusal, now).await;
+                }
+                if reason.trim().is_empty() {
+                    let refusal = invalid("reason: say why the slot stops".to_owned());
+                    return self.refuse_pool(&actor, &command, refusal, now).await;
+                }
+                self.stop_slot(actor, command.clone(), &pool, *slot, reason.trim(), now)
+                    .await
+            }
+            _ => unreachable!("a scaler's command"),
+        }
+    }
+
+    /// The slot's worker as it is, or a refusal if a worker of that id is
+    /// not the pool's: another kind, or another owner. The scaler never
+    /// takes over a worker someone registered by hand.
+    async fn slot_worker(
+        &self,
+        pool: &Pool,
+        slot: u32,
+    ) -> Result<Result<Option<Worker>, String>, HandleError> {
+        let id = pool.slot_id(slot);
+        let Some(worker) = self.store().worker(&id).await? else {
+            return Ok(Ok(None));
+        };
+        let template = pool.worker();
+        if worker.kind != WorkerKind::Agent || worker.owner != template.owner {
+            return Ok(Err(format!(
+                "worker {id} is a {} owned by {}, not one of pool {}'s agents owned by {}",
+                worker.kind.as_str(),
+                worker.owner,
+                pool.name(),
+                template.owner
+            )));
+        }
+        Ok(Ok(Some(worker)))
+    }
+
+    /// Run a registry command on a slot's worker as the scaler. Its own
+    /// rights were checked by [`authorize_scaler`]; the registry command
+    /// runs with the admin scope, as a join's rotation does, and is
+    /// recorded as the scaler's.
+    async fn slot_command(
+        &self,
+        actor: &Actor,
+        command: Command,
+    ) -> Result<Result<(Worker, Vec<Event>), Outcome>, HandleError> {
+        let principal = Principal {
+            actor: actor.clone(),
+            scope: Scope::Admin,
+        };
+        // Boxed: this runs inside the handler it calls.
+        match Box::pin(self.handle_as(principal, command)).await? {
+            Outcome::WorkerAccepted { worker, events, .. } => Ok(Ok((worker, events))),
+            refused @ Outcome::Refused { .. } => Ok(Err(refused)),
+            other => unreachable!("a registry command answers {other:?}"),
+        }
+    }
+
+    /// Bring slot `slot`'s worker in line with the pool: registered as the
+    /// pool's worker if it is new, with the pool's capabilities and labels,
+    /// and enabled. Then issue the join code its instance trades for a
+    /// token: the scaler passes the code on and never holds the token.
+    async fn start_slot(
+        &self,
+        actor: Actor,
+        command: Command,
+        pool: &Pool,
+        revision: u64,
+        slot: u32,
+        now: OffsetDateTime,
+    ) -> Result<Outcome, HandleError> {
+        let existing = match self.slot_worker(pool, slot).await? {
+            Ok(existing) => existing,
+            Err(reason) => {
+                let refusal = Refusal::Policy(Denial::invalid_slot(reason));
+                return self.refuse_pool(&actor, &command, refusal, now).await;
+            }
+        };
+        let template = pool.worker();
+        let mut events = Vec::new();
+        let mut commands = Vec::new();
+        let id = pool.slot_id(slot);
+        match &existing {
+            None => commands.push(Command::RegisterWorker(NewWorker {
+                id: id.clone(),
+                kind: WorkerKind::Agent,
+                owner: template.owner.clone(),
+                capabilities: template.capabilities.clone(),
+                version: SLOT_VERSION.to_owned(),
+                labels: template.labels.clone(),
+            })),
+            Some(worker) => {
+                if worker.capabilities != template.capabilities {
+                    commands.push(Command::ChangeCapabilities {
+                        worker: id.clone(),
+                        capabilities: template.capabilities.clone(),
+                    });
+                }
+                if worker.labels != template.labels {
+                    commands.push(Command::ChangeLabels {
+                        worker: id.clone(),
+                        labels: template.labels.clone(),
+                        reason: format!(
+                            "pool {} at revision {revision} gives its slots these labels",
+                            pool.name()
+                        ),
+                    });
+                }
+                if worker.status == WorkerStatus::Disabled {
+                    commands.push(Command::EnableWorker { worker: id.clone() });
+                }
+            }
+        }
+        let mut worker = existing;
+        for command in commands {
+            match self.slot_command(&actor, command).await? {
+                Ok((after, written)) => {
+                    worker = Some(after);
+                    events.extend(written);
+                }
+                Err(refused) => return Ok(refused),
+            }
+        }
+        let worker = worker.expect("registered above if it was new");
+        let (code, expires_at) = self.open_join_code(&worker.id).await?;
+        tracing::info!(pool = pool.name(), slot, "slot started");
+        Ok(Outcome::SlotAccepted {
+            events,
+            worker: Some(worker),
+            join: Some(SlotJoin {
+                code,
+                expires_at,
+                ca_fingerprint: self.ca_fingerprint(),
+            }),
+        })
+    }
+
+    /// Disable slot `slot`'s worker: its token is revoked and its claims go
+    /// back to the queue. A slot never registered, or already disabled, is
+    /// left as it is, so a stop can be sent again.
+    async fn stop_slot(
+        &self,
+        actor: Actor,
+        command: Command,
+        pool: &Pool,
+        slot: u32,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> Result<Outcome, HandleError> {
+        let worker = match self.slot_worker(pool, slot).await? {
+            Ok(worker) => worker,
+            Err(reason) => {
+                let refusal = Refusal::Policy(Denial::invalid_slot(reason));
+                return self.refuse_pool(&actor, &command, refusal, now).await;
+            }
+        };
+        let Some(worker) = worker.filter(|w| w.status == WorkerStatus::Active) else {
+            let worker = self.store().worker(&pool.slot_id(slot)).await?;
+            return Ok(Outcome::SlotAccepted {
+                events: Vec::new(),
+                worker,
+                join: None,
+            });
+        };
+        let disable = Command::DisableWorker {
+            worker: worker.id.clone(),
+            reason: Some(reason.to_owned()),
+        };
+        match self.slot_command(&actor, disable).await? {
+            Ok((worker, events)) => {
+                tracing::info!(pool = pool.name(), slot, "slot stopped");
+                Ok(Outcome::SlotAccepted {
+                    events,
+                    worker: Some(worker),
+                    join: None,
+                })
+            }
+            Err(refused) => Ok(refused),
+        }
+    }
+
+    /// Every slot of a pool, for the scaler: each up to the pool's `max`,
+    /// and any past it that is still registered, with the tasks its worker
+    /// holds and since when it has held none.
+    pub async fn slots(&self, pool: &Pool) -> Result<Vec<SlotView>, StoreError> {
+        let workers: BTreeMap<WorkerId, Worker> = self
+            .store()
+            .workers()
+            .await?
+            .into_iter()
+            .map(|w| (w.id.clone(), w))
+            .collect();
+        let tasks = self.store().tasks().await?;
+        let mut out = Vec::new();
+        for slot in 1..=MAX_POOL_SIZE {
+            let id = pool.slot_id(slot);
+            let worker = workers.get(&id);
+            if slot > pool.scale().max && worker.is_none() {
+                continue;
+            }
+            let held: Vec<TaskId> = tasks
+                .iter()
+                .filter(|t| t.holder.as_ref() == Some(&id))
+                .filter(|t| matches!(t.state, TaskState::Claimed | TaskState::InProgress))
+                .map(|t| t.id)
+                .collect();
+            let idle_since = match worker {
+                Some(_) if held.is_empty() => self.idle_since(&id).await?,
+                _ => None,
+            };
+            out.push(SlotView {
+                slot,
+                worker: id,
+                status: worker.map(|w| w.status),
+                held,
+                idle_since,
+            });
+        }
+        Ok(out)
+    }
+
+    /// When a worker last did anything the log records: its latest worker
+    /// event (registered, enabled, joined) or the end of its latest claim,
+    /// whichever came last.
+    async fn idle_since(&self, id: &WorkerId) -> Result<Option<OffsetDateTime>, StoreError> {
+        let last_event = self.store().worker_events(id).await?.last().map(|e| e.at);
+        let task_events = self.store().worker_task_events(id).await?;
+        let history = magent_core::worker_history(id, &task_events);
+        let last_claim = history.past.iter().filter_map(|c| c.ended_at).max();
+        Ok(last_event.max(last_claim))
+    }
+
     /// Record a refused pool command on the pool's stream.
     pub(crate) async fn refuse_pool(
         &self,
@@ -187,6 +522,52 @@ impl App {
             self.now(),
         ))
     }
+}
+
+/// The version a slot's worker is registered with, until its instance
+/// reports its own on its first claim.
+pub const SLOT_VERSION: &str = "unreported";
+
+/// The one-time code a started slot's instance joins with: shown once, to
+/// the scaler, which hands it to the provider. The board keeps its hash.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct SlotJoin {
+    pub code: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    /// The TLS proxy's certificate authority, for the join to pin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_fingerprint: Option<String>,
+}
+
+impl std::fmt::Debug for SlotJoin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotJoin")
+            .field("code", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One slot of a pool, as `GET /pools/{name}/slots` shows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SlotView {
+    pub slot: u32,
+    pub worker: WorkerId,
+    /// The slot's worker's status; absent while it was never registered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<WorkerStatus>,
+    /// The tasks its worker holds now.
+    pub held: Vec<TaskId>,
+    /// Since when it has held none: its latest worker event or the end of
+    /// its latest claim. Absent while it holds a task, or was never
+    /// registered.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub idle_since: Option<OffsetDateTime>,
 }
 
 /// The work waiting on the board, grouped for the scaler (week 7, design

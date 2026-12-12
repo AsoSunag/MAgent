@@ -25,6 +25,12 @@ pub enum Actor {
     Connector {
         name: String,
     },
+    /// The autoscaler (week 7, design decision 19), under its worker id. It
+    /// starts and stops its pools' slots and records each scale step; it
+    /// never claims, submits, approves or creates a task.
+    Scaler {
+        name: String,
+    },
     Pipeline {
         task: TaskId,
     },
@@ -38,6 +44,7 @@ pub enum ActorKind {
     Human,
     Agent,
     Connector,
+    Scaler,
     Pipeline,
     System,
 }
@@ -49,6 +56,7 @@ impl ActorKind {
             ActorKind::Human => "human",
             ActorKind::Agent => "agent",
             ActorKind::Connector => "connector",
+            ActorKind::Scaler => "scaler",
             ActorKind::Pipeline => "pipeline",
             ActorKind::System => "system",
         }
@@ -69,6 +77,7 @@ impl Actor {
             Actor::Human { .. } => ActorKind::Human,
             Actor::Agent { .. } => ActorKind::Agent,
             Actor::Connector { .. } => ActorKind::Connector,
+            Actor::Scaler { .. } => ActorKind::Scaler,
             Actor::Pipeline { .. } => ActorKind::Pipeline,
             Actor::System => ActorKind::System,
         }

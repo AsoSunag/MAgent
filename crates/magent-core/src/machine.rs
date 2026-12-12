@@ -208,6 +208,9 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
     if cmd.is_policy() {
         return Err(invalid("a policy command is decided by the handler"));
     }
+    if cmd.is_pool() {
+        return Err(invalid("a pool command is decided by the handler"));
+    }
     if let Command::Create(new) = cmd {
         if task.is_some() {
             return Err(Rejection::AlreadyExists);
@@ -434,7 +437,10 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         | Command::RotateToken { .. }
         | Command::CreateTaskType { .. }
         | Command::SetRung { .. }
-        | Command::ChangePool { .. } => unreachable!("refused above"),
+        | Command::ChangePool { .. }
+        | Command::StartSlot { .. }
+        | Command::StopSlot { .. }
+        | Command::RecordScale { .. } => unreachable!("refused above"),
     }
 }
 
@@ -799,6 +805,7 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
         | EventKind::AutonomyChanged { .. }
         | EventKind::PoolCreated { .. }
         | EventKind::PoolChanged { .. }
+        | EventKind::PoolScaled { .. }
         // Both handled before the version check.
         | EventKind::TaskCreated { .. }
         | EventKind::CommandRejected { .. } => unreachable!("handled above")
@@ -919,6 +926,7 @@ pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Work
         | EventKind::AutonomyChanged { .. }
         | EventKind::PoolCreated { .. }
         | EventKind::PoolChanged { .. }
+        | EventKind::PoolScaled { .. }
         // Handled before the version check.
         | EventKind::WorkerRegistered { .. }
         | EventKind::CommandRejected { .. } => unreachable!("handled above"),

@@ -265,6 +265,20 @@ pub enum EventKind {
         reason: String,
         channel: String,
     },
+    /// The scaler changed how many instances of a pool run (week 7, design
+    /// decision 19): from how many, to how many, and the demand it saw. The
+    /// event's actor is the scaler. It changes no pool, so like
+    /// `command_rejected` it takes no version: a person's change based on a
+    /// read of the pool is not made stale by a scale step.
+    PoolScaled {
+        from: u32,
+        to: u32,
+        /// The queued tasks the pool was the first choice for.
+        queued: u64,
+        /// The size that work wanted, held between the pool's `min` and
+        /// `max`.
+        wanted: u32,
+    },
     CommandRejected {
         command: Command,
         rule: String,
@@ -301,6 +315,7 @@ impl EventKind {
             EventKind::AutonomyChanged { .. } => "autonomy_changed",
             EventKind::PoolCreated { .. } => "pool_created",
             EventKind::PoolChanged { .. } => "pool_changed",
+            EventKind::PoolScaled { .. } => "pool_scaled",
             EventKind::CommandRejected { .. } => "command_rejected",
         }
     }
@@ -334,16 +349,21 @@ impl EventKind {
             EventKind::PolicyCreated { .. } | EventKind::AutonomyChanged { .. } => {
                 Some(Stream::Policy)
             }
-            EventKind::PoolCreated { .. } | EventKind::PoolChanged { .. } => Some(Stream::Pool),
+            EventKind::PoolCreated { .. }
+            | EventKind::PoolChanged { .. }
+            | EventKind::PoolScaled { .. } => Some(Stream::Pool),
             EventKind::CommandRejected { .. } => None,
         }
     }
 
-    /// Every event but `command_rejected` bumps its stream's version by one,
-    /// `comment_added` included, so the version always equals the number of
-    /// the stream's events in the log.
+    /// Every event but `command_rejected` and `pool_scaled` bumps its
+    /// stream's version by one, `comment_added` included, so the version
+    /// always equals the number of the stream's versioned events in the log.
     pub fn bumps_version(&self) -> bool {
-        !matches!(self, EventKind::CommandRejected { .. })
+        !matches!(
+            self,
+            EventKind::CommandRejected { .. } | EventKind::PoolScaled { .. }
+        )
     }
 }
 

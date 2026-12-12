@@ -90,7 +90,7 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    fn new(remote: &Remote) -> anyhow::Result<Client> {
+    pub(crate) fn new(remote: &Remote) -> anyhow::Result<Client> {
         net::check_url(&remote.url, remote.insecure)?;
         let token = token_of(remote)?;
         Ok(Client {
@@ -103,7 +103,7 @@ impl Client {
 
     /// Send one request. `None` for a 204; an [`ApiFailure`] for any
     /// answer that is not a success.
-    async fn send(
+    pub(crate) async fn send(
         &self,
         method: Method,
         path: &str,
@@ -138,7 +138,7 @@ impl Client {
     }
 
     /// Send a request that must answer with a body.
-    async fn fetch(
+    pub(crate) async fn fetch(
         &self,
         method: Method,
         path: &str,

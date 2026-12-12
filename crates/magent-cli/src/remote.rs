@@ -282,6 +282,40 @@ pub async fn join(remote: &Remote, args: JoinArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Trade a join code for a worker's token and write the token to
+/// `token_path`, never anywhere else: what a provider does for an instance
+/// it starts (week 7, design decision 19). The code is not printed or
+/// logged, and the caller drops it after this.
+pub async fn join_to_file(
+    url: &str,
+    insecure: bool,
+    ca_cert: Option<&Path>,
+    code: &str,
+    token_path: &Path,
+) -> anyhow::Result<Worker> {
+    let url = net::check_url(url, insecure)?;
+    let base = url.as_str().trim_end_matches('/').to_owned();
+    let http = net::client(&base, ca_cert)?;
+    let response = http
+        .post(format!("{base}/join"))
+        .json(&json!({ "code": code.trim() }))
+        .send()
+        .await
+        .with_context(|| format!("could not reach the board at {base}"))?;
+    let status = response.status();
+    let bytes = response.bytes().await?;
+    if status != StatusCode::CREATED {
+        return Err(ApiFailure::from_body(status, &bytes).into());
+    }
+    let reply: JoinReply =
+        serde_json::from_slice(&bytes).context("unexpected answer from the board")?;
+    if let Some(dir) = token_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        create_private_dir(dir)?;
+    }
+    SecretFile::new(token_path).write(&reply.token)?;
+    Ok(reply.worker)
+}
+
 /// Create the token's folder, private to its owner on Unix.
 fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
     let mut builder = std::fs::DirBuilder::new();

@@ -792,3 +792,55 @@ fn pool_events_and_the_pool_command_are_frozen() {
     round_trip(&command);
     insta::assert_json_snapshot!("pool_command", command);
 }
+
+#[test]
+fn the_scalers_event_actor_and_commands_are_frozen() {
+    let mut event = event(
+        0,
+        EventKind::PoolScaled {
+            from: 0,
+            to: 2,
+            queued: 2,
+            wanted: 2,
+        },
+    );
+    event.task_id = None;
+    event.version = None;
+    event.pool = Some("drafters".into());
+    event.actor = Actor::Scaler {
+        name: "scaler".into(),
+    };
+    assert_eq!(event.stream(), magent_core::Stream::Pool);
+    assert!(!event.kind.bumps_version(), "a scale step changes no pool");
+    assert_eq!(event.actor.kind().as_str(), "scaler");
+    round_trip(&event);
+    insta::assert_json_snapshot!("pool_scaled", event);
+
+    let commands = vec![
+        Command::StartSlot {
+            pool: "drafters".into(),
+            slot: 1,
+        },
+        Command::StopSlot {
+            pool: "drafters".into(),
+            slot: 1,
+            reason: "idle for 300s".into(),
+        },
+        Command::RecordScale {
+            pool: "drafters".into(),
+            from: 0,
+            to: 2,
+            queued: 2,
+            wanted: 2,
+        },
+    ];
+    let names: Vec<&str> = commands.iter().map(Command::name).collect();
+    assert_eq!(names, ["pool.slot_start", "pool.slot_stop", "pool.scale"]);
+    for command in &commands {
+        assert!(command.is_scaler() && command.is_pool());
+        assert!(!command.is_registry() && !command.is_policy());
+        assert_eq!(command.pool_name(), Some("drafters"));
+        round_trip(command);
+    }
+    insta::assert_json_snapshot!("scaler_commands", commands);
+}

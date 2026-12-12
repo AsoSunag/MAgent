@@ -162,6 +162,16 @@ pub enum Outcome {
         events: Vec<Event>,
         pool: PoolRecord,
     },
+    /// A scaler started or stopped a pool's slot (week 7, design decision
+    /// 19). `events` are what bringing the slot's worker in line wrote on
+    /// its stream, if anything; `worker` is the slot's worker after them,
+    /// `None` for a stop of a slot never registered. A start also issues
+    /// the one-time code its instance joins with.
+    SlotAccepted {
+        events: Vec<Event>,
+        worker: Option<Worker>,
+        join: Option<crate::pools::SlotJoin>,
+    },
 }
 
 /// The id of the human an admin token acts as. Its commands are recorded
@@ -352,7 +362,8 @@ impl App {
     /// An admin token acts as the human [`ADMIN_ACTOR_ID`] with the admin
     /// scope. A worker token acts as its worker record says (see
     /// [`magent_core::Worker::actor`]), with the connector scope for a
-    /// connector and the worker scope for the rest.
+    /// connector, the scaler scope for a scaler and the worker scope for the
+    /// rest.
     pub async fn authenticate(&self, token: &str) -> Result<Option<Principal>, StoreError> {
         let Some(stored) = self.store.token(&hash_token(token)).await? else {
             return Ok(None);
@@ -363,6 +374,7 @@ impl App {
                 actor: worker.actor(),
                 scope: match worker.kind {
                     WorkerKind::Connector => Scope::Connector,
+                    WorkerKind::Scaler => Scope::Scaler,
                     WorkerKind::Agent | WorkerKind::Human | WorkerKind::Copilot => Scope::Worker,
                 },
             }),
@@ -519,6 +531,7 @@ impl App {
     pub async fn handle(&self, actor: Actor, command: Command) -> Result<Outcome, HandleError> {
         let scope = match actor {
             Actor::Connector { .. } => Scope::Connector,
+            Actor::Scaler { .. } => Scope::Scaler,
             _ => Scope::Worker,
         };
         self.handle_as(Principal { actor, scope }, command).await
@@ -1260,14 +1273,28 @@ impl App {
             .clone();
         let current = self.store.worker(&id).await?;
 
-        // A capability is a task type the board knows.
+        // A capability is a task type the board knows; a scaler's are the
+        // pools it scales (week 7, design decision 19).
         let policies = self.policies();
         let capabilities = match &command {
             Command::RegisterWorker(new) => Some(&new.capabilities),
             Command::ChangeCapabilities { capabilities, .. } => Some(capabilities),
             _ => None,
         };
-        if let Some(unknown) = capabilities
+        let scaler = match &command {
+            Command::RegisterWorker(new) => new.kind == WorkerKind::Scaler,
+            _ => current
+                .as_ref()
+                .is_some_and(|w| w.kind == WorkerKind::Scaler),
+        };
+        if scaler {
+            for pool in capabilities.into_iter().flatten() {
+                if self.store.pool(pool).await?.is_none() {
+                    let refusal = Refusal::Policy(Denial::unknown_pool(pool));
+                    return self.refuse_worker(&actor, &command, refusal, now).await;
+                }
+            }
+        } else if let Some(unknown) = capabilities
             .into_iter()
             .flatten()
             .find(|c| policies.get(c).is_none())

@@ -145,6 +145,31 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_revision: Option<u64>,
     },
+    /// Make slot `slot` of a pool ready for an instance (week 7, design
+    /// decision 19): its worker registered, or brought in line with the
+    /// pool and enabled, and a one-time join code issued for the instance.
+    /// Only the admin token or a scaler whose capabilities name the pool.
+    StartSlot {
+        pool: String,
+        slot: u32,
+    },
+    /// Disable slot `slot`'s worker, which revokes its token and releases
+    /// its claims: the scaler stopped its instance, or found it gone. A
+    /// slot already disabled is left as it is.
+    StopSlot {
+        pool: String,
+        slot: u32,
+        reason: String,
+    },
+    /// Record a scale step: the instances running before, the size the
+    /// scaler chose, and the demand it saw. Changes nothing else.
+    RecordScale {
+        pool: String,
+        from: u32,
+        to: u32,
+        queued: u64,
+        wanted: u32,
+    },
 }
 
 /// A task type a person creates on the board (week 6, design decision 16):
@@ -230,6 +255,9 @@ impl Command {
             Command::CreateTaskType { .. } => "policy.create",
             Command::SetRung { .. } => "policy.set_rung",
             Command::ChangePool { .. } => "pool.change",
+            Command::StartSlot { .. } => "pool.slot_start",
+            Command::StopSlot { .. } => "pool.slot_stop",
+            Command::RecordScale { .. } => "pool.scale",
         }
     }
 
@@ -262,7 +290,10 @@ impl Command {
             | Command::RotateToken { .. } => None,
             Command::CreateTaskType { .. }
             | Command::SetRung { .. }
-            | Command::ChangePool { .. } => None,
+            | Command::ChangePool { .. }
+            | Command::StartSlot { .. }
+            | Command::StopSlot { .. }
+            | Command::RecordScale { .. } => None,
         }
     }
 
@@ -302,9 +333,22 @@ impl Command {
     /// The pool a pool command acts on; `None` for the rest.
     pub fn pool_name(&self) -> Option<&str> {
         match self {
-            Command::ChangePool { pool, .. } => Some(pool),
+            Command::ChangePool { pool, .. }
+            | Command::StartSlot { pool, .. }
+            | Command::StopSlot { pool, .. }
+            | Command::RecordScale { pool, .. } => Some(pool),
             _ => None,
         }
+    }
+
+    /// A scaler's command (week 7, design decision 19): start or stop a
+    /// pool's slot, or record a scale step. The only commands a scaler's
+    /// token may issue, and only the admin token issues them besides.
+    pub fn is_scaler(&self) -> bool {
+        matches!(
+            self,
+            Command::StartSlot { .. } | Command::StopSlot { .. } | Command::RecordScale { .. }
+        )
     }
 
     /// A pool command, on a pool's stream (week 7, design decision 19).
