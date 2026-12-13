@@ -425,6 +425,61 @@ async fn the_board_ceiling_refuses_a_start_past_it() {
     board.assert_projection_exact().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_racing_starts_never_pass_the_ceiling_together() {
+    let board = board(Some(2)).await;
+    let (status, started) = board.start(&board.scaler, "classifiers", 1).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    for round in 0..5 {
+        // One worker runs and the ceiling is 2: of two new slots started
+        // at once, from two pools, only one gets in.
+        let start = |uri: &'static str| {
+            let router = board.router.clone();
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {}", board.scaler))
+                .body(Body::empty())
+                .unwrap();
+            tokio::spawn(async move {
+                let response = router.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            })
+        };
+        let one = start("/pools/classifiers/slots/2/start");
+        let two = start("/pools/metered/slots/1/start");
+        let (one, two) = (one.await.unwrap(), two.await.unwrap());
+        let won = [&one, &two]
+            .iter()
+            .filter(|(status, _)| *status == StatusCode::CREATED)
+            .count();
+        assert_eq!(won, 1, "round {round}: {one:?} {two:?}");
+        for (status, body) in [&one, &two] {
+            assert!(
+                *status == StatusCode::CREATED || body["error"]["rule"] == "pool.capped",
+                "{status} {body}"
+            );
+        }
+        // Stop whichever got in, for the next round.
+        let (pool, slot) = if one.0 == StatusCode::CREATED {
+            ("classifiers", 2)
+        } else {
+            ("metered", 1)
+        };
+        let (status, stopped) = board
+            .post(
+                &format!("/pools/{pool}/slots/{slot}/stop"),
+                &board.scaler,
+                json!({ "reason": "next round" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{stopped}");
+    }
+    board.assert_projection_exact().await;
+}
+
 #[tokio::test]
 async fn a_spent_budget_refuses_a_start_until_the_next_day() {
     let board = board(None).await;

@@ -244,6 +244,10 @@ pub struct App {
     /// (`board serve --max-scaled`, week 7, day 6): a safety net, not
     /// board state.
     max_scaled: Option<u32>,
+    /// Slot starts run one at a time: each counts the scaled workers and
+    /// the pool's budget, then registers or enables its worker, and no
+    /// other start may count in between (week 7, day 6).
+    slot_starts: Arc<tokio::sync::Mutex<()>>,
     /// What each pool's provider last said it has room for, as its scaler
     /// reported it: a fact about a machine, kept in memory only.
     capacities: Arc<crate::pools::Capacities>,
@@ -412,6 +416,7 @@ impl App {
             trace_ui: None,
             presence: Arc::new(Presence::default()),
             max_scaled: None,
+            slot_starts: Arc::new(tokio::sync::Mutex::new(())),
             capacities: Arc::new(crate::pools::Capacities::default()),
             tracer: None,
             trace_roots: Arc::new(tokio::sync::Mutex::new(())),
@@ -540,6 +545,12 @@ impl App {
     /// The people who may create task types and change rungs.
     pub fn admins(&self) -> &[String] {
         &self.admins
+    }
+
+    /// Serialise slot starts, so the ceiling and the budget they check
+    /// still hold when they register.
+    pub(crate) async fn slot_start_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.slot_starts.lock().await
     }
 
     /// Serialise policy commands.

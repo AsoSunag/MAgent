@@ -325,6 +325,9 @@ impl App {
         slot: u32,
         now: OffsetDateTime,
     ) -> Result<Outcome, HandleError> {
+        // Held until the worker runs: two starts must not both count the
+        // same room under the ceiling or the budget, then both register.
+        let _starting = self.slot_start_lock().await;
         let existing = match self.slot_worker(pool, slot).await? {
             Ok(existing) => existing,
             Err(reason) => {
