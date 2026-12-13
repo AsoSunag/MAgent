@@ -232,6 +232,82 @@ fn only_the_claim_kinds_may_claim() {
     );
 }
 
+/// Design decision 20: an agent takes a person's copilot request whatever
+/// the type's claim rule and its own capabilities, since the person's right
+/// to the task was checked when they asked and only the person submits. It
+/// must still be an active agent worker.
+#[test]
+fn a_copilot_claim_needs_an_active_agent_not_the_types_claim_rule() {
+    let people_only =
+        Policy::from_yaml(&NOTES.replace("kinds: [agent]", "kinds: [human]").replace(
+            "  workers: [listed-capable, listed-incapable]\n",
+            "  workers: [gautier]\n",
+        ))
+        .expect("people-only policy loads");
+    let task = task(TaskState::Queued);
+    let copilot = Command::Claim {
+        target: ClaimTarget::Copilot { id: task.id },
+    };
+    // Not a kind the type lets claim, not in its worker list, and without
+    // the type among its capabilities: a plain claim is refused, a copilot
+    // claim allowed.
+    let helper = worker("helper", &["other"]);
+    denied(
+        authorize(
+            &claim(&task),
+            &agent(&helper),
+            Some(&task),
+            &people_only,
+            Some(&helper),
+        ),
+        DenyRule::ActorKind,
+    );
+    assert!(
+        authorize(
+            &copilot,
+            &agent(&helper),
+            Some(&task),
+            &people_only,
+            Some(&helper)
+        )
+        .is_allowed()
+    );
+
+    // Still an active, registered agent.
+    let disabled = Worker {
+        status: WorkerStatus::Disabled,
+        ..helper.clone()
+    };
+    denied(
+        authorize(
+            &copilot,
+            &agent(&helper),
+            Some(&task),
+            &people_only,
+            Some(&disabled),
+        ),
+        DenyRule::WorkerDisabled,
+    );
+    denied(
+        authorize(&copilot, &agent(&helper), Some(&task), &people_only, None),
+        DenyRule::UnknownWorker,
+    );
+    let record = Worker {
+        kind: WorkerKind::Human,
+        ..worker("gautier", &["notes"])
+    };
+    denied(
+        authorize(
+            &copilot,
+            &record.actor(),
+            Some(&task),
+            &people_only,
+            Some(&record),
+        ),
+        DenyRule::ActorKind,
+    );
+}
+
 #[test]
 fn an_agent_needs_a_registered_active_worker() {
     let policy = policy();
