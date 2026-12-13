@@ -247,8 +247,16 @@ describe("the configuration", () => {
       once: false,
       fakeModels: false,
       threshold: 0.7,
+      copilot: false,
+      copilotIdleMs: 300_000,
     });
     expect(DEFAULT_MODEL).toBe("claude-opus-5-5");
+  });
+
+  it("takes copilot requests with --copilot", () => {
+    const config = loadConfig(env, ["--copilot", "--copilot-idle-s", "60"], "/repo");
+    expect([config.copilot, config.copilotIdleMs]).toEqual([true, 60_000]);
+    expect(() => loadConfig(env, ["--copilot-idle-s", "0"], "/repo")).toThrow(/positive integer/);
   });
 
   it("takes the model from RELEASE_NOTES_MODEL", () => {

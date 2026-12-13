@@ -275,8 +275,8 @@ impl Store {
         let tasks: BTreeMap<String, TaskRow> = folded
             .tasks
             .values()
-            .map(|task| (task.id.to_string(), TaskRow::from(task)))
-            .collect();
+            .map(|task| Ok((task.id.to_string(), TaskRow::try_from(task)?)))
+            .collect::<Result<_, StoreError>>()?;
         let workers: BTreeMap<String, WorkerRow> = folded
             .workers
             .values()

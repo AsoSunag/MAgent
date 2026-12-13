@@ -6,6 +6,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { BoardError, type BoardClient, type Claim } from "./client.js";
+import { converse, type Copilot } from "./copilot.js";
 import type { Drafter } from "./drafter.js";
 import { attr, invokeAgent, type OpenSpan, Tracing } from "./otel.js";
 import { drafterRole, DRAFT_TYPE, type Role } from "./roles.js";
@@ -27,7 +28,9 @@ export type Outcome =
   /** The work or the submit failed; the lease was released. */
   | { kind: "failed"; taskId: string; error: unknown }
   /** The worker was asked to stop; the lease was released. */
-  | { kind: "stopped"; taskId: string };
+  | { kind: "stopped"; taskId: string }
+  /** A copilot session whose person went quiet; the lease was released. */
+  | { kind: "ended"; taskId: string; reason: string };
 
 /** The client, and the role to perform: a `role`, or a `drafter` for the drafter role. */
 export type WorkerOptions = {
@@ -39,7 +42,17 @@ export type WorkerOptions = {
   agent?: string;
   /** The model the role asks, for its spans; none for code. */
   model?: string;
+  /**
+   * Take people's copilot requests first (week 7, day 7), and work them
+   * with this copilot; queued tasks as before otherwise.
+   */
+  copilot?: Copilot;
+  /** How long a copilot waits on a quiet person before it asks, then leaves; COPILOT_IDLE_MS by default. */
+  copilotIdleMs?: number;
 } & ({ role: Role } | { drafter: Drafter });
+
+/** The pools' default idle time (`scale.idle_seconds`). */
+export const COPILOT_IDLE_MS = 300_000;
 
 function roleOf(options: WorkerOptions): Role {
   return "role" in options ? options.role : drafterRole(options.drafter);
@@ -54,10 +67,15 @@ export async function workOne(
   const role = roleOf(options);
   const log = options.log ?? (() => undefined);
 
-  const claim = await client.claimNext(role.taskType);
+  const claim = await client.claimNext(role.taskType, { copilot: options.copilot !== undefined });
   if (claim === null) return { kind: "idle" };
   const { task, lease } = claim;
-  log(`claimed ${task.id} (lease ${lease.id}, ${claim.leaseMs} ms)`);
+  const copilot =
+    options.copilot !== undefined && task.copilot !== undefined
+      ? { copilot: options.copilot, idleMs: options.copilotIdleMs ?? COPILOT_IDLE_MS }
+      : undefined;
+  const as = copilot === undefined ? "" : ` as ${task.copilot?.person ?? "?"}'s copilot`;
+  log(`claimed ${task.id} (lease ${lease.id}, ${claim.leaseMs} ms)${as}`);
 
   // The agent's work on the claim is one span below the board's claim
   // span; the submit carries it, so the board's submit span is its child.
@@ -71,7 +89,7 @@ export async function workOne(
       [attr.WORKER_VERSION]: role.version,
     },
   });
-  const outcome = await workClaim(client, role, claim, span, stop, log);
+  const outcome = await workClaim(client, role, claim, span, stop, log, copilot);
   span.end(
     outcome.kind,
     outcome.kind === "failed"
@@ -88,6 +106,7 @@ async function workClaim(
   span: OpenSpan,
   stop: AbortSignal,
   log: (line: string) => void,
+  copilot?: { copilot: Copilot; idleMs: number },
 ): Promise<Outcome> {
   const { task, lease } = claim;
 
@@ -99,6 +118,14 @@ async function workClaim(
 
   const signal = AbortSignal.any([keeper.lost, stop]);
   try {
+    if (copilot !== undefined) {
+      // The person submits, not the worker: the chat runs until the board
+      // ends the lease, which throws, or the person goes quiet.
+      await converse(client, copilot.copilot, claim, copilot.idleMs, signal, log);
+      await keeper.stop();
+      await releaseQuietly(client, lease.id, log);
+      return { kind: "ended", taskId: task.id, reason: "the person went quiet" };
+    }
     const result = await role.perform({ task, depResults: claim.depResults, signal });
     signal.throwIfAborted();
     // No heartbeat may race the submit: the board would refuse it once the
@@ -114,6 +141,14 @@ async function workClaim(
     return { kind: "submitted", taskId: task.id, state };
   } catch (error) {
     await keeper.stop();
+    if (copilot !== undefined && !stop.aborted) {
+      // The lease ended under the chat: the person may have submitted.
+      const submitted = await submittedBy(client, task.id, lease.worker);
+      if (submitted !== undefined) {
+        log(`${task.id}: the person submitted it: ${submitted}`);
+        return { kind: "submitted", taskId: task.id, state: submitted };
+      }
+    }
     const lost = keeper.lostReason();
     if (lost !== undefined) {
       log(`lost ${task.id}: ${lost}`);
@@ -233,6 +268,17 @@ class LeaseKeeper {
     this.stopped = true;
     clearTimeout(this.timer);
     this.controller.abort(new Error(`lease lost: ${reason}`));
+  }
+}
+
+/** The task's state, if `worker`'s claim ended in a submission. */
+async function submittedBy(client: BoardClient, id: string, worker: string): Promise<TaskState | undefined> {
+  try {
+    const task = await client.task(id);
+    const after = task.state === "awaiting_approval" || task.state === "done";
+    return after && task.submission?.worker === worker ? task.state : undefined;
+  } catch {
+    return undefined;
   }
 }
 

@@ -20,7 +20,8 @@ macro_rules! select_tasks {
     ($tail:literal) => {
         concat!(
             "SELECT id, task_type, title, inputs, deps, parent, state, priority, source, ",
-            "idempotency_key, created_by, holder, submission, feedback, version, requires FROM tasks ",
+            "idempotency_key, created_by, holder, submission, feedback, version, requires, copilot, ",
+            "copilot_waiting_ns FROM tasks ",
             $tail
         )
     };
@@ -66,6 +67,7 @@ macro_rules! select_pools {
 
 mod error;
 mod join_codes;
+mod messages;
 mod policies;
 mod pools;
 mod replay;
@@ -77,6 +79,7 @@ mod transcripts;
 mod workers;
 
 pub use error::StoreError;
+pub use messages::{ChatMessage, MAX_MESSAGE_BYTES};
 pub use policies::AppendedPolicy;
 pub use pools::AppendedPool;
 pub use replay::{ProjectionDiff, Rebuilt};

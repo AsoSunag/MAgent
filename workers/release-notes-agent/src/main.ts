@@ -3,6 +3,7 @@
 
 import { BoardClient } from "./client.js";
 import { ConfigError, USAGE, loadConfig } from "./config.js";
+import { claudeTalk, roleCopilot } from "./copilot.js";
 import { Tracing } from "./otel.js";
 import { roleFor } from "./role-for.js";
 import { describe, run } from "./worker.js";
@@ -61,6 +62,15 @@ async function main(): Promise<number> {
         ...(config.fakeModels || config.model === undefined ? {} : { model: config.model }),
         pollMs: config.pollMs,
         once: config.once,
+        ...(config.copilot
+          ? {
+              copilot: roleCopilot(
+                role,
+                config.fakeModels || config.model === undefined ? undefined : claudeTalk(config.model),
+              ),
+              copilotIdleMs: config.copilotIdleMs,
+            }
+          : {}),
       },
       stop.signal,
     );

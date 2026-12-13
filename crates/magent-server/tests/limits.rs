@@ -400,6 +400,45 @@ async fn demand_names_the_binding_limit_and_the_report_records_it_once() {
     board.assert_projection_exact().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_overlapping_reports_record_a_change_once() {
+    let board = board(None).await;
+    for _ in 0..3 {
+        board.classify().await;
+    }
+    for round in 0..5 {
+        // Two reports at once, from the scaler and from an admin: only one
+        // records the change, whichever binds after it.
+        let fits = if round % 2 == 0 { 1 } else { 3 };
+        let (one, two) = tokio::join!(
+            board.report("classifiers", 0, fits),
+            board.post(
+                "/pools/classifiers/capacity",
+                &board.admin,
+                json!({ "running": 0, "fits": fits }),
+            ),
+        );
+        assert_eq!(one.0, StatusCode::OK, "{}", one.1);
+        assert_eq!(two.0, StatusCode::OK, "{}", two.1);
+        let (first, second) = (kinds(&one.1["events"]), kinds(&two.1["events"]));
+        let recorded = first.len() + second.len();
+        assert_eq!(recorded, 1, "round {round}: {} {}", one.1, two.1);
+    }
+    let pool = board.pool("classifiers").await;
+    assert_eq!(
+        kinds(&pool["events"]),
+        [
+            "pool_created",
+            "pool_capped",
+            "pool_uncapped",
+            "pool_capped",
+            "pool_uncapped",
+            "pool_capped"
+        ]
+    );
+    board.assert_projection_exact().await;
+}
+
 #[tokio::test]
 async fn the_board_ceiling_refuses_a_start_past_it() {
     let board = board(Some(1)).await;

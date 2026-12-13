@@ -4,7 +4,15 @@
 import type { z } from "zod";
 
 import { TRACEPARENT } from "./otel.js";
-import { CommandBody, type DepResult, ErrorBody, Lease, Task } from "./schemas.js";
+import {
+  ChatMessage,
+  CommandBody,
+  type DepResult,
+  ErrorBody,
+  Lease,
+  MessagesBody,
+  Task,
+} from "./schemas.js";
 
 /** A refusal or failure the board answered with its error body. */
 export class BoardError extends Error {
@@ -67,14 +75,43 @@ export class BoardClient {
     this.fetch = options.fetch ?? globalThis.fetch;
   }
 
-  /** Claim the next queued task of a type; `null` when none is queued (204). */
-  async claimNext(taskType: string): Promise<Claim | null> {
+  /**
+   * Claim the next queued task of a type; `null` when none is queued (204).
+   * With `copilot`, a person's copilot request whose labels this worker
+   * meets comes first (week 7, day 7): the claim's task then names the
+   * person in `copilot`.
+   */
+  async claimNext(taskType: string, options: { copilot?: boolean } = {}): Promise<Claim | null> {
     const body = await this.command("POST", "/tasks/claim", {
       task_type: taskType,
       version: this.version,
+      ...(options.copilot === true ? { modes: ["copilot", "auto"] } : {}),
     });
     if (body === null) return null;
     return claimOf(body);
+  }
+
+  /**
+   * A copilot chat's messages after `after`; with none yet, the board
+   * waits up to `waitSeconds` (25 at most) for one.
+   */
+  async messages(lease: string, after: number, waitSeconds = 0, signal?: AbortSignal): Promise<ChatMessage[]> {
+    const query = `after=${String(after)}&wait=${String(waitSeconds)}`;
+    const path = `/leases/${encodeURIComponent(lease)}/messages?${query}`;
+    const body = await this.request("GET", path, undefined, MessagesBody, undefined, signal);
+    return body?.messages ?? [];
+  }
+
+  /** Say something in a copilot chat, and maybe propose a result. */
+  async say(lease: string, body: string, proposal?: unknown): Promise<ChatMessage> {
+    const message = await this.request(
+      "POST",
+      `/leases/${encodeURIComponent(lease)}/messages`,
+      { body, ...(proposal === undefined ? {} : { proposal }) },
+      ChatMessage,
+    );
+    if (message === null) throw new Error("the board answered a message with no body");
+    return message;
   }
 
   /** Keep a lease alive; the first heartbeat starts the task. */
@@ -132,10 +169,12 @@ export class BoardClient {
     body: unknown,
     schema: S,
     traceparent?: string,
+    signal?: AbortSignal,
   ): Promise<z.infer<S> | null> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
     if (traceparent !== undefined) headers[TRACEPARENT] = traceparent;
     const init: RequestInit = { method, headers };
+    if (signal !== undefined) init.signal = signal;
     if (body !== undefined) {
       headers["content-type"] = "application/json";
       init.body = JSON.stringify(body);

@@ -7,6 +7,9 @@
 // `board approve` and `board reject` call, so the board's rules hold: only
 // people, never their own result. A resubmitted result shows what changed
 // since the submission before it.
+//
+// A queued task offers "Claim a worker as copilot" (week 7, day 7): the
+// copilot panel in copilot.ts holds the request, then the chat.
 
 import { ApiError, type Actor, type BoardEvent, type Task } from "../api";
 import { diffStat, lineDiff } from "../diff";
@@ -14,6 +17,7 @@ import { h, replace } from "../dom";
 import { actorLabel, ago, eventDetail, eventName, fullTime, pretty, resultText } from "../format";
 import { href } from "../router";
 import type { Ctx, View } from "./context";
+import { copilotPanel } from "./copilot";
 import { createdAgo, stateChip, typeChip, updatedLabel } from "./parts";
 /** The result the task holds now: the latest submit's, unless a reject sent it back. */
 export function currentResult(events: readonly BoardEvent[]): { result: unknown; event: BoardEvent } | null {
@@ -62,12 +66,13 @@ export function taskView(ctx: Ctx, main: HTMLElement, id: string): View {
   const head = h("header", { class: "task-header" });
   const left = h("div", { class: "stack" });
   const decision = h("div");
+  const copilot = copilotPanel(ctx, () => refresh());
   const history = h("section", { class: "card", attrs: { "aria-labelledby": "history-title" } });
   replace(
     main,
     h("a", { class: "back", attrs: { href: href({ view: "inbox" }) } }, "← Inbox"),
     head,
-    h("div", { class: "detail-grid" }, h("div", { class: "stack" }, left, decision), history),
+    h("div", { class: "detail-grid" }, h("div", { class: "stack" }, left, copilot.el, decision), history),
     h("p", { class: "muted small" }, updated.el),
   );
   let tab: Tab | null = null;
@@ -92,6 +97,7 @@ export function taskView(ctx: Ctx, main: HTMLElement, id: string): View {
     const [task, events] = await Promise.all([ctx.api.task(id), ctx.api.events(id), findTrace()]);
     drawHeader(task);
     drawLeft(task, events);
+    await copilot.update(task);
     const key = `${task.id}@${task.version}`;
     if (key !== decidedFor) {
       decidedFor = key;
@@ -352,7 +358,12 @@ export function taskView(ctx: Ctx, main: HTMLElement, id: string): View {
     );
   }
 
-  return { refresh };
+  return {
+    refresh,
+    dispose() {
+      copilot.dispose();
+    },
+  };
 }
 
 function untrustedNote(): HTMLElement {

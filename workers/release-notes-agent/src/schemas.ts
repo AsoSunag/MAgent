@@ -52,8 +52,31 @@ export const Task = z.object({
     .optional(),
   /** The latest rejection's feedback, for the next claimer. */
   feedback: z.string().optional(),
+  /**
+   * A person's copilot request (week 7, day 7): the person, when they asked,
+   * and the worker that took it, once one has.
+   */
+  copilot: z.object({ person: z.string(), requested_at: Time, worker: z.string().optional() }).optional(),
 });
 export type Task = z.infer<typeof Task>;
+
+/** One message of a copilot chat (week 7, day 7). */
+export const ChatMessage = z.object({
+  /** Its place in the chat: later messages have larger numbers. */
+  seq: z.number().int(),
+  lease: z.string(),
+  task: z.string(),
+  at: Time,
+  author: z.enum(["person", "worker"]),
+  /** The person's id or the worker's. */
+  name: z.string(),
+  body: z.string(),
+  /** A result the worker proposes, which the person may submit. */
+  proposal: z.unknown().optional(),
+});
+export type ChatMessage = z.infer<typeof ChatMessage>;
+
+export const MessagesBody = z.object({ messages: z.array(ChatMessage) });
 
 /** One event. `kind.type` names it; the rest of `kind` is its payload. */
 export const Event = z.object({

@@ -76,6 +76,9 @@ pub enum DenyRule {
     /// or the board runs as many scaled workers as `--max-scaled` allows
     /// (week 7, day 6).
     PoolCapped,
+    /// A copilot request's cancel by anyone but the person who made it or
+    /// an admin (week 7, day 7).
+    NotRequester,
 }
 
 impl DenyRule {
@@ -102,6 +105,7 @@ impl DenyRule {
             DenyRule::NotScaler => "pool.not_scaler",
             DenyRule::InvalidSlot => "pool.slot",
             DenyRule::PoolCapped => "pool.capped",
+            DenyRule::NotRequester => "copilot.not_requester",
         }
     }
 
@@ -388,9 +392,34 @@ fn check(
             ),
         ));
     }
+    // Week 7, day 7: any active agent worker may take a person's copilot
+    // request; its labels are matched against the task by `decide`, and
+    // the person's right to the task was checked when they asked.
+    if let Command::Claim { target } = command
+        && target.is_copilot()
+    {
+        return check_copilot_claim(actor, worker);
+    }
     // A claim's rights depend on the type, not on which task of it.
     if let Command::Claim { .. } = command {
         return check_may_claim(actor, policy, worker);
+    }
+    if let Command::RequestCopilot { .. } = command {
+        return check_copilot_request(actor, policy, worker);
+    }
+    if let Command::CancelCopilotRequest { .. } = command {
+        let task = task.expect("a task command reaches here with its task");
+        let requester = task.copilot.as_ref().map(|c| c.person.as_str());
+        return match (actor, requester) {
+            _ if scope == Scope::Admin => Ok(()),
+            (Actor::Human { id, .. }, Some(person)) if id == person => Ok(()),
+            // No request to cancel: decide says so.
+            (_, None) => Ok(()),
+            _ => Err(Denial::new(
+                DenyRule::NotRequester,
+                "only the person who asked for a copilot, or an admin, cancels the request",
+            )),
+        };
     }
 
     let worker = known_worker(actor, worker)?;
@@ -422,11 +451,23 @@ fn check(
         // Any actor the board knows may comment; an agent's worker was
         // checked above.
         Command::Comment { .. } => return Ok(()),
+        // Week 7, day 7: the agent working a person's task as their
+        // copilot keeps the lease and may end it, whatever kinds the type
+        // lets claim; its submit is refused by `decide`, which says why.
+        Command::Heartbeat { .. } | Command::Release { .. } | Command::Submit { .. }
+            if copilot_holder(actor, task) =>
+        {
+            return Ok(());
+        }
         // A claim returned above, through check_may_claim.
         Command::Claim { .. }
         | Command::Heartbeat { .. }
         | Command::Release { .. }
         | Command::Submit { .. } => &policy.claim().kinds,
+        // Copilot requests returned above.
+        Command::RequestCopilot { .. } | Command::CancelCopilotRequest { .. } => {
+            unreachable!("returned above")
+        }
         Command::ExpireLease { .. } | Command::ExpireTranscript { .. } => &[ActorKind::System],
         Command::Approve { .. } | Command::Reject { .. } => &policy.approve().kinds,
         // check_scope keeps these to admins; they name no task type.
@@ -486,6 +527,8 @@ fn check(
         // Update and cancel returned after the creator check, a claim
         // before the actor kind.
         Command::Claim { .. }
+        | Command::RequestCopilot { .. }
+        | Command::CancelCopilotRequest { .. }
         | Command::Update { .. }
         | Command::Cancel { .. }
         | Command::Comment { .. }
@@ -569,6 +612,80 @@ fn check_may_claim(actor: &Actor, policy: &Policy, worker: Option<&Worker>) -> R
     let worker = worker
         .ok_or_else(|| Denial::new(DenyRule::UnknownWorker, "a claim needs a registered worker"))?;
     check_claim(policy, worker)
+}
+
+/// Is `actor` the agent working `task` as a person's copilot (week 7, day
+/// 7)?
+fn copilot_holder(actor: &Actor, task: Option<&Task>) -> bool {
+    let holder = task
+        .and_then(|t| t.copilot.as_ref())
+        .and_then(|c| c.worker.as_ref());
+    matches!(actor, Actor::Agent { worker, .. } if Some(worker) == holder)
+}
+
+/// A claim of a person's copilot request (week 7, day 7): an active agent
+/// worker, whatever its capabilities; `decide` matches its labels.
+fn check_copilot_claim(actor: &Actor, worker: Option<&Worker>) -> Result<(), Denial> {
+    known_worker(actor, worker)?;
+    if actor.kind() != ActorKind::Agent {
+        return Err(Denial::new(
+            DenyRule::ActorKind,
+            format!(
+                "{} actors cannot take a copilot request: only an agent worker can",
+                actor.kind().as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// May the person `actor` ask for a copilot on a task of the policy's type
+/// (week 7, day 7)? Only if they may claim it themselves: the type lets
+/// people claim, and `worker`, one of their own `human` or `copilot`
+/// records, passes the claim check both ways. A person signed in to the
+/// web UI acts through no record, so the handler passes theirs.
+fn check_copilot_request(
+    actor: &Actor,
+    policy: &Policy,
+    worker: Option<&Worker>,
+) -> Result<(), Denial> {
+    let Actor::Human { id, .. } = actor else {
+        return Err(Denial::new(
+            DenyRule::ActorKind,
+            format!(
+                "{} actors cannot ask for a copilot: only a person can",
+                actor.kind().as_str()
+            ),
+        ));
+    };
+    let record = match actor.worker() {
+        Some(_) => known_worker(actor, worker)?,
+        None => worker.filter(|w| {
+            w.owner == *id
+                && matches!(w.kind, WorkerKind::Human | WorkerKind::Copilot)
+                && w.status == WorkerStatus::Active
+        }),
+    };
+    if !policy.claim().kinds.contains(&ActorKind::Human) {
+        return Err(Denial::new(
+            DenyRule::ActorKind,
+            format!(
+                "people cannot claim {} tasks, so no one can ask for a copilot on one",
+                policy.task_type()
+            ),
+        ));
+    }
+    let record = record.ok_or_else(|| {
+        Denial::new(
+            DenyRule::UnknownWorker,
+            format!(
+                "a copilot request needs a person who may claim {} tasks themselves: \
+                 {id} has no active human worker record",
+                policy.task_type()
+            ),
+        )
+    })?;
+    check_claim(policy, record)
 }
 
 /// A claim is checked both ways: the type's policy must allow the worker,

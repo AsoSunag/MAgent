@@ -23,9 +23,13 @@ export interface Config {
   once: boolean;
   /** The classifier's threshold: below it, a step stays a chore. */
   threshold: number;
+  /** --copilot: take people's copilot requests first (week 7, day 7). */
+  copilot: boolean;
+  /** How long a copilot waits on a quiet person before it asks, then leaves. */
+  copilotIdleMs: number;
 }
 
-export const USAGE = `Usage: release-notes-agent [--role ROLE] [--once] [--poll-ms N] [--repo DIR]
+export const USAGE = `Usage: release-notes-agent [--role ROLE] [--once] [--poll-ms N] [--repo DIR] [--copilot]
 
 Claims tasks of one type from the board, works them and submits the results.
 Stop it with Ctrl-C: a task in hand is released. Roles:
@@ -63,7 +67,11 @@ Options:
   --once        work one task (or find none) and exit
   --insecure    same as BOARD_INSECURE=1
   --poll-ms N   wait N ms between claims when nothing is queued (default 5000)
-  --repo DIR    same as RELEASE_NOTES_REPO`;
+  --repo DIR    same as RELEASE_NOTES_REPO
+  --copilot     also take people's copilot requests, before queued tasks: chat with the
+                person in the task view, propose the role's result, and let them submit it
+  --copilot-idle-s N  ask a quiet person once after N seconds, then hand the task back
+                after N more; match the pool's scale.idle_seconds (default 300)`;
 
 export class ConfigError extends Error {
   override readonly name = "ConfigError";
@@ -96,6 +104,8 @@ export function loadConfig(
     once: false,
     fakeModels: fakeModelsOn(env),
     threshold: thresholdFrom(env),
+    copilot: false,
+    copilotIdleMs: 300_000,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -119,6 +129,15 @@ export function loadConfig(
       case "--repo":
         config.repo = value();
         break;
+      case "--copilot":
+        config.copilot = true;
+        break;
+      case "--copilot-idle-s": {
+        const s = Number(value());
+        if (!Number.isInteger(s) || s < 1) throw new ConfigError("--copilot-idle-s must be a positive integer");
+        config.copilotIdleMs = s * 1000;
+        break;
+      }
       case "--role": {
         const role = value();
         if (!isRoleName(role)) {

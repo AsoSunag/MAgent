@@ -23,7 +23,7 @@ mod otel;
 mod output;
 mod policy;
 mod pool;
-mod redact;
+use magent_server::redact;
 mod remote;
 mod replay;
 mod scale;
