@@ -17,11 +17,16 @@
 //! | `GET /tasks/{id}/events`     | the task's events, refusals included      |
 //! | `GET /tasks/{id}/trace`      | the task's run and its trace id, once tracing has one |
 //! | `GET /inbox`                 | what the token may `claim` and `review`, newest first |
-//! | `POST /tasks/claim`          | claim the next queued task of a type; 201, or 204 if none |
-//! | `POST /tasks/{id}/claim`     | claim one task; 201                       |
+//! | `POST /tasks/claim`          | claim the next queued task of a type; 201, or 204 if none; `modes: [copilot, auto]` takes a copilot request first |
+//! | `POST /tasks/{id}/claim`     | claim one task; 201; `mode: copilot` takes its copilot request |
+//! | `GET /tasks/{id}/copilot`    | where the task's copilot request stands, or `null` |
+//! | `POST /tasks/{id}/copilot`   | a person asks for a worker as copilot; the queued task is held for them; 201 |
+//! | `POST /tasks/{id}/copilot/cancel` | withdraw a request no worker took, with an optional `reason` |
+//! | `GET /leases/{id}/messages`  | a copilot chat after `?after=`, waiting up to `?wait=` seconds (25 at most) for news; its person and worker only |
+//! | `POST /leases/{id}/messages` | say something in a copilot chat; the worker may add a `proposal`; 201 |
 //! | `POST /leases/{id}/heartbeat`| keep a lease alive; the first starts the task |
 //! | `POST /leases/{id}/release`  | hand the task back to the queue           |
-//! | `POST /leases/{id}/submit`   | submit the `result`, attaching the confirmed `transcripts` |
+//! | `POST /leases/{id}/submit`   | submit the `result`, attaching the confirmed `transcripts`, and with `chat: true` a copilot chat |
 //! | `POST /leases/{id}/transcripts` | upload a redacted transcript, with the claim's upload token; 201 |
 //! | `GET /leases/{id}/transcripts`  | the claim's uploads, for its holder     |
 //! | `GET /tasks/{id}/transcripts`   | the transcripts attached to a task, for its readers |
