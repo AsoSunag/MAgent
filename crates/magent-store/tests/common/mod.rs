@@ -18,6 +18,7 @@ pub const T0: OffsetDateTime = datetime!(2026-12-08 09:00 UTC);
 pub const TASK_TYPE: &str = "release-notes.draft";
 pub const POLICY: TypePolicy = TypePolicy {
     requires: magent_core::Selector::EMPTY,
+    max_concurrent: None,
     lease_seconds: 300,
     autonomy: Autonomy::L2,
 };

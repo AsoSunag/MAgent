@@ -42,6 +42,7 @@ fn repo_policies_load() {
         policy.type_policy(),
         TypePolicy {
             requires: magent_core::Selector::EMPTY,
+            max_concurrent: None,
             lease_seconds: 300,
             autonomy: Autonomy::L2
         }
@@ -509,4 +510,28 @@ fn a_scaler_never_creates_or_claims_a_task() {
     assert!(err.contains("create.kinds"), "{err}");
     let err = Policy::from_yaml(&file("human", "agent, scaler")).unwrap_err();
     assert!(err.contains("claim.kinds"), "{err}");
+}
+
+/// Week 7, day 6: `claim.max_concurrent` caps a type's claims at once. It
+/// loads into the type policy the claim decision reads, is written back by
+/// export, is absent from a policy that has none, and is at least 1.
+#[test]
+fn claim_max_concurrent_loads_checks_and_exports() {
+    let file = |max: &str| {
+        format!(
+            "type: release-notes.collect\nautonomy: L2\ncreate:\n  kinds: [human]\n\
+             claim:\n  kinds: [agent]\n{max}lease_seconds: 300\n\
+             input_schema:\n  type: object\n"
+        )
+    };
+    let policy = Policy::from_yaml(&file("  max_concurrent: 2\n")).expect("loads");
+    assert_eq!(policy.claim().max_concurrent, Some(2));
+    assert_eq!(policy.type_policy().max_concurrent, Some(2));
+    assert_eq!(policy.doc()["claim"]["max_concurrent"], json!(2));
+    assert!(policy.to_yaml().contains("max_concurrent: 2"));
+    let none = Policy::from_yaml(&file("")).expect("loads");
+    assert_eq!(none.type_policy().max_concurrent, None);
+    assert!(none.doc()["claim"].get("max_concurrent").is_none());
+    let err = Policy::from_yaml(&file("  max_concurrent: 0\n")).unwrap_err();
+    assert!(err.contains("claim.max_concurrent"), "{err}");
 }

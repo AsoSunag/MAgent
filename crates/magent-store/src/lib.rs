@@ -81,6 +81,9 @@ pub use policies::AppendedPolicy;
 pub use pools::AppendedPool;
 pub use replay::{ProjectionDiff, Rebuilt};
 pub use sessions::StoredSession;
-pub use store::{Appended, NewChild, NewEvent, QUEUE_WINDOW, SampleGuard, Store, run_cancelled};
+pub use store::{
+    Appended, ConcurrencyGuard, Guards, NewChild, NewEvent, QUEUE_WINDOW, SampleGuard, Store,
+    run_cancelled,
+};
 pub use transcripts::{StoredTranscript, UploadGrant};
 pub use workers::{AppendedWorker, StoredToken, TokenOwner, WORKER_DISABLED};

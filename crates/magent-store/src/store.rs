@@ -63,6 +63,28 @@ pub struct SampleGuard {
     pub prior: u64,
 }
 
+/// What a claim expects of its type's concurrency (week 7, day 6): no more
+/// than `max` tasks of the type claimed or in progress before it. The
+/// append counts them again inside its transaction, where writes are one at
+/// a time, and fails with [`StoreError::ConcurrencyCap`] if claims landed
+/// in between, so two claims racing cannot both pass the limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConcurrencyGuard {
+    pub task_type: String,
+    pub max: u32,
+}
+
+/// What an append checks inside its transaction before it writes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Guards {
+    pub sample: Option<SampleGuard>,
+    pub concurrency: Option<ConcurrencyGuard>,
+}
+
+/// How many tasks of a type are claimed or in progress.
+const COUNT_HELD: &str =
+    "SELECT COUNT(*) FROM tasks WHERE task_type = ? AND state IN ('claimed', 'in_progress')";
+
 /// How many queued tasks a claim of the next task reads at a time while it
 /// looks for one the worker's labels match (week 7).
 pub const QUEUE_WINDOW: i64 = 200;
@@ -291,11 +313,11 @@ impl Store {
         children: Vec<NewChild>,
         mint: impl FnMut() -> Ulid,
     ) -> Result<Appended, StoreError> {
-        self.append_guarded(task_id, current, events, children, mint, None)
+        self.append_guarded(task_id, current, events, children, mint, Guards::default())
             .await
     }
 
-    /// [`Store::append_with`], checking a [`SampleGuard`] first, in the same
+    /// [`Store::append_with`], checking the [`Guards`] first, in the same
     /// transaction.
     pub async fn append_guarded(
         &self,
@@ -304,7 +326,7 @@ impl Store {
         events: Vec<NewEvent>,
         children: Vec<NewChild>,
         mut mint: impl FnMut() -> Ulid,
-        guard: Option<SampleGuard>,
+        guards: Guards,
     ) -> Result<Appended, StoreError> {
         if events.is_empty() {
             return Err(StoreError::InvalidAppend("no events"));
@@ -381,7 +403,19 @@ impl Store {
         }
 
         let mut tx = self.write.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(guard) = guard {
+        if let Some(guard) = guards.concurrency {
+            let held: i64 = sqlx::query_scalar(COUNT_HELD)
+                .bind(&guard.task_type)
+                .fetch_one(&mut *tx)
+                .await?;
+            if held >= i64::from(guard.max) {
+                return Err(StoreError::ConcurrencyCap {
+                    task_type: guard.task_type,
+                    max: guard.max,
+                });
+            }
+        }
+        if let Some(guard) = guards.sample {
             let prior: i64 = sqlx::query_scalar(COUNT_L3_RESULTS)
                 .bind(&guard.task_type)
                 .fetch_one(&mut *tx)
@@ -521,6 +555,16 @@ impl Store {
         .await?
         .map(Task::try_from)
         .transpose()
+    }
+
+    /// How many tasks of `task_type` are claimed or in progress now: what
+    /// its `claim.max_concurrent` bounds (week 7, day 6).
+    pub async fn held_of_type(&self, task_type: &str) -> Result<u64, StoreError> {
+        let held: i64 = sqlx::query_scalar(COUNT_HELD)
+            .bind(task_type)
+            .fetch_one(&self.read)
+            .await?;
+        Ok(u64::try_from(held).unwrap_or(0))
     }
 
     /// The highest-priority queued task of any of `task_types` whose
@@ -1048,10 +1092,13 @@ pub(crate) async fn sync_lease(
         // Nor does it take policy events.
         | EventKind::PolicyCreated { .. }
         | EventKind::AutonomyChanged { .. }
+        | EventKind::MaxConcurrentChanged { .. }
         // Nor pool events.
         | EventKind::PoolCreated { .. }
         | EventKind::PoolChanged { .. }
-        | EventKind::PoolScaled { .. } => {}
+        | EventKind::PoolScaled { .. }
+        | EventKind::PoolCapped { .. }
+        | EventKind::PoolUncapped { .. } => {}
     }
     Ok(())
 }

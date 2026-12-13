@@ -146,6 +146,17 @@ export interface PoolDemand {
   wanted: number;
   min: number;
   max: number;
+  /** Week 7, day 6: the slots whose workers are enabled now. */
+  running?: number;
+  /** What the queue asks for before any limit, at least `min`. */
+  asked?: number;
+  /** What every limit allows: the size the scaler aims for. */
+  size?: number;
+  /** Each limit that applies, as a number of instances. */
+  limits?: Record<string, number>;
+  /** The limit holding the pool below `asked`, if one does. */
+  capped_by?: string;
+  budget?: { hours_per_day: number; used_hours: number };
 }
 
 export interface Demand {

@@ -53,6 +53,7 @@ async fn current_board(db: &Path) {
     };
     let policy = TypePolicy {
         requires: magent_core::Selector::EMPTY,
+        max_concurrent: None,
         lease_seconds: 300,
         autonomy: magent_core::Autonomy::L2,
     };

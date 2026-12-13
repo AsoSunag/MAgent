@@ -72,6 +72,10 @@ pub enum DenyRule {
     /// A slot the scaler may not use: past the pool's `max`, or a worker
     /// of that id that is not the pool's (week 7).
     InvalidSlot,
+    /// A slot start that a limit forbids: the pool's daily budget is spent,
+    /// or the board runs as many scaled workers as `--max-scaled` allows
+    /// (week 7, day 6).
+    PoolCapped,
 }
 
 impl DenyRule {
@@ -97,6 +101,7 @@ impl DenyRule {
             DenyRule::UnknownPool => "pool.unknown",
             DenyRule::NotScaler => "pool.not_scaler",
             DenyRule::InvalidSlot => "pool.slot",
+            DenyRule::PoolCapped => "pool.capped",
         }
     }
 
@@ -150,6 +155,11 @@ impl Denial {
     /// A slot the scaler may not use.
     pub fn invalid_slot(reason: impl Into<String>) -> Self {
         Denial::new(DenyRule::InvalidSlot, reason)
+    }
+
+    /// A slot start a limit forbids (week 7, day 6).
+    pub fn pool_capped(reason: impl Into<String>) -> Self {
+        Denial::new(DenyRule::PoolCapped, reason)
     }
 
     /// The `command_rejected` event that records this refusal.
@@ -427,14 +437,20 @@ fn check(
         | Command::EnableWorker { .. }
         | Command::RotateToken { .. } => return check_scope(scope, command),
         // A policy command names no task's policy: see authorize_policy.
-        Command::CreateTaskType { .. } | Command::SetRung { .. } | Command::ChangePool { .. } => {
+        Command::CreateTaskType { .. }
+        | Command::SetRung { .. }
+        | Command::SetMaxConcurrent { .. }
+        | Command::ChangePool { .. } => {
             return Err(Denial::new(
                 DenyRule::NotAdmin,
                 "a policy command is authorised by authorize_policy, against the board's admins",
             ));
         }
         // A scaler's command names no task's policy: see authorize_scaler.
-        Command::StartSlot { .. } | Command::StopSlot { .. } | Command::RecordScale { .. } => {
+        Command::StartSlot { .. }
+        | Command::StopSlot { .. }
+        | Command::RecordScale { .. }
+        | Command::ReportCapacity { .. } => {
             return Err(Denial::new(
                 DenyRule::NotScaler,
                 "a scaler's command is authorised by authorize_scaler, against its pools",
@@ -486,10 +502,12 @@ fn check(
         | Command::RotateToken { .. }
         | Command::CreateTaskType { .. }
         | Command::SetRung { .. }
+        | Command::SetMaxConcurrent { .. }
         | Command::ChangePool { .. }
         | Command::StartSlot { .. }
         | Command::StopSlot { .. }
-        | Command::RecordScale { .. } => Ok(()),
+        | Command::RecordScale { .. }
+        | Command::ReportCapacity { .. } => Ok(()),
     }
 }
 

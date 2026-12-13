@@ -1,0 +1,20 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: "vec![report, limit]"
+---
+[
+  {
+    "type": "report_capacity",
+    "pool": "drafters",
+    "running": 1,
+    "fits": 2
+  },
+  {
+    "type": "set_max_concurrent",
+    "task_type": "release-notes.collect",
+    "max": 2,
+    "reason": "the GitHub API rate limit",
+    "channel": "cli",
+    "expected_revision": 1
+  }
+]

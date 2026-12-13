@@ -247,6 +247,17 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<Counts>,
     },
+    /// A person set or cleared the type's `claim.max_concurrent` (week 7,
+    /// day 6): how many of its tasks may be claimed at once. `None` is no
+    /// limit. Records why and through which channel.
+    MaxConcurrentChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<u32>,
+        reason: String,
+        channel: String,
+    },
     /// A pool joined the board (week 7, design decision 19): the whole
     /// pool, in the shape of a pool file with every default filled in. A
     /// board seeds one per file in `pools/` that its log does not know yet;
@@ -278,6 +289,22 @@ pub enum EventKind {
         /// The size that work wanted, held between the pool's `min` and
         /// `max`.
         wanted: u32,
+    },
+    /// A limit started holding a pool below what its queue asks for (week
+    /// 7, day 6), or another limit took over: `limit` is the one that binds
+    /// now (`max`, `max_concurrent`, `provider`, `budget` or `board`),
+    /// `asked` what the queue asks for, `size` what every limit allows.
+    /// Written once when it starts, not on every look, and like
+    /// `pool_scaled` it takes no version.
+    PoolCapped {
+        limit: String,
+        asked: u32,
+        size: u32,
+    },
+    /// No limit holds the pool below what its queue asks for any more:
+    /// `limit` is the one that did.
+    PoolUncapped {
+        limit: String,
     },
     CommandRejected {
         command: Command,
@@ -313,9 +340,12 @@ impl EventKind {
             EventKind::WorkerTokenRotated { .. } => "worker_token_rotated",
             EventKind::PolicyCreated { .. } => "policy_created",
             EventKind::AutonomyChanged { .. } => "autonomy_changed",
+            EventKind::MaxConcurrentChanged { .. } => "max_concurrent_changed",
             EventKind::PoolCreated { .. } => "pool_created",
             EventKind::PoolChanged { .. } => "pool_changed",
             EventKind::PoolScaled { .. } => "pool_scaled",
+            EventKind::PoolCapped { .. } => "pool_capped",
+            EventKind::PoolUncapped { .. } => "pool_uncapped",
             EventKind::CommandRejected { .. } => "command_rejected",
         }
     }
@@ -346,23 +376,29 @@ impl EventKind {
             | EventKind::WorkerEnabled
             | EventKind::WorkerVersionChanged { .. }
             | EventKind::WorkerTokenRotated { .. } => Some(Stream::Worker),
-            EventKind::PolicyCreated { .. } | EventKind::AutonomyChanged { .. } => {
-                Some(Stream::Policy)
-            }
+            EventKind::PolicyCreated { .. }
+            | EventKind::AutonomyChanged { .. }
+            | EventKind::MaxConcurrentChanged { .. } => Some(Stream::Policy),
             EventKind::PoolCreated { .. }
             | EventKind::PoolChanged { .. }
-            | EventKind::PoolScaled { .. } => Some(Stream::Pool),
+            | EventKind::PoolScaled { .. }
+            | EventKind::PoolCapped { .. }
+            | EventKind::PoolUncapped { .. } => Some(Stream::Pool),
             EventKind::CommandRejected { .. } => None,
         }
     }
 
-    /// Every event but `command_rejected` and `pool_scaled` bumps its
+    /// Every event but `command_rejected` and the scaler's records
+    /// (`pool_scaled`, `pool_capped`, `pool_uncapped`) bumps its
     /// stream's version by one, `comment_added` included, so the version
     /// always equals the number of the stream's versioned events in the log.
     pub fn bumps_version(&self) -> bool {
         !matches!(
             self,
-            EventKind::CommandRejected { .. } | EventKind::PoolScaled { .. }
+            EventKind::CommandRejected { .. }
+                | EventKind::PoolScaled { .. }
+                | EventKind::PoolCapped { .. }
+                | EventKind::PoolUncapped { .. }
         )
     }
 }

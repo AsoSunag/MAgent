@@ -127,6 +127,40 @@ pub fn apply_policy(
             record.revision += 1;
             Ok(Some(record))
         }
+        (EventKind::MaxConcurrentChanged { from, to, .. }, Some(mut record)) => {
+            if record.task_type != task_type {
+                return Err(bad("the event is for another task type"));
+            }
+            check_version(record.revision + 1)?;
+            if from == to {
+                return Err(bad("from and to are the same limit"));
+            }
+            if *to == Some(0) {
+                return Err(bad(
+                    "a limit of 0 claims would stop the type: clear it instead",
+                ));
+            }
+            let Some(claim) = record
+                .policy
+                .get_mut("claim")
+                .and_then(serde_json::Value::as_object_mut)
+            else {
+                return Err(bad("the policy on record has no claim rule"));
+            };
+            let on_record = claim
+                .get("max_concurrent")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            if *from != on_record {
+                return Err(bad("from is not the limit on record"));
+            }
+            match to {
+                Some(max) => claim.insert("max_concurrent".to_owned(), (*max).into()),
+                None => claim.remove("max_concurrent"),
+            };
+            record.revision += 1;
+            Ok(Some(record))
+        }
         (_, Some(_)) => Err(ApplyError::WrongStream {
             event: name,
             stream: "policy",

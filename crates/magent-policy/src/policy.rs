@@ -172,6 +172,11 @@ pub struct ClaimRule {
     /// creator, or a plan, may add to it, never take away.
     #[serde(default, skip_serializing_if = "Selector::is_empty")]
     pub requires: Selector,
+    /// How many tasks of the type may be claimed at once, whoever claims
+    /// them (week 7, day 6), such as 2 for a type that calls a rate-limited
+    /// API. No limit if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
 }
 
 /// Who may approve or reject a result that awaits approval (week 2, the
@@ -442,6 +447,9 @@ impl Policy {
             .requires
             .check_len()
             .map_err(|reason| format!("claim.{reason}"))?;
+        if file.claim.max_concurrent == Some(0) {
+            return Err("claim.max_concurrent: at least 1, or left out for no limit".to_owned());
+        }
         if file.claim.workers.as_ref().is_some_and(Vec::is_empty) {
             return Err(
                 "claim.workers: must name at least one worker, or be left out to allow any capable worker"
@@ -632,6 +640,7 @@ impl Policy {
             lease_seconds: self.lease_seconds,
             autonomy: self.autonomy,
             requires: self.claim.requires.clone(),
+            max_concurrent: self.claim.max_concurrent,
         }
     }
 }

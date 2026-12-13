@@ -21,6 +21,27 @@ use ulid::Ulid;
 
 use crate::app::{App, HandleError, Outcome, Principal, Refusal};
 
+/// The type's `claim.max_concurrent` in a policy document.
+pub(crate) fn max_concurrent_of(doc: &Value) -> Option<u32> {
+    doc.get("claim")?
+        .get("max_concurrent")?
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+/// A policy document with its `claim.max_concurrent` set to `max`, or
+/// taken away: what `max_concurrent_changed` folds to.
+fn limited_doc(doc: &Value, max: Option<u32>) -> Value {
+    let mut doc = doc.clone();
+    if let Some(claim) = doc.get_mut("claim").and_then(Value::as_object_mut) {
+        match max {
+            Some(n) => claim.insert("max_concurrent".to_owned(), n.into()),
+            None => claim.remove("max_concurrent"),
+        };
+    }
+    doc
+}
+
 /// The channels a policy change may come through.
 pub const CHANNELS: [&str; 3] = ["cli", "ui", "mcp"];
 
@@ -55,6 +76,9 @@ impl App {
                 reason, channel, ..
             }
             | Command::SetRung {
+                reason, channel, ..
+            }
+            | Command::SetMaxConcurrent {
                 reason, channel, ..
             } => (reason.trim(), channel.as_str()),
             _ => unreachable!("a policy command"),
@@ -133,6 +157,47 @@ impl App {
                     evidence: Some(self.counts_of(&task_type).await?),
                 };
                 (kind, moved_doc(&record.policy, *to))
+            }
+            Command::SetMaxConcurrent {
+                max,
+                expected_revision,
+                ..
+            } => {
+                let Some(record) = &current else {
+                    let refusal = Refusal::Policy(Denial::unknown_task_type(&task_type));
+                    return self.refuse_policy(&actor, &command, refusal, now).await;
+                };
+                if let Some(expected) = *expected_revision
+                    && expected != record.revision
+                {
+                    let refusal = Refusal::State(Rejection::VersionConflict {
+                        expected,
+                        actual: record.revision,
+                    });
+                    return self.refuse_policy(&actor, &command, refusal, now).await;
+                }
+                if *max == Some(0) {
+                    let refusal = invalid(
+                        "max: at least 1; clear the limit to let any number of claims run"
+                            .to_owned(),
+                    );
+                    return self.refuse_policy(&actor, &command, refusal, now).await;
+                }
+                let from = max_concurrent_of(&record.policy);
+                if from == *max {
+                    let refusal = invalid(match max {
+                        Some(n) => format!("{task_type} already allows {n} claim(s) at once"),
+                        None => format!("{task_type} has no claim.max_concurrent to clear"),
+                    });
+                    return self.refuse_policy(&actor, &command, refusal, now).await;
+                }
+                let kind = EventKind::MaxConcurrentChanged {
+                    from,
+                    to: *max,
+                    reason: reason.to_owned(),
+                    channel: channel.to_owned(),
+                };
+                (kind, limited_doc(&record.policy, *max))
             }
             _ => unreachable!("a policy command"),
         };

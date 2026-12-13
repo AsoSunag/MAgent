@@ -20,6 +20,7 @@ pub async fn policy(args: PolicyArgs) -> anyhow::Result<ExitCode> {
         PolicyCommand::Export(args) => export(args).await,
         PolicyCommand::Create(args) => crate::client::policy_create(args).await,
         PolicyCommand::Rung(args) => crate::client::policy_rung(args).await,
+        PolicyCommand::MaxConcurrent(args) => crate::client::policy_max_concurrent(args).await,
     }
 }
 

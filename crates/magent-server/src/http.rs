@@ -179,12 +179,14 @@ pub fn router(app: App) -> Router {
         .route("/policies", get(list_policies).post(create_task_type))
         .route("/policies/{type}", get(show_policy))
         .route("/policies/{type}/rung", post(set_rung))
+        .route("/policies/{type}/max-concurrent", post(set_max_concurrent))
         .route("/pools", get(list_pools))
         .route("/pools/{name}", get(show_pool).patch(change_pool))
         .route("/pools/{name}/slots", get(pool_slots))
         .route("/pools/{name}/slots/{slot}/start", post(start_slot))
         .route("/pools/{name}/slots/{slot}/stop", post(stop_slot))
         .route("/pools/{name}/scaled", post(record_scale))
+        .route("/pools/{name}/capacity", post(report_capacity))
         .route("/demand", get(show_demand))
         .route("/metrics/ladder", get(ladder_metrics))
         .route("/session", post(sign_in).get(show_session).delete(sign_out))
@@ -833,6 +835,11 @@ impl From<StoreError> for ApiError {
 pub fn refusal_status(refusal: &Refusal) -> StatusCode {
     match refusal {
         Refusal::Policy(denial) if denial.rule.is_invalid_input() => StatusCode::BAD_REQUEST,
+        // A limit holds now and may not later: like a conflict, not a
+        // right the caller lacks (week 7, day 6).
+        Refusal::Policy(denial) if denial.rule == magent_policy::DenyRule::PoolCapped => {
+            StatusCode::CONFLICT
+        }
         Refusal::Policy(_) => StatusCode::FORBIDDEN,
         Refusal::State(rejection) => match rejection {
             Rejection::TaskNotFound | Rejection::WorkerNotFound => StatusCode::NOT_FOUND,
@@ -850,7 +857,8 @@ pub fn refusal_status(refusal: &Refusal) -> StatusCode {
             | Rejection::WorkerState { .. }
             | Rejection::LeaseMismatch { .. }
             | Rejection::LeaseExpired { .. }
-            | Rejection::LeaseNotExpired { .. } => StatusCode::CONFLICT,
+            | Rejection::LeaseNotExpired { .. }
+            | Rejection::Concurrency { .. } => StatusCode::CONFLICT,
         },
     }
 }
@@ -950,6 +958,10 @@ async fn run_with(
                 join,
             };
             Ok((success, [no_store()], Json(body)).into_response())
+        }
+        Outcome::CapacityAccepted { events, demand } => {
+            let body = CapacityCommandBody { demand, events };
+            Ok((success, Json(body)).into_response())
         }
         Outcome::NothingToClaim => Ok(StatusCode::NO_CONTENT.into_response()),
         Outcome::WorkerAccepted {
@@ -1584,6 +1596,49 @@ async fn set_rung(
     run(&state, principal, command, StatusCode::OK).await
 }
 
+/// `POST /policies/{type}/max-concurrent`: `max` a number of claims, or
+/// null to take the limit away.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetMaxConcurrentBody {
+    max: Option<u32>,
+    reason: String,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+async fn set_max_concurrent(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(task_type): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let SetMaxConcurrentBody {
+        max,
+        reason,
+        channel,
+        expected_revision,
+    } = parse(&body)?;
+    if state.app.store().policy(&task_type).await?.is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "policy.unknown_task_type",
+            format!("no policy for task type {task_type:?}"),
+        ));
+    }
+    let command = Command::SetMaxConcurrent {
+        task_type,
+        max,
+        reason,
+        channel: channel_of(&headers, channel),
+        expected_revision,
+    };
+    run(&state, principal, command, StatusCode::OK).await
+}
+
 // ---- pools and demand (week 7, design decision 19) -------------------------
 
 /// One pool as a client sees it: the pool document as the log holds it,
@@ -1822,6 +1877,41 @@ async fn record_scale(
         wanted,
     };
     run(&state, principal, command, StatusCode::CREATED).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapacityBody {
+    running: u32,
+    fits: u32,
+}
+
+/// What a capacity report returns: the pool's share of demand with the
+/// report applied, and the `pool_capped` or `pool_uncapped` it set off.
+#[derive(Serialize)]
+struct CapacityCommandBody {
+    demand: crate::pools::PoolDemand,
+    events: Vec<Event>,
+}
+
+/// `POST /pools/{name}/capacity`: the scaler's report of what the pool's
+/// provider runs and has room for (week 7, day 6).
+async fn report_capacity(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let CapacityBody { running, fits } = parse(&body)?;
+    if state.app.store().pool(&name).await?.is_none() {
+        return Err(unknown_pool(&name));
+    }
+    let command = Command::ReportCapacity {
+        pool: name,
+        running,
+        fits,
+    };
+    run(&state, principal, command, StatusCode::OK).await
 }
 
 /// The queued and claimed work, grouped by type and requirements, with

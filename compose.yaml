@@ -208,8 +208,10 @@ services:
       - default
       - docker-api
     init: true
-    # Time to stop every instance (10 s grace each, in turn) and disable
-    # its slot before Docker kills the scaler.
+    # Time to stop every instance and disable its slot before Docker kills
+    # the scaler. The scaler stops a pool's instances all at once, so this
+    # is one 10 s grace period per pool plus the board's calls, whatever
+    # the pools' max.
     stop_grace_period: 60s
     restart: unless-stopped
 

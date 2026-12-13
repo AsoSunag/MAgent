@@ -239,6 +239,11 @@ pub struct ServeArgs {
     /// to <URL>/trace/<trace id>. An http:// or https:// URL.
     #[arg(long, value_name = "URL", env = "BOARD_TRACE_UI", value_parser = trace_ui_url)]
     pub trace_ui: Option<String>,
+    /// The most scaled workers that may run at once over every pool: a
+    /// safety net under each pool's own limits. A slot start past it is
+    /// refused, and demand shows it as the `board` limit.
+    #[arg(long, value_name = "N", env = "BOARD_MAX_SCALED")]
+    pub max_scaled: Option<u32>,
 }
 
 /// `--trace-ui`: an absolute http or https URL, so the page never links
@@ -656,6 +661,10 @@ pub enum PolicyCommand {
     /// board. The board records your reason and the type's approval and
     /// rework counts. Admin people only.
     Rung(PolicyRungArgs),
+    /// Set how many tasks of a type may be claimed at once, whoever claims
+    /// them, or `none` for no limit: for a type that calls a rate-limited
+    /// API, say. Admin people only.
+    MaxConcurrent(PolicyMaxConcurrentArgs),
 }
 
 #[derive(Debug, Args)]
@@ -698,6 +707,24 @@ pub struct PolicyRungArgs {
     pub reason: String,
     /// The policy's revision you decided on (`GET /policies`): refused if
     /// someone changed the type since.
+    #[arg(long)]
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyMaxConcurrentArgs {
+    #[command(flatten)]
+    pub remote: Remote,
+    #[arg(value_name = "TYPE")]
+    pub task_type: String,
+    /// Claims at once, from 1, or `none` to take the limit away.
+    #[arg(value_name = "MAX")]
+    pub max: String,
+    /// Why, for the type's history.
+    #[arg(long)]
+    pub reason: String,
+    /// The policy's revision you decided on: refused if someone changed the
+    /// type since.
     #[arg(long)]
     pub expected_revision: Option<u64>,
 }

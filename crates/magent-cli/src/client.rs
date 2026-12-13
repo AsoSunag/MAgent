@@ -14,8 +14,9 @@ use time::OffsetDateTime;
 
 use crate::args::{
     ApproveArgs, ClaimArgs, CreateArgs, HealthArgs, HeartbeatArgs, Inputs, LeaseArgs,
-    PolicyCreateArgs, PolicyRungArgs, PoolChangeArgs, PoolShowArgs, RegisterArgs, RejectArgs,
-    Remote, SubmitArgs, TaskArgs, TaskCommand, UpdateArgs, WorkerArgs, WorkerCommand,
+    PolicyCreateArgs, PolicyMaxConcurrentArgs, PolicyRungArgs, PoolChangeArgs, PoolShowArgs,
+    RegisterArgs, RejectArgs, Remote, SubmitArgs, TaskArgs, TaskCommand, UpdateArgs, WorkerArgs,
+    WorkerCommand,
 };
 use crate::claim::{self, ClaimFile};
 use crate::net;
@@ -805,6 +806,38 @@ pub async fn policy_rung(args: PolicyRungArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// `board policy max-concurrent TYPE N|none --reason`.
+pub async fn policy_max_concurrent(args: PolicyMaxConcurrentArgs) -> anyhow::Result<ExitCode> {
+    let client = Client::new(&args.remote)?;
+    let max: Option<u32> =
+        match args.max.as_str() {
+            "none" => None,
+            n => Some(n.parse().map_err(|_| {
+                anyhow::anyhow!("MAX: a number of claims from 1, or none, not {n:?}")
+            })?),
+        };
+    let mut body = json!({
+        "max": max,
+        "reason": args.reason,
+        "channel": "cli",
+    });
+    if let Some(revision) = args.expected_revision {
+        body["expected_revision"] = revision.into();
+    }
+    let path = format!("/policies/{}/max-concurrent", args.task_type);
+    let reply = client.fetch(Method::POST, &path, &[], Some(body)).await?;
+    client.print(&reply, |r: PolicyReply| {
+        let limit = r.policy.policy["claim"]["max_concurrent"]
+            .as_u64()
+            .map_or_else(|| "any number of".to_owned(), |n| n.to_string());
+        format!(
+            "{} now lets {limit} claim(s) run at once (revision {})",
+            r.policy.task_type, r.policy.revision
+        )
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
 // ---- pools and demand (week 7, design decision 19) -------------------------
 
 #[derive(serde::Deserialize)]
@@ -940,7 +973,26 @@ struct PoolDemandView {
     min: u32,
     max: u32,
     queued: u64,
-    wanted: u32,
+    #[serde(default)]
+    running: u32,
+    #[serde(default)]
+    asked: u32,
+    #[serde(default)]
+    size: u32,
+    #[serde(default)]
+    capped_by: Option<String>,
+}
+
+/// How a limit reads in a sentence: "capped by provider capacity".
+pub fn limit_words(limit: &str) -> &str {
+    match limit {
+        "max" => "the pool's max",
+        "max_concurrent" => "a task type's claim.max_concurrent",
+        "provider" => "provider capacity",
+        "budget" => "the pool's daily budget",
+        "board" => "the board's --max-scaled",
+        other => other,
+    }
 }
 
 pub async fn demand(remote: Remote) -> anyhow::Result<ExitCode> {
@@ -979,9 +1031,14 @@ pub async fn demand(remote: Remote) -> anyhow::Result<ExitCode> {
             ));
         }
         for p in &d.pools {
+            let capped = p
+                .capped_by
+                .as_deref()
+                .map(|limit| format!(", capped by {} at {}", limit_words(limit), p.size))
+                .unwrap_or_default();
             lines.push(format!(
-                "pool {}: {} queued, wants {} (min {}, max {})",
-                p.pool, p.queued, p.wanted, p.min, p.max
+                "pool {}: {} queued, {} wanted, {} running (min {}, max {}){capped}",
+                p.pool, p.queued, p.asked, p.running, p.min, p.max
             ));
         }
         lines.join("\n")
