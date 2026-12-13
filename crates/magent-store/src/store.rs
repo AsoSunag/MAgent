@@ -602,17 +602,32 @@ impl Store {
         }
     }
 
-    /// Every copilot request still waiting, in the order they were made.
-    pub async fn copilot_requests(&self) -> Result<Vec<Task>, StoreError> {
-        sqlx::query_as::<_, TaskRow>(select_tasks!(
-            "WHERE copilot_waiting_ns IS NOT NULL AND state = 'queued' \
-             ORDER BY copilot_waiting_ns, id"
-        ))
-        .fetch_all(&self.read)
-        .await?
-        .into_iter()
-        .map(Task::try_from)
-        .collect()
+    /// How many copilot requests with the same requirements as `task`'s
+    /// were made before it and still wait: the ones taken before it. One
+    /// count, so a person polling their request does not read every
+    /// waiting request. 0 when `task` has no waiting request.
+    pub async fn copilot_ahead(&self, task: TaskId) -> Result<u64, StoreError> {
+        let ahead: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tasks t, \
+                 (SELECT copilot_waiting_ns AS ns, id AS me, requires AS req \
+                  FROM tasks WHERE id = ? AND copilot_waiting_ns IS NOT NULL) s \
+             WHERE t.copilot_waiting_ns IS NOT NULL AND t.state = 'queued' \
+               AND t.requires = s.req \
+               AND (t.copilot_waiting_ns < s.ns OR (t.copilot_waiting_ns = s.ns AND t.id < s.me))",
+        )
+        .bind(task.to_string())
+        .fetch_one(&self.read)
+        .await?;
+        Ok(u64::try_from(ahead).unwrap_or(0))
+    }
+
+    /// The number of the log's latest event, refusals included: it moves
+    /// whenever anything the log records changes. 0 for an empty log.
+    pub async fn last_seq(&self) -> Result<i64, StoreError> {
+        let seq: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM events")
+            .fetch_one(&self.read)
+            .await?;
+        Ok(seq.unwrap_or(0))
     }
 
     /// How many tasks of `task_type` are claimed or in progress now: what

@@ -258,6 +258,10 @@ pub struct App {
     /// Wakes every reader waiting on a copilot chat when a message lands
     /// (week 7, day 7); each then reads its own claim's chat again.
     chat: Arc<tokio::sync::Notify>,
+    /// The demand last computed for `GET /tasks/{id}/copilot`, so people
+    /// polling their requests share one computation while the board stands
+    /// still (week 7, day 7 follow-up).
+    demand_cache: Arc<tokio::sync::Mutex<Option<crate::pools::CachedDemand>>>,
     /// The tracer of `board serve`, when `OTEL_EXPORTER_OTLP_ENDPOINT` is
     /// set (week 6, design decision 14); `None`, tracing is off.
     pub(crate) tracer: Option<SdkTracer>,
@@ -427,6 +431,7 @@ impl App {
             capacity_reports: Arc::new(tokio::sync::Mutex::new(())),
             capacities: Arc::new(crate::pools::Capacities::default()),
             chat: Arc::new(tokio::sync::Notify::new()),
+            demand_cache: Arc::new(tokio::sync::Mutex::new(None)),
             tracer: None,
             trace_roots: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -480,6 +485,11 @@ impl App {
     /// The signal a copilot chat's readers wait on (week 7, day 7).
     pub(crate) fn chat_signal(&self) -> &tokio::sync::Notify {
         &self.chat
+    }
+
+    /// The demand cache behind [`App::cached_demand`].
+    pub(crate) fn demand_cache(&self) -> &tokio::sync::Mutex<Option<crate::pools::CachedDemand>> {
+        &self.demand_cache
     }
 
     /// The trace viewer the web UI links to, if any.

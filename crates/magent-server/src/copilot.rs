@@ -15,13 +15,14 @@
 use std::time::Duration;
 
 use magent_core::{Actor, Copilot, LeaseId, LiveLease, Task, TaskId, TranscriptId, WorkerId};
-use magent_store::{ChatMessage, MAX_MESSAGE_BYTES, StoreError};
+use magent_store::{ChatMessage, MAX_CHAT_BYTES, MAX_CHAT_MESSAGES, MAX_MESSAGE_BYTES, StoreError};
 use serde::Serialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use crate::app::{App, HandleError, Principal};
 use crate::redact::Redactor;
+use crate::transcripts::MAX_TRANSCRIPT_BYTES;
 
 /// The longest a read of the chat waits for a new message.
 pub const MAX_CHAT_WAIT: Duration = Duration::from_secs(25);
@@ -47,6 +48,8 @@ pub enum ChatRefusal {
     Invalid(String),
     /// A proposal that fails the type's output schema: 400.
     Proposal(String),
+    /// The chat holds as many messages or bytes as a chat may: 409.
+    ChatFull(String),
 }
 
 impl ChatRefusal {
@@ -58,6 +61,7 @@ impl ChatRefusal {
             ChatRefusal::NotParty(_) => "copilot.not_party",
             ChatRefusal::Invalid(_) => "invalid_input",
             ChatRefusal::Proposal(_) => "policy.output_schema",
+            ChatRefusal::ChatFull(_) => "copilot.chat_full",
         }
     }
 
@@ -72,7 +76,8 @@ impl ChatRefusal {
             }
             ChatRefusal::NotParty(reason)
             | ChatRefusal::Invalid(reason)
-            | ChatRefusal::Proposal(reason) => reason.clone(),
+            | ChatRefusal::Proposal(reason)
+            | ChatRefusal::ChatFull(reason) => reason.clone(),
         }
     }
 }
@@ -140,7 +145,9 @@ pub struct CopilotStatus {
 impl App {
     /// The live copilot claim `lease`, if `principal` is one of its two
     /// parties: the person (in the UI, at the CLI or through any of their
-    /// worker records) or the agent holding the lease.
+    /// worker records) or the agent holding the lease. A claim whose lease
+    /// has expired is ended here already, before the sweeper records it, as
+    /// the submit's own check would find it.
     async fn chat(
         &self,
         principal: &Principal,
@@ -152,6 +159,9 @@ impl App {
                 None => ChatRefusal::LeaseEnded(lease),
             }));
         };
+        if self.now() > live.expires_at {
+            return Ok(Err(ChatRefusal::LeaseEnded(lease)));
+        }
         let Some(task) = self.store().task(task_id).await? else {
             return Ok(Err(ChatRefusal::LeaseEnded(lease)));
         };
@@ -231,7 +241,7 @@ impl App {
                 .map(ToString::to_string)
                 .unwrap_or_default(),
         };
-        let message = self
+        let Some(message) = self
             .store()
             .add_message(
                 lease,
@@ -242,7 +252,13 @@ impl App {
                 body,
                 proposal.as_ref(),
             )
-            .await?;
+            .await?
+        else {
+            return Ok(Err(ChatRefusal::ChatFull(format!(
+                "the chat is full: a chat holds at most {MAX_CHAT_MESSAGES} messages \
+                 and {MAX_CHAT_BYTES} bytes"
+            ))));
+        };
         self.chat_signal().notify_waiters();
         Ok(Ok(message))
     }
@@ -327,6 +343,15 @@ impl App {
             return Ok(Ok(None));
         }
         let redacted = Redactor::from_process_env().redact(&lines);
+        // The chat's own limits keep it well under this; a transcript past
+        // it is refused rather than stored.
+        if redacted.text.len() > MAX_TRANSCRIPT_BYTES {
+            return Ok(Err(ChatRefusal::ChatFull(format!(
+                "the chat comes to {} bytes as a transcript, more than the \
+                 {MAX_TRANSCRIPT_BYTES} a transcript may be",
+                redacted.text.len()
+            ))));
+        }
         let stored = self
             .store_transcript(
                 chat.task.id,
@@ -374,17 +399,13 @@ impl App {
         };
         let waiting = copilot.is_waiting();
         let ahead = if waiting {
-            self.store()
-                .copilot_requests()
-                .await?
-                .iter()
-                .take_while(|other| other.id != task.id)
-                .filter(|other| other.requires == task.requires)
-                .count()
+            usize::try_from(self.store().copilot_ahead(task.id).await?).unwrap_or(usize::MAX)
         } else {
             0
         };
-        let demand = self.demand().await?;
+        // People poll this while they wait: the demand is shared between
+        // them until the board moves (`cached_demand`).
+        let demand = self.cached_demand().await?;
         let group = demand
             .groups
             .iter()
