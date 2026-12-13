@@ -13,7 +13,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::repo;
 use http_body_util::BodyExt;
-use magent_server::{App, Config, FakeClock, SESSION_COOKIE, router};
+use magent_server::{App, Clock, Config, FakeClock, SESSION_COOKIE, router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use time::OffsetDateTime;
@@ -753,4 +753,208 @@ async fn a_reader_waiting_on_the_chat_wakes_when_a_message_lands() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(read["messages"], json!([]));
+}
+
+/// A chore requested by gautier and taken by the Unreal agent as his
+/// copilot: the task and the claim's lease.
+async fn copilot_claim(board: &Board, title: &str) -> (String, String) {
+    let id = board.unreal_chore(title).await;
+    let (status, _) = board
+        .post(
+            &format!("/tasks/{id}/copilot"),
+            As::Bearer(&board.person),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, claim) = board
+        .post(
+            "/tasks/claim",
+            As::Bearer(&board.unreal),
+            Some(json!({"modes": ["copilot"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{claim}");
+    (id, claim["lease"]["id"].as_str().unwrap().to_owned())
+}
+
+/// Fill a claim's chat straight through the store: `count` worker messages
+/// of `size` bytes each.
+async fn fill_chat(board: &Board, id: &str, lease: &str, count: usize, size: usize) {
+    let task: magent_core::TaskId = id.parse().unwrap();
+    let lease: magent_core::LeaseId = lease.parse().unwrap();
+    let body = "x".repeat(size);
+    for _ in 0..count {
+        let added = board
+            .app
+            .store()
+            .add_message(
+                lease,
+                task,
+                board.clock.now(),
+                "worker",
+                "unreal-1",
+                &body,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(added.is_some(), "the chat filled up early");
+    }
+}
+
+#[tokio::test]
+async fn a_chat_holds_a_bounded_number_of_messages() {
+    let board = board().await;
+    let (id, lease) = copilot_claim(&board, "Check level 6").await;
+    let chat = format!("/leases/{lease}/messages");
+    fill_chat(&board, &id, &lease, magent_store::MAX_CHAT_MESSAGES, 10).await;
+
+    let (status, body) = board
+        .post(
+            &chat,
+            As::Bearer(&board.person),
+            Some(json!({"body": "One more?"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["rule"], "copilot.chat_full");
+
+    // The chat that is there still reads, and still becomes the transcript.
+    let (status, read) = board
+        .get(&format!("{chat}?after=0"), As::Bearer(&board.person))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read["messages"].as_array().unwrap().len(), 200);
+}
+
+#[tokio::test]
+async fn a_chat_holds_a_bounded_number_of_bytes() {
+    let board = board().await;
+    let (id, lease) = copilot_claim(&board, "Check level 7").await;
+    let chat = format!("/leases/{lease}/messages");
+    let size = magent_store::MAX_MESSAGE_BYTES;
+    let fits = magent_store::MAX_CHAT_BYTES / size;
+    fill_chat(&board, &id, &lease, fits - 1, size).await;
+
+    // The last full-size message fits exactly; one byte more does not.
+    let (status, body) = board
+        .post(
+            &chat,
+            As::Bearer(&board.unreal),
+            Some(json!({"body": "y".repeat(size)})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = board
+        .post(&chat, As::Bearer(&board.person), Some(json!({"body": "z"})))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["rule"], "copilot.chat_full");
+
+    // A full chat still goes with the submit as one transcript, under the
+    // transcript limit.
+    let (status, body) = board
+        .post(
+            &format!("/leases/{lease}/submit"),
+            As::Bearer(&board.person),
+            Some(json!({"result": {"summary": "Lighting checked."}, "chat": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, transcripts) = board
+        .get(
+            &format!("/tasks/{id}/transcripts"),
+            As::Bearer(&board.person),
+        )
+        .await;
+    let size = transcripts[0]["bytes"].as_u64().unwrap_or(0);
+    assert!(
+        size > magent_store::MAX_CHAT_BYTES as u64
+            && size <= magent_server::MAX_TRANSCRIPT_BYTES as u64,
+        "{transcripts}"
+    );
+}
+
+#[tokio::test]
+async fn a_chat_ends_when_its_lease_expires_before_the_sweeper_runs() {
+    let board = board().await;
+    let (id, lease) = copilot_claim(&board, "Check level 8").await;
+    let chat = format!("/leases/{lease}/messages");
+    let (status, _) = board
+        .post(
+            &chat,
+            As::Bearer(&board.unreal),
+            Some(json!({"body": "Done.", "proposal": {"summary": "Lighting checked."}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // chore leases last 600 seconds; no heartbeat, no sweep.
+    board.clock.advance(time::Duration::seconds(601));
+
+    for who in [&board.unreal, &board.person] {
+        let (status, body) = board
+            .post(
+                &chat,
+                As::Bearer(who),
+                Some(json!({"body": "Still there?"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["rule"], "lease_mismatch");
+        let (status, body) = board.get(&format!("{chat}?after=0"), As::Bearer(who)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["rule"], "lease_mismatch");
+    }
+
+    // The person's submit with the chat stores no transcript.
+    let (status, body) = board
+        .post(
+            &format!("/leases/{lease}/submit"),
+            As::Bearer(&board.person),
+            Some(json!({"result": {"summary": "Lighting checked."}, "chat": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (_, transcripts) = board
+        .get(
+            &format!("/tasks/{id}/transcripts"),
+            As::Bearer(&board.admin),
+        )
+        .await;
+    assert_eq!(transcripts, json!([]), "{transcripts}");
+}
+
+#[tokio::test]
+async fn a_request_status_follows_the_board_while_people_poll_it() {
+    let board = board().await;
+    let id = board.unreal_chore("Check level 9").await;
+    let me = As::Bearer(&board.person);
+    let ask = format!("/tasks/{id}/copilot");
+    let (status, _) = board.post(&ask, me, None).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (_, first) = board.get(&ask, me).await;
+    let (_, again) = board.get(&ask, me).await;
+    assert_eq!(first, again);
+    assert_eq!(first["copilot"]["workers"], json!(["unreal-1"]));
+
+    // A new matching agent shows at once: the board moved, so the demand
+    // is computed again, with no wait for the cache to age.
+    board
+        .register(
+            "unreal-2",
+            "agent",
+            "gautier",
+            &[],
+            json!({"app.unreal": "5.5"}),
+        )
+        .await;
+    let (_, later) = board.get(&ask, me).await;
+    assert_eq!(
+        later["copilot"]["workers"],
+        json!(["unreal-1", "unreal-2"]),
+        "{later}"
+    );
 }

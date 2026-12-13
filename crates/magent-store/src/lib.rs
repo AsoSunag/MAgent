@@ -79,7 +79,7 @@ mod transcripts;
 mod workers;
 
 pub use error::StoreError;
-pub use messages::{ChatMessage, MAX_MESSAGE_BYTES};
+pub use messages::{ChatMessage, MAX_CHAT_BYTES, MAX_CHAT_MESSAGES, MAX_MESSAGE_BYTES};
 pub use policies::AppendedPolicy;
 pub use pools::AppendedPool;
 pub use replay::{ProjectionDiff, Rebuilt};

@@ -1426,7 +1426,9 @@ impl From<crate::copilot::ChatRefusal> for ApiError {
     fn from(refusal: crate::copilot::ChatRefusal) -> Self {
         use crate::copilot::ChatRefusal;
         let status = match refusal {
-            ChatRefusal::LeaseEnded(_) | ChatRefusal::NotCopilot(_) => StatusCode::CONFLICT,
+            ChatRefusal::LeaseEnded(_) | ChatRefusal::NotCopilot(_) | ChatRefusal::ChatFull(_) => {
+                StatusCode::CONFLICT
+            }
             ChatRefusal::LeaseCancelled(_) => StatusCode::GONE,
             ChatRefusal::NotParty(_) => StatusCode::FORBIDDEN,
             ChatRefusal::Invalid(_) | ChatRefusal::Proposal(_) => StatusCode::BAD_REQUEST,

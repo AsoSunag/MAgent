@@ -15,6 +15,7 @@
 //! stops or hands out anything.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use magent_core::{
     Actor, ClaimTarget, Command, Event, EventKind, NewWorker, PoolRecord, Rejection, Selector,
@@ -573,6 +574,34 @@ impl App {
         ))
     }
 
+    /// [`App::demand`], shared between callers while the board stands
+    /// still: computed again once the log moves on (any event, a refusal
+    /// included, or a new policy set) or [`DEMAND_CACHE_TTL`] has passed,
+    /// for what changes with time alone (provider reports, budgets). One
+    /// caller computes at a time; the others wait for its answer.
+    pub async fn cached_demand(&self) -> Result<Arc<Demand>, StoreError> {
+        let mut cache = self.demand_cache().lock().await;
+        let seq = self.store().last_seq().await?;
+        let policies = self.policies();
+        let now = self.now();
+        if let Some(cached) = cache.as_ref()
+            && cached.seq == seq
+            && Arc::ptr_eq(&cached.policies, &policies)
+            && now >= cached.at
+            && now - cached.at < DEMAND_CACHE_TTL
+        {
+            return Ok(cached.demand.clone());
+        }
+        let demand = Arc::new(self.demand().await?);
+        *cache = Some(CachedDemand {
+            seq,
+            policies,
+            at: now,
+            demand: demand.clone(),
+        });
+        Ok(demand)
+    }
+
     /// What the limits of every pool need besides the queue: each
     /// provider's last report, each budget's hours used today, and the
     /// board's ceiling.
@@ -698,6 +727,20 @@ impl App {
             demand: entry,
         })
     }
+}
+
+/// How long [`App::cached_demand`] answers from its cache while the log
+/// does not move.
+pub const DEMAND_CACHE_TTL: time::Duration = time::Duration::seconds(5);
+
+/// A demand computed by [`App::cached_demand`], and the board it was
+/// computed for.
+#[derive(Debug)]
+pub(crate) struct CachedDemand {
+    seq: i64,
+    policies: Arc<PolicySet>,
+    at: OffsetDateTime,
+    demand: Arc<Demand>,
 }
 
 /// The version a slot's worker is registered with, until its instance

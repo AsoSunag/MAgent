@@ -20,6 +20,15 @@ use crate::store::Store;
 /// The longest message body the board keeps, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 
+/// The most messages one claim's chat holds.
+pub const MAX_CHAT_MESSAGES: usize = 1000;
+
+/// The most bytes one claim's chat holds: its bodies and proposals, as
+/// stored. Kept well under the 64 MiB a transcript may be, since the chat
+/// is kept as JSON lines, where escaping can make a body up to six times
+/// longer (a control character becomes `\u0000`): 8 MiB stays under 48 MiB.
+pub const MAX_CHAT_BYTES: usize = 8 * 1024 * 1024;
+
 /// One message of a copilot claim's chat.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChatMessage {
@@ -79,6 +88,10 @@ impl TryFrom<MessageRow> for ChatMessage {
 
 impl Store {
     /// Add a message to a claim's chat; answers it with its number.
+    /// `None`, and nothing added, when the chat already holds
+    /// [`MAX_CHAT_MESSAGES`] messages or the message would take it past
+    /// [`MAX_CHAT_BYTES`]: the check and the insert are one statement, so
+    /// two posts at once cannot both pass it.
     #[allow(clippy::too_many_arguments)]
     pub async fn add_message(
         &self,
@@ -89,10 +102,17 @@ impl Store {
         name: &str,
         body: &str,
         proposal: Option<&Value>,
-    ) -> Result<ChatMessage, StoreError> {
-        let seq: i64 = sqlx::query_scalar(
+    ) -> Result<Option<ChatMessage>, StoreError> {
+        let proposal_text = proposal.map(Value::to_string);
+        let size = body.len() + proposal_text.as_ref().map_or(0, String::len);
+        let seq: Option<i64> = sqlx::query_scalar(
             "INSERT INTO lease_messages (lease_id, task_id, at, author, name, body, proposal) \
-             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING seq",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
+             WHERE (SELECT COUNT(*) FROM lease_messages WHERE lease_id = ?1) < ?8 \
+               AND (SELECT COALESCE(SUM(LENGTH(CAST(body AS BLOB)) \
+                                        + COALESCE(LENGTH(CAST(proposal AS BLOB)), 0)), 0) \
+                    FROM lease_messages WHERE lease_id = ?1) + ?9 <= ?10 \
+             RETURNING seq",
         )
         .bind(lease.to_string())
         .bind(task.to_string())
@@ -100,10 +120,13 @@ impl Store {
         .bind(author)
         .bind(name)
         .bind(body)
-        .bind(proposal.map(Value::to_string))
-        .fetch_one(self.write_pool())
+        .bind(proposal_text)
+        .bind(MAX_CHAT_MESSAGES as i64)
+        .bind(size as i64)
+        .bind(MAX_CHAT_BYTES as i64)
+        .fetch_optional(self.write_pool())
         .await?;
-        Ok(ChatMessage {
+        Ok(seq.map(|seq| ChatMessage {
             seq,
             lease,
             task,
@@ -112,7 +135,7 @@ impl Store {
             name: name.to_owned(),
             body: body.to_owned(),
             proposal: proposal.cloned(),
-        })
+        }))
     }
 
     /// A claim's messages after `after`, oldest first, at most `limit`.
