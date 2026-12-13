@@ -7,7 +7,7 @@ The publish gate (week 4, Day 6): the checks the repository passes before it goe
 `scripts/publish-gate.sh` (or `scripts/publish-gate.ps1` on Windows) runs them over the full history, not just the checked-out tree:
 
 1. **gitleaks** over every commit, with `.gitleaks.toml`: gitleaks' default rules, plus an allowlist of the fake secrets the redaction and webhook tests plant on purpose. Each allowlisted value is a literal, so a real secret in the same file still fails.
-2. **Local-state files**: no commit ever added `.magent/` (claim contexts hold upload tokens), a `*.sqlite` database (other than the store's test fixtures), a `*.token`, a `.env`, `board.data/` or the intake's state files.
+2. **Local-state files**: no commit ever added `.magent/` (claim contexts hold upload tokens), a `*.sqlite` database (other than the store's test fixtures), a `*.token`, a `.env`, `board.data/`, a scaler's state folder (`board.scale/`, which holds its instances' tokens) or the intake's state files.
 3. **Workflows**: none runs on `pull_request_target`, which hands a fork's pull request the repository's secrets.
 4. **Terms**: with a terms file, no blob of any commit, no commit message and no author or committer holds one of the terms (case-insensitive, one per line). Put employer and client names and internal vocabulary there, and keep the file outside the repository.
 
@@ -72,17 +72,17 @@ From a fresh clone of the public repository, in a new folder, follow the README'
 
 The repository is already public, so a release is a tag and a check:
 
-1. Merge a pull request that sets every image tag default in `compose.yaml` to the new version (`scripts/check-compose-tag.sh 1.2.1` passes), with the release's docs.
+1. Merge a pull request that sets every image tag default in `compose.yaml` to the new version (`scripts/check-compose-tag.sh 1.3.0` passes), with the release's docs.
 2. Tag `main` and push the tag:
 
    ```powershell
    git checkout main; git pull
-   git tag -a v1.2.1 -m "MAgent v1.2.1"
-   git push origin v1.2.1
+   git tag -a v1.3.0 -m "MAgent v1.3.0"
+   git push origin v1.3.0
    ```
 
-   `images.yml` publishes `magent-board`, `magent-demo` and `magent-mcp`, each tagged with the version (`1.2.1`), its major.minor (`1.2`) and `latest`. The board image holds the web UI's build, so the UI needs no image of its own.
-3. A package that is new in this release (in v1.1.0, `magent-mcp`; in v1.2.0, none) starts private: make it public as in section 4, then check the pull from a signed-out client:
+   `images.yml` publishes `magent-board`, `magent-demo` and `magent-mcp`, each tagged with the version (`1.3.0`), its major.minor (`1.3`) and `latest`. The board image holds the web UI's build, so the UI needs no image of its own, and the demo image is also the image the Compose scaler starts its pools' workers from, so the scaled workers need none either.
+3. A package that is new in this release (in v1.1.0, `magent-mcp`; in v1.2.0 and v1.3.0, none) starts private: make it public as in section 4, then check the pull from a signed-out client:
 
    ```sh
    docker logout ghcr.io

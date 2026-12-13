@@ -8,6 +8,9 @@
 *.sqlite-wal
 # Their uploaded transcripts (board serve --data-dir).
 /board.data/
+# The scaler's state next to them (board up, board scale --state-dir): it
+# holds each instance's token.
+*.scale/
 # A claim context holds an upload token (board claim).
 .magent/
 

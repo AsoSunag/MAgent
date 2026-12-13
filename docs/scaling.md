@@ -9,7 +9,7 @@ docker ps --filter label=org.magent.scope=magent   # the workers it started
 docker compose --profile scale down      # stops the workers first, then the rest
 ```
 
-The v1.2.1 images on GHCR predate the scaler. Until v1.3.0 is published, build this clone's: `MAGENT_TAG=dev docker compose --profile scale up -d --build`.
+To run workers on this machine without Docker, `board up` does the same with the `process` provider: [laptop.md](laptop.md). To run them anywhere else, write a provider: [providers.md](providers.md).
 
 ## What runs
 
