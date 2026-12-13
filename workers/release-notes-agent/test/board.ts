@@ -60,6 +60,27 @@ export class Board {
   }
 
   /**
+   * Serve a fresh board whose release-notes.draft people may also claim, so
+   * gautier may ask for a copilot on it (week 7, day 7); leases last
+   * `leaseSeconds`.
+   */
+  static async startCopilot(leaseSeconds: number): Promise<Board> {
+    const policy = await readFile(join(REPO, "policies", `${TASK_TYPE}.yaml`), "utf8");
+    const served = policy
+      .replace("lease_seconds: 300", `lease_seconds: ${String(leaseSeconds)}`)
+      .replace(/\n {2}kinds: \[agent\] .*\n {2}workers: .*\n/, "\n  kinds: [agent, human]\n");
+    if (!served.includes("kinds: [agent, human]")) throw new Error("the policy's claim block moved");
+    const board = await Board.serve({ [`${TASK_TYPE}.yaml`]: served });
+    board.agentToken = await board.register({
+      id: "release-notes-agent",
+      kind: "agent",
+      capabilities: [TASK_TYPE],
+    });
+    board.humanToken = await board.register({ id: "gautier", kind: "human", capabilities: [TASK_TYPE] });
+    return board;
+  }
+
+  /**
    * Serve a fresh board with every policy in the repo, as written, and
    * gautier registered as a person who may sign off. Register the role
    * workers with `register`.
