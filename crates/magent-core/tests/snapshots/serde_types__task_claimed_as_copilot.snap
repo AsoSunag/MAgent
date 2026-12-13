@@ -1,0 +1,25 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: event
+---
+{
+  "seq": 4,
+  "id": "01M9AE35M000000000000009RM",
+  "task_id": "01M9AE35M00000000000000001",
+  "version": 4,
+  "at": "2026-12-08T09:00:00Z",
+  "actor": {
+    "kind": "agent",
+    "worker": "unreal-1",
+    "version": "1.4.0"
+  },
+  "schema": 1,
+  "kind": {
+    "type": "task_claimed",
+    "worker": "unreal-1",
+    "lease": "01M9AE35M000000000000000Z9",
+    "expires_at": "2026-12-08T09:05:00Z",
+    "worker_version": "1.4.0",
+    "copilot": "gautier"
+  }
+}

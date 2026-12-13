@@ -72,6 +72,9 @@ impl App {
         }
         // Upload tokens outlive their claims until they expire (D8).
         self.store().purge_upload_tokens(now).await?;
+        // A copilot claim's chat goes with the claim (week 7, day 7); this
+        // catches what a failed drop at the claim's end left.
+        self.store().purge_ended_chats().await?;
         self.expire_transcripts(now, &mut sweep).await?;
         Ok(sweep)
     }

@@ -290,11 +290,18 @@ pub fn event_line(event: &Event) -> String {
             lease,
             expires_at,
             worker_version,
+            copilot,
         } => format!(
-            "by {worker}{}, lease {lease} until {}",
+            "by {worker}{}{}, lease {lease} until {}",
             version_suffix(worker_version.as_deref()),
+            copilot
+                .as_ref()
+                .map(|person| format!(" as {person}'s copilot"))
+                .unwrap_or_default(),
             time(*expires_at)
         ),
+        EventKind::CopilotRequested => "any matching worker, as a copilot".to_owned(),
+        EventKind::CopilotRequestCancelled { reason } => opt(reason.clone()),
         EventKind::LeaseReleased {
             lease,
             reason: Some(reason),

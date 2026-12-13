@@ -1,6 +1,9 @@
 //! Week 2, T6.2: secrets come out of a transcript before it leaves the
-//! machine (D8). Redaction runs in the CLI, never on the board, so the board
-//! only ever receives the redacted text.
+//! machine (D8). A Claude Code session's transcript is redacted by the CLI,
+//! never on the board, so the board only ever receives the redacted text.
+//! Week 7, day 7: a copilot claim's chat already passed through the board,
+//! so the board redacts it with the same passes when the person attaches it
+//! as the claim's transcript. The module lives here so both use one copy.
 //!
 //! Four passes, in this order:
 //!

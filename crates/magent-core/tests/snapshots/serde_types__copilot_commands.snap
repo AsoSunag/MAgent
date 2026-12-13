@@ -1,0 +1,21 @@
+---
+source: crates/magent-core/tests/serde_types.rs
+expression: commands
+---
+[
+  {
+    "type": "request_copilot",
+    "id": "01M9AE35M00000000000000001"
+  },
+  {
+    "type": "cancel_copilot_request",
+    "id": "01M9AE35M00000000000000001"
+  },
+  {
+    "type": "claim",
+    "target": {
+      "by": "copilot",
+      "id": "01M9AE35M00000000000000001"
+    }
+  }
+]

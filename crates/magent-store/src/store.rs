@@ -548,13 +548,62 @@ impl Store {
     /// Requirements are not looked at: see [`Store::next_queued_matching`].
     pub async fn next_queued(&self, task_type: &str) -> Result<Option<Task>, StoreError> {
         sqlx::query_as::<_, TaskRow>(select_tasks!(
-            "WHERE task_type = ? AND state = 'queued' ORDER BY priority DESC, id LIMIT 1"
+            "WHERE task_type = ? AND state = 'queued' AND copilot IS NULL \
+             ORDER BY priority DESC, id LIMIT 1"
         ))
         .bind(task_type)
         .fetch_optional(&self.read)
         .await?
         .map(Task::try_from)
         .transpose()
+    }
+
+    /// The oldest copilot request still waiting whose task's requirements
+    /// `labels` meet (week 7, day 7): the next one a worker that accepts
+    /// copilot requests takes. Requests are taken in the order they were
+    /// made, whatever the task's type or priority; read in pages of
+    /// [`QUEUE_WINDOW`], like [`Store::next_queued_matching`].
+    pub async fn next_copilot_request(&self, labels: &Labels) -> Result<Option<Task>, StoreError> {
+        let mut after: Option<(i64, String)> = None;
+        loop {
+            let page = sqlx::query_as::<_, TaskRow>(select_tasks!(
+                "WHERE copilot_waiting_ns IS NOT NULL AND state = 'queued' \
+                 AND (?1 IS NULL OR copilot_waiting_ns > ?1 \
+                      OR (copilot_waiting_ns = ?1 AND id > ?2)) \
+                 ORDER BY copilot_waiting_ns, id LIMIT ?3"
+            ))
+            .bind(after.as_ref().map(|(at, _)| *at))
+            .bind(after.as_ref().map(|(_, id)| id.as_str()))
+            .bind(QUEUE_WINDOW)
+            .fetch_all(&self.read)
+            .await?;
+            let full = page.len() as i64 == QUEUE_WINDOW;
+            after = page
+                .last()
+                .and_then(|row| row.copilot_waiting_ns.map(|at| (at, row.id.clone())));
+            for row in page {
+                let task = Task::try_from(row)?;
+                if task.requires.matches(labels) {
+                    return Ok(Some(task));
+                }
+            }
+            if !full || after.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Every copilot request still waiting, in the order they were made.
+    pub async fn copilot_requests(&self) -> Result<Vec<Task>, StoreError> {
+        sqlx::query_as::<_, TaskRow>(select_tasks!(
+            "WHERE copilot_waiting_ns IS NOT NULL AND state = 'queued' \
+             ORDER BY copilot_waiting_ns, id"
+        ))
+        .fetch_all(&self.read)
+        .await?
+        .into_iter()
+        .map(Task::try_from)
+        .collect()
     }
 
     /// How many tasks of `task_type` are claimed or in progress now: what
@@ -584,7 +633,7 @@ impl Store {
         loop {
             let page = sqlx::query_as::<_, TaskRow>(select_tasks!(
                 "WHERE task_type IN (SELECT value FROM json_each(?1)) AND state = 'queued' \
-                 AND (?2 IS NULL OR priority < ?2 OR (priority = ?2 AND id > ?3)) \
+                 AND copilot IS NULL AND (?2 IS NULL OR priority < ?2 OR (priority = ?2 AND id > ?3)) \
                  ORDER BY priority DESC, id LIMIT ?4"
             ))
             .bind(&task_types)
@@ -641,6 +690,24 @@ impl Store {
             "WHERE stream = 'worker' AND stream_id = ? ORDER BY seq"
         ))
         .bind(id.as_str())
+        .fetch_all(&self.read)
+        .await?
+        .into_iter()
+        .map(Event::try_from)
+        .collect()
+    }
+
+    /// The events of every worker in `ids`, in append order, in one
+    /// query: what a pool's budget reads for its slots (week 7, day 6).
+    /// A worker with no events has none in the answer.
+    pub async fn workers_events(&self, ids: &[WorkerId]) -> Result<Vec<Event>, StoreError> {
+        let ids = serde_json::to_string(&ids.iter().map(WorkerId::as_str).collect::<Vec<_>>())
+            .expect("strings serialise");
+        sqlx::query_as::<_, EventRow>(select_events!(
+            "WHERE stream = 'worker' AND stream_id IN (SELECT value FROM json_each(?)) \
+             ORDER BY seq"
+        ))
+        .bind(ids)
         .fetch_all(&self.read)
         .await?
         .into_iter()
@@ -931,8 +998,9 @@ pub(crate) async fn insert_task(
     let row = TaskRow::from(task);
     sqlx::query(
         "INSERT INTO tasks (id, task_type, title, inputs, deps, parent, state, priority, \
-         source, idempotency_key, created_by, holder, submission, feedback, version, requires) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         source, idempotency_key, created_by, holder, submission, feedback, version, requires, \
+         copilot, copilot_waiting_ns) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&row.id)
     .bind(&row.task_type)
@@ -950,6 +1018,8 @@ pub(crate) async fn insert_task(
     .bind(&row.feedback)
     .bind(row.version)
     .bind(&row.requires)
+    .bind(&row.copilot)
+    .bind(row.copilot_waiting_ns)
     .execute(&mut **tx)
     .await
     .map_err(|err| match unique_violation(&err) {
@@ -973,8 +1043,8 @@ pub(crate) async fn update_task(
     let done = sqlx::query(
         "UPDATE tasks SET task_type = ?, title = ?, inputs = ?, deps = ?, parent = ?, \
          state = ?, priority = ?, source = ?, idempotency_key = ?, created_by = ?, \
-         holder = ?, submission = ?, feedback = ?, version = ?, requires = ? \
-         WHERE id = ? AND version = ?",
+         holder = ?, submission = ?, feedback = ?, version = ?, requires = ?, copilot = ?, \
+         copilot_waiting_ns = ? WHERE id = ? AND version = ?",
     )
     .bind(&row.task_type)
     .bind(&row.title)
@@ -991,6 +1061,8 @@ pub(crate) async fn update_task(
     .bind(&row.feedback)
     .bind(row.version)
     .bind(&row.requires)
+    .bind(&row.copilot)
+    .bind(row.copilot_waiting_ns)
     .bind(&row.id)
     .bind(version_to_db(before.version))
     .execute(&mut **tx)
@@ -1077,6 +1149,8 @@ pub(crate) async fn sync_lease(
         | EventKind::CommentAdded { .. }
         | EventKind::TaskUnblocked
         | EventKind::TaskStarted { .. }
+        | EventKind::CopilotRequested
+        | EventKind::CopilotRequestCancelled { .. }
         | EventKind::ResultApproved { .. }
         | EventKind::ResultRejected { .. }
         | EventKind::ResultApplied { .. }

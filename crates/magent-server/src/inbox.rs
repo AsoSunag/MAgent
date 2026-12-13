@@ -108,6 +108,9 @@ impl App {
         let mut review = Vec::new();
         for task in self.store().tasks().await? {
             let (command, list) = match task.state {
+                // Week 7, day 7: a task held for a copilot request is no
+                // one's to claim from the queue.
+                TaskState::Queued if task.copilot.is_some() => continue,
                 TaskState::Queued => (
                     Command::Claim {
                         target: ClaimTarget::Task { id: task.id },

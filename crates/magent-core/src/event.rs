@@ -111,6 +111,23 @@ pub enum EventKind {
         /// Absent from week 1 events.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worker_version: Option<String>,
+        /// Copilot mode (week 7, day 7): the person whose request the
+        /// worker took. The claim is that person's, with the worker
+        /// attached: the worker heartbeats and chats, and only the person
+        /// submits. Absent from every other claim.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        copilot: Option<String>,
+    },
+    /// A person asked for any matching worker to work the task as their
+    /// copilot (week 7, day 7). The task stays queued, held for the
+    /// request: only a worker claiming it in copilot mode may take it. The
+    /// event's actor is the person.
+    CopilotRequested,
+    /// The request was withdrawn before a worker took it, by the person or
+    /// an admin: the task is anyone's to claim again.
+    CopilotRequestCancelled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// The first heartbeat on a lease. Later heartbeats write no event.
     TaskStarted {
@@ -322,6 +339,8 @@ impl EventKind {
             EventKind::CommentAdded { .. } => "comment_added",
             EventKind::TaskUnblocked => "task_unblocked",
             EventKind::TaskClaimed { .. } => "task_claimed",
+            EventKind::CopilotRequested => "copilot_requested",
+            EventKind::CopilotRequestCancelled { .. } => "copilot_request_cancelled",
             EventKind::TaskStarted { .. } => "task_started",
             EventKind::LeaseReleased { .. } => "lease_released",
             EventKind::LeaseExpired { .. } => "lease_expired",
@@ -360,6 +379,8 @@ impl EventKind {
             | EventKind::CommentAdded { .. }
             | EventKind::TaskUnblocked
             | EventKind::TaskClaimed { .. }
+            | EventKind::CopilotRequested
+            | EventKind::CopilotRequestCancelled { .. }
             | EventKind::TaskStarted { .. }
             | EventKind::LeaseReleased { .. }
             | EventKind::LeaseExpired { .. }

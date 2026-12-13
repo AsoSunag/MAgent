@@ -2,6 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::OffsetDateTime;
 
 use crate::actor::Actor;
 use crate::ids::{TaskId, WorkerId};
@@ -143,6 +144,37 @@ pub struct Task {
     /// nothing, and for every task created before week 7.
     #[serde(default, skip_serializing_if = "Selector::is_empty")]
     pub requires: Selector,
+    /// Copilot mode (week 7, day 7): the person who asked for any matching
+    /// worker to work this task as their copilot, and, once one claimed
+    /// it, that worker. Set by `copilot_requested`; the worker by a copilot
+    /// `task_claimed`; cleared when the request is cancelled or the claim
+    /// ends. Absent from every task before day 7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copilot: Option<Copilot>,
+}
+
+/// A person's request for a copilot on one task, and the worker that took
+/// it (week 7, day 7). While `worker` is `None` the task is queued and held
+/// for the request: only a worker claiming it in copilot mode may take it.
+/// Once a worker has, the claim is the person's: the worker heartbeats and
+/// chats, and only the person submits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Copilot {
+    /// The person's id, as their actor names them.
+    pub person: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub requested_at: OffsetDateTime,
+    /// The worker working the task as the person's copilot; `None` while
+    /// the request waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerId>,
+}
+
+impl Copilot {
+    /// The request waits for a worker.
+    pub fn is_waiting(&self) -> bool {
+        self.worker.is_none()
+    }
 }
 
 /// Who submitted a task's result, and from which worker at which version.

@@ -13,7 +13,7 @@ use crate::command::Command;
 use crate::event::{Event, EventKind, Stream};
 use crate::ids::{LeaseId, TaskId, TokenId, TranscriptId, WorkerId};
 use crate::selector::Selector;
-use crate::task::{Autonomy, NewTask, Submission, Task, TaskPatch, TaskState};
+use crate::task::{Autonomy, Copilot, NewTask, Submission, Task, TaskPatch, TaskState};
 use crate::worker::{Labels, NewWorker, Worker, WorkerKind, WorkerStatus, check_labels};
 
 /// The live lease on a task, read from the leases table by the handler.
@@ -180,6 +180,19 @@ pub enum Rejection {
     /// succeed once one of them ends.
     #[error("{max} {task_type} task(s) are claimed already, the type's claim.max_concurrent")]
     Concurrency { task_type: String, max: u32 },
+    /// The task is held for a person's copilot request (week 7, day 7):
+    /// only a worker claiming it in copilot mode may take it, and no
+    /// second request may be made. HTTP answers 409.
+    #[error("the task is held for {person}'s copilot request")]
+    CopilotHeld { person: String },
+    /// A claim in copilot mode, or a cancel of a request, on a task no
+    /// person has asked a copilot for. HTTP answers 409.
+    #[error("no copilot request waits on this task")]
+    NoCopilotRequest,
+    /// In copilot mode only the person submits: the worker proposes a
+    /// result in the chat. HTTP answers 403.
+    #[error("in copilot mode only {person} submits; propose the result in the chat")]
+    CopilotPersonSubmits { person: String },
 }
 
 impl Rejection {
@@ -201,6 +214,9 @@ impl Rejection {
             Rejection::WorkerState { .. } => "invalid_state",
             Rejection::Requirements { .. } => "claim.requirements",
             Rejection::Concurrency { .. } => "claim.max_concurrent",
+            Rejection::CopilotHeld { .. } => "claim.copilot_requested",
+            Rejection::NoCopilotRequest => "copilot.no_request",
+            Rejection::CopilotPersonSubmits { .. } => "copilot.person_submits",
         }
     }
 
@@ -353,6 +369,24 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
             if !target.names_type(&task.task_type) {
                 return Err(invalid("task is not of the requested type"));
             }
+            // Week 7, day 7: a task held for a copilot request goes only
+            // to an agent claiming it in copilot mode, and a claim in that
+            // mode needs a request waiting.
+            let copilot = match (target.is_copilot(), task.copilot.as_ref()) {
+                (true, Some(request)) if request.is_waiting() => {
+                    if ctx.actor.kind() != ActorKind::Agent {
+                        return Err(not_allowed(cmd, ctx));
+                    }
+                    Some(request.person.clone())
+                }
+                (true, _) => return Err(Rejection::NoCopilotRequest),
+                (false, Some(request)) => {
+                    return Err(Rejection::CopilotHeld {
+                        person: request.person.clone(),
+                    });
+                }
+                (false, None) => None,
+            };
             // Week 7: the worker's labels must meet every requirement,
             // whichever route the claim took.
             let unmet = task.requires.unmet(&ctx.labels);
@@ -378,6 +412,28 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
                 lease: ctx.new_lease,
                 expires_at: ctx.now + Duration::seconds(ctx.policy.lease_seconds),
                 worker_version: ctx.worker_version.clone(),
+                copilot,
+            }])
+        }
+        Command::RequestCopilot { .. } => {
+            let Actor::Human { .. } = ctx.actor else {
+                return Err(not_allowed(cmd, ctx));
+            };
+            require_state(cmd, task, &[TaskState::Queued])?;
+            if let Some(request) = &task.copilot {
+                return Err(Rejection::CopilotHeld {
+                    person: request.person.clone(),
+                });
+            }
+            Ok(vec![EventKind::CopilotRequested])
+        }
+        Command::CancelCopilotRequest { reason, .. } => {
+            require_state(cmd, task, &[TaskState::Queued])?;
+            if !task.copilot.as_ref().is_some_and(Copilot::is_waiting) {
+                return Err(Rejection::NoCopilotRequest);
+            }
+            Ok(vec![EventKind::CopilotRequestCancelled {
+                reason: reason.clone(),
             }])
         }
         Command::Heartbeat { lease } => {
@@ -391,7 +447,11 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         }
         Command::Release { lease } => {
             require_state(cmd, task, &[TaskState::Claimed, TaskState::InProgress])?;
-            check_holder(cmd, *lease, task, ctx)?;
+            // In copilot mode the person may end the session too.
+            match copilot_person(task, ctx) {
+                Some(_) => check_live(*lease, ctx)?,
+                None => check_holder(cmd, *lease, task, ctx)?,
+            }
             Ok(vec![EventKind::LeaseReleased {
                 lease: *lease,
                 reason: None,
@@ -403,7 +463,22 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
             transcripts,
         } => {
             require_state(cmd, task, &[TaskState::Claimed, TaskState::InProgress])?;
-            check_holder(cmd, *lease, task, ctx)?;
+            // Week 7, day 7: in copilot mode only the person submits.
+            match task
+                .copilot
+                .as_ref()
+                .and_then(|c| c.worker.as_ref().map(|_| c))
+            {
+                Some(copilot) => {
+                    if copilot_person(task, ctx).is_none() {
+                        return Err(Rejection::CopilotPersonSubmits {
+                            person: copilot.person.clone(),
+                        });
+                    }
+                    check_live(*lease, ctx)?;
+                }
+                None => check_holder(cmd, *lease, task, ctx)?,
+            }
             let mut events = attach(transcripts, *lease, ctx)?;
             // T2.3: L4 applies at once; L3 too, unless this result is the
             // review sample; L0 to L2 always wait for a person.
@@ -468,6 +543,16 @@ pub fn decide(cmd: &Command, task: Option<&Task>, ctx: &Ctx) -> Result<Vec<Event
         | Command::StopSlot { .. }
         | Command::RecordScale { .. }
         | Command::ReportCapacity { .. } => unreachable!("refused above"),
+    }
+}
+
+/// The person a copilot claim on `task` is for, when the actor is that
+/// person (at the CLI, in the UI, or through one of their worker records).
+fn copilot_person<'t>(task: &'t Task, ctx: &Ctx) -> Option<&'t str> {
+    let copilot = task.copilot.as_ref().filter(|c| c.worker.is_some())?;
+    match &ctx.actor {
+        Actor::Human { id, .. } if *id == copilot.person => Some(&copilot.person),
+        _ => None,
     }
 }
 
@@ -752,16 +837,67 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
             }
             task.state = Cancelled;
             task.holder = None;
+            task.copilot = None;
         }
         EventKind::CommentAdded { .. } => {}
         EventKind::TaskUnblocked => {
             from(&[Blocked])?;
             task.state = Queued;
         }
-        EventKind::TaskClaimed { worker, .. } => {
+        EventKind::TaskClaimed {
+            worker, copilot, ..
+        } => {
             from(&[Queued])?;
+            // A task held for a copilot request goes only to a claim of
+            // that request, and a copilot claim needs one.
+            let waiting = task.copilot.as_ref().filter(|c| c.is_waiting());
+            match (copilot, waiting) {
+                (Some(person), Some(request)) if *person == request.person => {
+                    task.copilot = Some(Copilot {
+                        worker: Some(worker.clone()),
+                        ..request.clone()
+                    });
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(ApplyError::InvalidTransition {
+                        event: name,
+                        state: task.state,
+                    });
+                }
+            }
             task.state = Claimed;
             task.holder = Some(worker.clone());
+        }
+        EventKind::CopilotRequested => {
+            from(&[Queued])?;
+            let Actor::Human { id, .. } = &event.actor else {
+                return Err(ApplyError::InvalidTransition {
+                    event: name,
+                    state: task.state,
+                });
+            };
+            if task.copilot.is_some() {
+                return Err(ApplyError::InvalidTransition {
+                    event: name,
+                    state: task.state,
+                });
+            }
+            task.copilot = Some(Copilot {
+                person: id.clone(),
+                requested_at: event.at,
+                worker: None,
+            });
+        }
+        EventKind::CopilotRequestCancelled { .. } => {
+            from(&[Queued])?;
+            if !task.copilot.as_ref().is_some_and(Copilot::is_waiting) {
+                return Err(ApplyError::InvalidTransition {
+                    event: name,
+                    state: task.state,
+                });
+            }
+            task.copilot = None;
         }
         EventKind::TaskStarted { .. } => {
             from(&[Claimed])?;
@@ -771,6 +907,8 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
             from(&[Claimed, InProgress])?;
             task.state = Queued;
             task.holder = None;
+            // A copilot session ends with its claim: the task is anyone's.
+            task.copilot = None;
         }
         // A transcript rides along with the claim: the task is unchanged
         // beyond its version.
@@ -796,6 +934,7 @@ pub fn apply(task: Option<Task>, event: &Event) -> Result<Option<Task>, ApplyErr
                 worker,
                 worker_version: worker_version.clone(),
             });
+            task.copilot = None;
         }
         // Rides along with the L3 or L4 submit that finished the task.
         EventKind::ResultApplied { .. } => {
@@ -943,6 +1082,8 @@ pub fn apply_worker(worker: Option<Worker>, event: &Event) -> Result<Option<Work
         | EventKind::CommentAdded { .. }
         | EventKind::TaskUnblocked
         | EventKind::TaskClaimed { .. }
+        | EventKind::CopilotRequested
+        | EventKind::CopilotRequestCancelled { .. }
         | EventKind::TaskStarted { .. }
         | EventKind::LeaseReleased { .. }
         | EventKind::LeaseExpired { .. }
@@ -1019,6 +1160,7 @@ fn created(id: TaskId, new: &NewTask, state: TaskState, created_by: Actor) -> Ta
         feedback: None,
         version: 1,
         requires: new.requires.clone(),
+        copilot: None,
     }
 }
 
@@ -1098,6 +1240,16 @@ fn check_holder(cmd: &Command, lease: LeaseId, task: &Task, ctx: &Ctx) -> Result
     if *worker != live.worker || task.holder.as_ref() != Some(worker) {
         return Err(Rejection::NotLeaseHolder);
     }
+    if ctx.now > live.expires_at {
+        return Err(Rejection::LeaseExpired { lease });
+    }
+    Ok(())
+}
+
+/// The lease is the task's live one and has not run out: the person's
+/// side of a copilot claim, which holds no worker of its own.
+fn check_live(lease: LeaseId, ctx: &Ctx) -> Result<(), Rejection> {
+    let live = live_lease(lease, ctx)?;
     if ctx.now > live.expires_at {
         return Err(Rejection::LeaseExpired { lease });
     }

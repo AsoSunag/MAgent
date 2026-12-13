@@ -596,17 +596,22 @@ impl App {
 
     /// The instance-hours a pool's slots have run since midnight UTC: the
     /// time each slot's worker was enabled, as its events record it.
+    ///
+    /// One query for all the pool's slots, whatever its `max`: a slot past
+    /// it may still have run today, before a person lowered it.
     async fn hours_today(&self, pool: &Pool, now: OffsetDateTime) -> Result<f64, StoreError> {
         let since = now.replace_time(time::Time::MIDNIGHT);
-        let mut seconds = 0.0;
-        for slot in 1..=MAX_POOL_SIZE {
-            let id = pool.slot_id(slot);
-            let events = self.store().worker_events(&id).await?;
-            if events.is_empty() {
-                continue;
+        let ids: Vec<WorkerId> = (1..=MAX_POOL_SIZE).map(|slot| pool.slot_id(slot)).collect();
+        let mut by_slot: BTreeMap<WorkerId, Vec<Event>> = BTreeMap::new();
+        for event in self.store().workers_events(&ids).await? {
+            if let Some(id) = event.worker_id.clone() {
+                by_slot.entry(id).or_default().push(event);
             }
-            seconds += active_seconds(&events, since, now);
         }
+        let seconds: f64 = by_slot
+            .values()
+            .map(|events| active_seconds(events, since, now))
+            .sum();
         Ok(seconds / 3600.0)
     }
 
@@ -782,6 +787,12 @@ pub struct DemandGroup {
     /// wait silently.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unmatched: bool,
+    /// Queued tasks held for a person's copilot request (week 7, day 7):
+    /// `workers` and `pools` are then the agents whose labels meet them,
+    /// whatever their capabilities, since a worker that accepts copilot
+    /// requests takes any it matches. Absent when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub copilot: bool,
 }
 
 /// One pool's share of the demand.
@@ -952,9 +963,14 @@ pub(crate) fn could_claim(task: &Task, policies: &PolicySet, worker: &Worker) ->
     let Some(policy) = policies.get(&task.task_type) else {
         return false;
     };
-    let claim = Command::Claim {
-        target: ClaimTarget::Task { id: task.id },
+    // Week 7, day 7: a task held for a copilot request goes to any agent
+    // whose labels meet it, as a claim in copilot mode would.
+    let target = if task.copilot.as_ref().is_some_and(|c| c.is_waiting()) {
+        ClaimTarget::Copilot { id: task.id }
+    } else {
+        ClaimTarget::Task { id: task.id }
     };
+    let claim = Command::Claim { target };
     worker.status == WorkerStatus::Active
         && task.requires.matches(&worker.labels)
         && authorize(&claim, &worker.actor(), Some(task), policy, Some(worker)).is_allowed()
@@ -994,14 +1010,17 @@ pub fn demand(
         }
     }
     // Grouped by type and requirements, in the order they print.
-    let mut groups: BTreeMap<(String, String), (DemandGroup, &Task)> = BTreeMap::new();
+    // Copilot requests (week 7, day 7) are their own groups: any agent
+    // whose labels meet them may take them, whatever its capabilities.
+    let mut groups: BTreeMap<(String, String, bool), (DemandGroup, &Task)> = BTreeMap::new();
     for task in tasks {
         let queued = task.state == TaskState::Queued;
         let claimed = matches!(task.state, TaskState::Claimed | TaskState::InProgress);
         if !queued && !claimed {
             continue;
         }
-        let key = (task.task_type.clone(), task.requires.to_string());
+        let copilot = queued && task.copilot.is_some();
+        let key = (task.task_type.clone(), task.requires.to_string(), copilot);
         let (group, _) = groups.entry(key).or_insert_with(|| {
             (
                 DemandGroup {
@@ -1014,6 +1033,7 @@ pub fn demand(
                     workers: Vec::new(),
                     pools: Vec::new(),
                     unmatched: false,
+                    copilot,
                 },
                 task,
             )
@@ -1055,6 +1075,7 @@ pub fn demand(
             .cmp(&wait(b))
             .then_with(|| a.task_type.cmp(&b.task_type))
             .then_with(|| a.requires.to_string().cmp(&b.requires.to_string()))
+            .then_with(|| a.copilot.cmp(&b.copilot))
     });
 
     // Each pool's queued work, and the part of it the types' limits let be

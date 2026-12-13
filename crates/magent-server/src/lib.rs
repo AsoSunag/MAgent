@@ -9,6 +9,7 @@
 
 mod app;
 mod clock;
+mod copilot;
 mod http;
 mod inbox;
 mod join;
@@ -16,6 +17,7 @@ mod limits;
 mod policies;
 mod pools;
 mod presence;
+pub mod redact;
 mod sessions;
 mod sweeper;
 mod tokens;

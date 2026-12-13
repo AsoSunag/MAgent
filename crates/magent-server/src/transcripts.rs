@@ -210,6 +210,23 @@ impl App {
             )));
         }
 
+        Ok(Ok(self
+            .store_transcript(task, lease, session, redactions, body, now)
+            .await?))
+    }
+
+    /// Keep one redacted transcript waiting on the claim `lease`, for its
+    /// submit to attach: the file under the data dir, and its row. A waiting
+    /// transcript of the same session on the claim is replaced.
+    pub(crate) async fn store_transcript(
+        &self,
+        task: TaskId,
+        lease: LeaseId,
+        session: &str,
+        redactions: u64,
+        body: &[u8],
+        now: OffsetDateTime,
+    ) -> Result<StoredTranscript, HandleError> {
         let id = TranscriptId(Ulid::generate());
         let path = format!("transcripts/{task}/{lease}/{id}.jsonl");
         let sha256 = hex(&Sha256::digest(body));
@@ -234,7 +251,7 @@ impl App {
                 if let Some(old) = replaced {
                     self.delete_file(&old);
                 }
-                Ok(Ok(stored))
+                Ok(stored)
             }
             Err(err) => {
                 self.delete_file(&stored.path);
@@ -363,6 +380,14 @@ impl App {
                     tracing::warn!(error = %err, %lease, "could not drop a claim's uploads");
                 }
             }
+            // Week 7, day 7: a copilot claim's chat ends with it; what the
+            // person attached is kept as the claim's transcript. The
+            // sweeper drops what a failure here leaves.
+            if let Err(err) = self.store().drop_lease_messages(lease).await {
+                tracing::warn!(error = %err, %lease, "could not drop a claim's chat");
+            }
+            // Readers waiting on the chat learn that the claim ended.
+            self.chat_signal().notify_waiters();
         }
     }
 

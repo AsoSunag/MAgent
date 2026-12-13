@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use magent_core::{
     ADMIN_ID, Actor, Autonomy, ClaimTarget, Command, Ctx, Event, EventKind, Labels, LeaseId,
     NewTask, PolicyRecord, PoolRecord, Rejection, Task, TaskId, TaskState, TokenId, Worker,
-    WorkerId, WorkerKind, child_key, decide, decide_worker, plan_children,
+    WorkerId, WorkerKind, WorkerStatus, child_key, decide, decide_worker, plan_children,
 };
 use magent_policy::{
     Decision, Denial, LoadError, Policy, PolicySet, PoolLoadError, PoolSet, Scope, authorize_as,
@@ -255,6 +255,9 @@ pub struct App {
     /// What each pool's provider last said it has room for, as its scaler
     /// reported it: a fact about a machine, kept in memory only.
     capacities: Arc<crate::pools::Capacities>,
+    /// Wakes every reader waiting on a copilot chat when a message lands
+    /// (week 7, day 7); each then reads its own claim's chat again.
+    chat: Arc<tokio::sync::Notify>,
     /// The tracer of `board serve`, when `OTEL_EXPORTER_OTLP_ENDPOINT` is
     /// set (week 6, design decision 14); `None`, tracing is off.
     pub(crate) tracer: Option<SdkTracer>,
@@ -423,6 +426,7 @@ impl App {
             slot_starts: Arc::new(tokio::sync::Mutex::new(())),
             capacity_reports: Arc::new(tokio::sync::Mutex::new(())),
             capacities: Arc::new(crate::pools::Capacities::default()),
+            chat: Arc::new(tokio::sync::Notify::new()),
             tracer: None,
             trace_roots: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -471,6 +475,11 @@ impl App {
 
     pub(crate) fn capacities(&self) -> &crate::pools::Capacities {
         &self.capacities
+    }
+
+    /// The signal a copilot chat's readers wait on (week 7, day 7).
+    pub(crate) fn chat_signal(&self) -> &tokio::sync::Notify {
+        &self.chat
     }
 
     /// The trace viewer the web UI links to, if any.
@@ -745,6 +754,15 @@ impl App {
             return self
                 .refuse(id, task.as_ref(), &actor, &command, refusal, now)
                 .await;
+        };
+        // Week 7, day 7: a person asking for a copilot from the web UI
+        // acts through no worker record; their right to the task is that of
+        // their own records, so the policy checks one of those.
+        let worker = match (&command, &actor) {
+            (Command::RequestCopilot { .. }, Actor::Human { id, worker: None }) => {
+                self.claiming_record(id, policy).await?
+            }
+            _ => worker,
         };
         if let Decision::Deny(denial) = authorize_as(
             &command,
@@ -1035,6 +1053,41 @@ impl App {
         })
     }
 
+    /// The person's own worker record that may claim tasks of the
+    /// policy's type, for a copilot request made without one (week 7, day
+    /// 7): an active `human` or `copilot` record they own, the first that
+    /// passes the claim check, else the first they have, so the refusal
+    /// says why it does not.
+    async fn claiming_record(
+        &self,
+        person: &str,
+        policy: &Policy,
+    ) -> Result<Option<Worker>, StoreError> {
+        let records: Vec<Worker> = self
+            .store
+            .workers()
+            .await?
+            .into_iter()
+            .filter(|w| {
+                w.owner == person
+                    && matches!(w.kind, WorkerKind::Human | WorkerKind::Copilot)
+                    && w.status == WorkerStatus::Active
+            })
+            .collect();
+        let passes = |w: &Worker| {
+            let actor = Actor::Human {
+                id: person.to_owned(),
+                worker: Some(w.id.clone()),
+            };
+            may_claim(&actor, policy, Some(w)).is_allowed()
+        };
+        let chosen = records
+            .iter()
+            .position(passes)
+            .or((!records.is_empty()).then_some(0));
+        Ok(chosen.map(|n| records[n].clone()))
+    }
+
     /// Whether `task_type` has as many tasks claimed as its
     /// `claim.max_concurrent` allows (week 7, day 6).
     async fn at_concurrency_limit(
@@ -1070,6 +1123,15 @@ impl App {
         // Claims and results record the version the registry holds for the
         // worker, as its last report left it.
         ctx.worker_version = worker.map(|w| w.version.clone());
+        // Week 7, day 7: a copilot claim's result is the person's, from the
+        // worker that worked it with them: it records that worker's version,
+        // so the ladder counts how often people keep its proposals.
+        if let (Command::Submit { .. }, Some(task)) = (command, task)
+            && let Some(holder) = task.copilot.as_ref().and_then(|c| c.worker.as_ref())
+            && actor.worker() != Some(holder)
+        {
+            ctx.worker_version = self.store.worker(holder).await?.map(|w| w.version);
+        }
         // A claim meets the task's requirements with the labels the
         // registry holds for the worker (week 7).
         if let Some(worker) = worker {

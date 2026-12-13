@@ -1569,6 +1569,7 @@ dependencies = [
  "magent-store",
  "opentelemetry",
  "opentelemetry_sdk",
+ "regex",
  "rustls-pki-types",
  "serde",
  "serde_json",

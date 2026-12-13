@@ -77,6 +77,7 @@ fn task(state: TaskState) -> Task {
         submission: None,
         feedback: None,
         version: 1,
+        copilot: None,
     }
 }
 

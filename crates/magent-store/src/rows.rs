@@ -34,6 +34,10 @@ pub(crate) struct TaskRow {
     pub feedback: Option<String>,
     pub version: i64,
     pub requires: String,
+    pub copilot: Option<String>,
+    /// While a copilot request waits, when it was made: derived from
+    /// `copilot`, for the order requests are taken in.
+    pub copilot_waiting_ns: Option<i64>,
 }
 
 /// One row of `events`.
@@ -139,6 +143,12 @@ impl From<&Task> for TaskRow {
             feedback: task.feedback.clone(),
             version: version_to_db(task.version),
             requires: json(&task.requires),
+            copilot: task.copilot.as_ref().map(json),
+            copilot_waiting_ns: task
+                .copilot
+                .as_ref()
+                .filter(|c| c.is_waiting())
+                .and_then(|c| time_to_ns(c.requested_at).ok()),
         }
     }
 }
@@ -170,6 +180,11 @@ impl TryFrom<TaskRow> for Task {
             feedback: row.feedback,
             version: version_from_db(T, row.version)?,
             requires: from_json(T, "requires", &row.requires)?,
+            copilot: row
+                .copilot
+                .as_deref()
+                .map(|c| from_json(T, "copilot", c))
+                .transpose()?,
         })
     }
 }

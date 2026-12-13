@@ -165,6 +165,15 @@ pub fn router(app: App) -> Router {
         .route("/tasks/claim", post(claim_next))
         .route("/inbox", get(inbox))
         .route("/tasks/{id}/claim", post(claim_task))
+        .route(
+            "/tasks/{id}/copilot",
+            get(show_copilot).post(request_copilot),
+        )
+        .route("/tasks/{id}/copilot/cancel", post(cancel_copilot))
+        .route(
+            "/leases/{id}/messages",
+            get(read_messages).post(post_message),
+        )
         .route("/leases/{id}/heartbeat", post(heartbeat))
         .route("/leases/{id}/release", post(release))
         .route("/leases/{id}/submit", post(submit))
@@ -477,9 +486,56 @@ struct ClaimNextBody {
     task_types: Option<Vec<String>>,
     #[serde(default)]
     version: Option<String>,
+    /// What the worker accepts (week 7, day 7): `auto`, the queue as
+    /// before, and `copilot`, a person's copilot request. `[auto]` when
+    /// left out.
+    #[serde(default)]
+    modes: Option<Vec<ClaimMode>>,
 }
 
-/// A claim of one task or a heartbeat: empty, or the worker's version.
+/// How a worker works a claim (week 7, day 7).
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ClaimMode {
+    /// On its own, from the queue.
+    Auto,
+    /// As a person's copilot, chatting with them in the task view.
+    Copilot,
+}
+
+/// A claim of one task: empty, the worker's version, or the `copilot` mode
+/// to take the task's copilot request (week 7, day 7).
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ClaimTaskBody {
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    mode: Option<ClaimMode>,
+}
+
+/// A chat message (week 7, day 7).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageBody {
+    body: String,
+    /// A result the worker proposes; the person may submit it.
+    #[serde(default)]
+    proposal: Option<Value>,
+}
+
+/// A read of a chat: the messages after `after`, waiting up to `wait`
+/// seconds for one.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct MessagesQuery {
+    #[serde(default)]
+    after: i64,
+    #[serde(default)]
+    wait: u64,
+}
+
+/// A heartbeat: empty, or the worker's version.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct VersionBody {
@@ -514,6 +570,10 @@ struct SubmitBody {
     /// The uploaded transcripts the holder confirmed (D8).
     #[serde(default)]
     transcripts: Vec<TranscriptId>,
+    /// Week 7, day 7: the person of a copilot claim attaches its chat as
+    /// the claim's transcript.
+    #[serde(default)]
+    chat: bool,
 }
 
 #[derive(Deserialize)]
@@ -848,7 +908,8 @@ pub fn refusal_status(refusal: &Refusal) -> StatusCode {
             }
             Rejection::ActorNotAllowed { .. }
             | Rejection::NotLeaseHolder
-            | Rejection::Requirements { .. } => StatusCode::FORBIDDEN,
+            | Rejection::Requirements { .. }
+            | Rejection::CopilotPersonSubmits { .. } => StatusCode::FORBIDDEN,
             // Change C: the task was cancelled under the worker.
             Rejection::LeaseCancelled { .. } => StatusCode::GONE,
             Rejection::AlreadyExists
@@ -858,7 +919,9 @@ pub fn refusal_status(refusal: &Refusal) -> StatusCode {
             | Rejection::LeaseMismatch { .. }
             | Rejection::LeaseExpired { .. }
             | Rejection::LeaseNotExpired { .. }
-            | Rejection::Concurrency { .. } => StatusCode::CONFLICT,
+            | Rejection::Concurrency { .. }
+            | Rejection::CopilotHeld { .. }
+            | Rejection::NoCopilotRequest => StatusCode::CONFLICT,
         },
     }
 }
@@ -1194,10 +1257,22 @@ async fn claim_next(
         task_type,
         task_types,
         version,
+        modes,
     } = parse(&body)?;
+    let modes = modes.unwrap_or_else(|| vec![ClaimMode::Auto]);
+    let auto = modes.contains(&ClaimMode::Auto);
+    let copilot = modes.contains(&ClaimMode::Copilot);
+    if modes.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "modes lists auto, copilot or both",
+        ));
+    }
     let target = match (task_type, task_types) {
-        (Some(task_type), None) => ClaimTarget::Next { task_type },
-        (None, Some(task_types)) if !task_types.is_empty() => ClaimTarget::Any { task_types },
+        (Some(task_type), None) => Some(ClaimTarget::Next { task_type }),
+        (None, Some(task_types)) if !task_types.is_empty() => Some(ClaimTarget::Any { task_types }),
+        (None, None) if !auto => None,
         _ => {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -1207,8 +1282,35 @@ async fn claim_next(
         }
     };
     let principal = with_version(&state, principal, version).await?;
-    let command = Command::Claim { target };
-    run(&state, principal, command, StatusCode::CREATED).await
+    // Week 7, day 7: a worker that accepts copilot requests takes the
+    // oldest one its labels meet first; people are waiting on those.
+    if copilot
+        && let Actor::Agent { worker, .. } = &principal.actor
+        && let Some(record) = state.app.store().worker(worker).await?
+        && let Some(id) = state.app.next_copilot_request(&record.labels).await?
+    {
+        let command = Command::Claim {
+            target: ClaimTarget::Copilot { id },
+        };
+        match run(&state, principal.clone(), command, StatusCode::CREATED).await {
+            // Another worker took it first, or a limit holds it: fall back
+            // to the queue, if the worker takes that too.
+            Err(err) if auto && err.status == StatusCode::CONFLICT => {}
+            answer => return answer,
+        }
+    }
+    match target {
+        Some(target) if auto => {
+            run(
+                &state,
+                principal,
+                Command::Claim { target },
+                StatusCode::CREATED,
+            )
+            .await
+        }
+        _ => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
 }
 
 async fn claim_task(
@@ -1218,12 +1320,142 @@ async fn claim_task(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let id = task_id(&id)?;
-    let VersionBody { version } = optional_body(&body)?;
+    let ClaimTaskBody { version, mode } = optional_body(&body)?;
     let principal = with_version(&state, principal, version).await?;
-    let command = Command::Claim {
-        target: ClaimTarget::Task { id },
+    let target = match mode {
+        Some(ClaimMode::Copilot) => ClaimTarget::Copilot { id },
+        Some(ClaimMode::Auto) | None => ClaimTarget::Task { id },
     };
-    run(&state, principal, command, StatusCode::CREATED).await
+    run(
+        &state,
+        principal,
+        Command::Claim { target },
+        StatusCode::CREATED,
+    )
+    .await
+}
+
+// ---- copilot mode (week 7, day 7) --------------------------------------
+
+/// Ask for any matching worker to work the task as the caller's copilot.
+/// No body.
+async fn request_copilot(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let id = task_id(&id)?;
+    empty_body(&body)?;
+    run(
+        &state,
+        principal,
+        Command::RequestCopilot { id },
+        StatusCode::CREATED,
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct CancelCopilotBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Withdraw a copilot request no worker has taken yet.
+async fn cancel_copilot(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let id = task_id(&id)?;
+    let CancelCopilotBody { reason } = optional_body(&body)?;
+    run(
+        &state,
+        principal,
+        Command::CancelCopilotRequest { id, reason },
+        StatusCode::OK,
+    )
+    .await
+}
+
+#[derive(Serialize)]
+struct CopilotBody {
+    copilot: Option<crate::copilot::CopilotStatus>,
+}
+
+/// Where the task's copilot request stands; `null` without one.
+async fn show_copilot(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+) -> Result<Json<CopilotBody>, ApiError> {
+    let id = task_id(&id)?;
+    let Some(task) = state.app.store().task(id).await? else {
+        return Err(ApiError::not_found(id));
+    };
+    let copilot = state.app.copilot_status(&task, &principal).await?;
+    Ok(Json(CopilotBody { copilot }))
+}
+
+impl From<crate::copilot::ChatRefusal> for ApiError {
+    fn from(refusal: crate::copilot::ChatRefusal) -> Self {
+        use crate::copilot::ChatRefusal;
+        let status = match refusal {
+            ChatRefusal::LeaseEnded(_) | ChatRefusal::NotCopilot(_) => StatusCode::CONFLICT,
+            ChatRefusal::LeaseCancelled(_) => StatusCode::GONE,
+            ChatRefusal::NotParty(_) => StatusCode::FORBIDDEN,
+            ChatRefusal::Invalid(_) | ChatRefusal::Proposal(_) => StatusCode::BAD_REQUEST,
+        };
+        ApiError::new(status, refusal.rule(), refusal.reason())
+    }
+}
+
+#[derive(Serialize)]
+struct MessagesBody {
+    messages: Vec<magent_store::ChatMessage>,
+}
+
+/// The chat of a live copilot claim after `after`, for its person or its
+/// worker; with none yet, waits up to `wait` seconds (25 at most).
+async fn read_messages(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+    query: Result<Query<MessagesQuery>, QueryRejection>,
+) -> Result<Json<MessagesBody>, ApiError> {
+    let lease = lease_id(&id)?;
+    let Query(MessagesQuery { after, wait }) = query
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_query", e.body_text()))?;
+    let messages = state
+        .app
+        .read_messages(
+            &principal,
+            lease,
+            after,
+            std::time::Duration::from_secs(wait),
+        )
+        .await??;
+    Ok(Json(MessagesBody { messages }))
+}
+
+/// Say something in a live copilot claim's chat: the person, or the worker,
+/// which may also propose a result.
+async fn post_message(
+    State(state): State<ApiState>,
+    Caller(principal): Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let lease = lease_id(&id)?;
+    let MessageBody { body, proposal } = parse(&body)?;
+    let message = state
+        .app
+        .post_message(&principal, lease, &body, proposal)
+        .await??;
+    Ok((StatusCode::CREATED, Json(message)).into_response())
 }
 
 async fn heartbeat(
@@ -1271,8 +1503,14 @@ async fn submit(
     let lease = lease_id(&id)?;
     let SubmitBody {
         result,
-        transcripts,
+        mut transcripts,
+        chat,
     } = parse(&body)?;
+    // Week 7, day 7: the person keeps a copilot claim's chat as its
+    // transcript; the submit attaches it with the rest.
+    if chat && let Some(id) = state.app.chat_transcript(&principal, lease).await?? {
+        transcripts.push(id);
+    }
     run_with(
         &state,
         principal,

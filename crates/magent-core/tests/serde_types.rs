@@ -109,6 +109,7 @@ fn event_kinds() -> Vec<EventKind> {
             lease,
             expires_at: T0 + Duration::seconds(LEASE_SECONDS),
             worker_version: Some("1.4.0".into()),
+            copilot: None,
         },
         EventKind::TaskStarted { lease },
         EventKind::LeaseReleased {
@@ -263,8 +264,17 @@ fn task_types_round_trip() {
         submission: None,
         feedback: Some("Group the fixes by component".into()),
         version: 2,
+        copilot: None,
     };
     round_trip(&task);
+    round_trip(&Task {
+        copilot: Some(magent_core::Copilot {
+            person: "gautier".into(),
+            requested_at: T0,
+            worker: Some(WorkerId::from(WORKER)),
+        }),
+        ..task.clone()
+    });
     round_trip(&magent_core::Submission {
         by: human(),
         worker: WorkerId::from(WORKER),
@@ -960,4 +970,96 @@ fn a_max_concurrent_change_folds_into_the_claim_rule() {
     assert!(apply_policy(Some(set.clone()), &change(Some(3), Some(4), 3)).is_err());
     assert!(apply_policy(Some(set.clone()), &change(Some(2), Some(2), 3)).is_err());
     assert!(apply_policy(Some(set), &change(Some(2), Some(0), 3)).is_err());
+}
+
+/// Week 7, day 7: copilot mode's events and commands keep their JSON, and
+/// every claim before it reads back with no copilot.
+#[test]
+fn the_copilot_events_and_commands_are_frozen() {
+    let lease = lease_id(1);
+    let kinds = vec![
+        EventKind::CopilotRequested,
+        EventKind::CopilotRequestCancelled {
+            reason: Some("I'll do it myself".into()),
+        },
+        EventKind::TaskClaimed {
+            worker: WorkerId::from("unreal-1"),
+            lease,
+            expires_at: T0 + Duration::seconds(LEASE_SECONDS),
+            worker_version: Some("1.4.0".into()),
+            copilot: Some("gautier".into()),
+        },
+    ];
+    let names = [
+        "copilot_requested",
+        "copilot_request_cancelled",
+        "task_claimed_as_copilot",
+    ];
+    for (n, (kind, name)) in kinds.into_iter().zip(names).enumerate() {
+        let mut event = event(n as u64 + 2, kind);
+        // The worker claims; the event names the person it works for.
+        if let EventKind::TaskClaimed { worker, .. } = &event.kind {
+            event.actor = Actor::Agent {
+                worker: worker.clone(),
+                version: "1.4.0".into(),
+            };
+        }
+        assert_eq!(event.stream(), magent_core::Stream::Task);
+        assert!(event.kind.bumps_version());
+        round_trip(&event);
+        insta::assert_json_snapshot!(name, event);
+    }
+    let before: EventKind = serde_json::from_value(json!({
+        "type": "task_claimed",
+        "worker": WORKER,
+        "lease": lease,
+        "expires_at": "2026-12-01T09:00:00Z",
+    }))
+    .unwrap();
+    assert!(matches!(
+        before,
+        EventKind::TaskClaimed { copilot: None, .. }
+    ));
+
+    let commands = vec![
+        Command::RequestCopilot { id: task_id(1) },
+        Command::CancelCopilotRequest {
+            id: task_id(1),
+            reason: None,
+        },
+        Command::Claim {
+            target: ClaimTarget::Copilot { id: task_id(1) },
+        },
+    ];
+    let names: Vec<&str> = commands.iter().map(Command::name).collect();
+    assert_eq!(
+        names,
+        ["task.copilot_request", "task.copilot_cancel", "claim"]
+    );
+    for command in &commands {
+        assert_eq!(command.task_id(), Some(task_id(1)));
+        round_trip(command);
+    }
+    insta::assert_json_snapshot!("copilot_commands", commands);
+
+    let rules: Vec<&str> = [
+        Rejection::CopilotHeld {
+            person: "gautier".into(),
+        },
+        Rejection::NoCopilotRequest,
+        Rejection::CopilotPersonSubmits {
+            person: "gautier".into(),
+        },
+    ]
+    .iter()
+    .map(Rejection::rule)
+    .collect();
+    assert_eq!(
+        rules,
+        [
+            "claim.copilot_requested",
+            "copilot.no_request",
+            "copilot.person_submits"
+        ]
+    );
 }

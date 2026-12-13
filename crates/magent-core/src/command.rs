@@ -40,6 +40,20 @@ pub enum Command {
     Claim {
         target: ClaimTarget,
     },
+    /// Ask for any matching worker to work a queued task as the person's
+    /// copilot (week 7, day 7). Only a person who may claim the task
+    /// themselves; the task is held for the request until a worker claims
+    /// it in copilot mode or the request is cancelled.
+    RequestCopilot {
+        id: TaskId,
+    },
+    /// Withdraw a copilot request no worker has taken yet: the person who
+    /// made it, or an admin.
+    CancelCopilotRequest {
+        id: TaskId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     Heartbeat {
         lease: LeaseId,
     },
@@ -229,6 +243,10 @@ pub enum ClaimTarget {
     /// asks for any of its capabilities in one call: the highest-priority
     /// queued task of any of them that the worker's labels match.
     Any { task_types: Vec<String> },
+    /// A person's copilot request on one task (week 7, day 7): an agent
+    /// worker that accepts copilot requests takes it as that person's
+    /// copilot. Matched on the worker's labels, not on its capabilities.
+    Copilot { id: TaskId },
 }
 
 impl ClaimTarget {
@@ -236,17 +254,22 @@ impl ClaimTarget {
     /// one named task asks for whatever type it has.
     pub fn names_type(&self, task_type: &str) -> bool {
         match self {
-            ClaimTarget::Task { .. } => true,
+            ClaimTarget::Task { .. } | ClaimTarget::Copilot { .. } => true,
             ClaimTarget::Next { task_type: wanted } => wanted == task_type,
             ClaimTarget::Any { task_types } => task_types.iter().any(|t| t == task_type),
         }
+    }
+
+    /// Whether this is a claim of a person's copilot request.
+    pub fn is_copilot(&self) -> bool {
+        matches!(self, ClaimTarget::Copilot { .. })
     }
 
     /// The task types a claim of the next task asks for; empty for a claim
     /// of one named task.
     pub fn task_types(&self) -> &[String] {
         match self {
-            ClaimTarget::Task { .. } => &[],
+            ClaimTarget::Task { .. } | ClaimTarget::Copilot { .. } => &[],
             ClaimTarget::Next { task_type } => std::slice::from_ref(task_type),
             ClaimTarget::Any { task_types } => task_types,
         }
@@ -262,6 +285,8 @@ impl Command {
             Command::Cancel { .. } => "task.cancel",
             Command::Comment { .. } => "task.comment",
             Command::Claim { .. } => "claim",
+            Command::RequestCopilot { .. } => "task.copilot_request",
+            Command::CancelCopilotRequest { .. } => "task.copilot_cancel",
             Command::Heartbeat { .. } => "heartbeat",
             Command::Release { .. } => "release",
             Command::Submit { .. } => "submit",
@@ -295,9 +320,11 @@ impl Command {
             | Command::Comment { id, .. }
             | Command::Approve { id }
             | Command::Reject { id, .. }
+            | Command::RequestCopilot { id }
+            | Command::CancelCopilotRequest { id, .. }
             | Command::ExpireTranscript { id, .. } => Some(*id),
             Command::Claim {
-                target: ClaimTarget::Task { id },
+                target: ClaimTarget::Task { id } | ClaimTarget::Copilot { id },
             } => Some(*id),
             Command::Create(_)
             | Command::Claim {
