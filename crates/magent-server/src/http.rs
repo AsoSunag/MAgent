@@ -1292,16 +1292,33 @@ async fn claim_next(
     if copilot
         && let Actor::Agent { worker, .. } = &principal.actor
         && let Some(record) = state.app.store().worker(worker).await?
-        && let Some(id) = state.app.next_copilot_request(&record.labels).await?
     {
-        let command = Command::Claim {
-            target: ClaimTarget::Copilot { id },
-        };
-        match run(&state, principal.clone(), command, StatusCode::CREATED).await {
-            // Another worker took it first, or a limit holds it: fall back
-            // to the queue, if the worker takes that too.
-            Err(err) if auto && err.status == StatusCode::CONFLICT => {}
-            answer => return answer,
+        // A request refused with a conflict, and why.
+        let mut refused: Option<(TaskId, ApiError)> = None;
+        for _ in 0..COPILOT_CLAIM_ATTEMPTS {
+            let Some(id) = state.app.next_copilot_request(&record.labels).await? else {
+                // Another worker took the last one first: nothing waits.
+                break;
+            };
+            if let Some((last, err)) = refused.take()
+                && last == id
+            {
+                // The same request is refused again (a pool's cap, say):
+                // the queue, if the worker takes it, or the refusal.
+                if auto {
+                    break;
+                }
+                return Err(err);
+            }
+            let command = Command::Claim {
+                target: ClaimTarget::Copilot { id },
+            };
+            match run(&state, principal.clone(), command, StatusCode::CREATED).await {
+                // Another worker took it first, or a limit came to hold
+                // it: read the requests again for the next one.
+                Err(err) if err.status == StatusCode::CONFLICT => refused = Some((id, err)),
+                answer => return answer,
+            }
         }
     }
     match target {
@@ -2701,6 +2718,10 @@ struct WorkerTasksQuery {
     #[serde(default)]
     limit: Option<usize>,
 }
+
+/// How many copilot requests one claim tries before it answers with the
+/// queue or nothing: each refused one is moved past (week 7, day 7).
+const COPILOT_CLAIM_ATTEMPTS: usize = 8;
 
 /// How many past claims `GET /workers/{id}/tasks` answers with at most,
 /// unless `?limit=` says fewer.

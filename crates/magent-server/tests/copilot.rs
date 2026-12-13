@@ -43,15 +43,37 @@ enum As<'a> {
 }
 
 async fn board() -> Board {
+    board_with(&[]).await
+}
+
+/// A board with the repository's policies and `extra` task types, each a
+/// copy of `chore` under another name, which gautier may claim too.
+async fn board_with(extra: &[&str]) -> Board {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(FakeClock::new(
         OffsetDateTime::from_unix_timestamp(1_796_700_000).unwrap(),
     ));
+    let policies = if extra.is_empty() {
+        repo("policies")
+    } else {
+        let policies = dir.path().join("policies");
+        std::fs::create_dir(&policies).unwrap();
+        for entry in std::fs::read_dir(repo("policies")).unwrap() {
+            let path = entry.unwrap().path();
+            std::fs::copy(&path, policies.join(path.file_name().unwrap())).unwrap();
+        }
+        let chore = std::fs::read_to_string(repo("policies").join("chore.yaml")).unwrap();
+        for task_type in extra {
+            let doc = chore.replace("type: chore", &format!("type: {task_type}"));
+            std::fs::write(policies.join(format!("{task_type}.yaml")), doc).unwrap();
+        }
+        policies
+    };
     let config = Config {
         database: dir.path().join("board.sqlite"),
         data_dir: dir.path().join("board.data"),
         admins: Vec::new(),
-        policies: repo("policies"),
+        policies,
         pools: None,
     };
     let app = App::open(&config, clock.clone()).await.unwrap();
@@ -67,8 +89,11 @@ async fn board() -> Board {
         plain: String::new(),
         _dir: dir,
     };
+    let can: Vec<&str> = std::iter::once("chore")
+        .chain(extra.iter().copied())
+        .collect();
     board.person = board
-        .register("gautier", "human", "gautier", &["chore"], json!({}))
+        .register("gautier", "human", "gautier", &can, json!({}))
         .await;
     board.ana = board
         .register("ana", "human", "ana", &["chore"], json!({}))
@@ -603,6 +628,82 @@ async fn requests_are_taken_in_the_order_they_were_made() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["task"]["state"], "queued");
     assert!(body["task"].get("copilot").is_none());
+    board.assert_projection_exact().await;
+}
+
+#[tokio::test]
+async fn a_request_held_by_its_types_limit_does_not_hold_up_the_next() {
+    let board = board_with(&["errand"]).await;
+    let task = |task_type: &str, title: &str| {
+        json!({
+            "task_type": task_type,
+            "title": title,
+            "inputs": {"description": title},
+            "source": {"system": "cli"},
+        })
+    };
+    let create = async |task_type: &str, title: &str| {
+        let (status, body) = board
+            .post(
+                "/tasks",
+                As::Bearer(&board.person),
+                Some(task(task_type, title)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["task"]["id"].as_str().unwrap().to_owned()
+    };
+
+    // Chores take one claim at a time, and gautier holds it.
+    let (status, set) = board
+        .post(
+            "/policies/chore/max-concurrent",
+            As::Bearer(&board.admin),
+            Some(json!({"max": 1, "reason": "one chore at a time"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    let held = create("chore", "Held by gautier").await;
+    let (status, claim) = board
+        .post(
+            &format!("/tasks/{held}/claim"),
+            As::Bearer(&board.person),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{claim}");
+
+    // The oldest request is a chore, which the limit holds; an errand
+    // asked for after it is the one a copilot worker takes.
+    let chore = create("chore", "Asked first").await;
+    let errand = create("errand", "Asked second").await;
+    for id in [&chore, &errand] {
+        let (status, body) = board
+            .post(
+                &format!("/tasks/{id}/copilot"),
+                As::Bearer(&board.person),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        board.clock.advance(time::Duration::seconds(1));
+    }
+    let copilot_only = json!({"modes": ["copilot"]});
+    let (status, taken) = board
+        .post(
+            "/tasks/claim",
+            As::Bearer(&board.plain),
+            Some(copilot_only.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{taken}");
+    assert_eq!(taken["task"]["id"], errand.as_str());
+
+    // Only the held chore waits now: nothing to take, not a refusal.
+    let (status, nothing) = board
+        .post("/tasks/claim", As::Bearer(&board.plain), Some(copilot_only))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{nothing}");
     board.assert_projection_exact().await;
 }
 

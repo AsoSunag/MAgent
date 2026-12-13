@@ -1090,7 +1090,7 @@ impl App {
 
     /// Whether `task_type` has as many tasks claimed as its
     /// `claim.max_concurrent` allows (week 7, day 6).
-    async fn at_concurrency_limit(
+    pub(crate) async fn at_concurrency_limit(
         &self,
         policies: &PolicySet,
         task_type: &str,

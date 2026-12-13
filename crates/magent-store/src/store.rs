@@ -562,12 +562,20 @@ impl Store {
     /// `labels` meet (week 7, day 7): the next one a worker that accepts
     /// copilot requests takes. Requests are taken in the order they were
     /// made, whatever the task's type or priority; read in pages of
-    /// [`QUEUE_WINDOW`], like [`Store::next_queued_matching`].
-    pub async fn next_copilot_request(&self, labels: &Labels) -> Result<Option<Task>, StoreError> {
+    /// [`QUEUE_WINDOW`], like [`Store::next_queued_matching`]. Requests of
+    /// `skip_types` (those at their `claim.max_concurrent`) are passed
+    /// over, so they do not hold up the ones behind them.
+    pub async fn next_copilot_request(
+        &self,
+        labels: &Labels,
+        skip_types: &[String],
+    ) -> Result<Option<Task>, StoreError> {
+        let skip_types = serde_json::to_string(skip_types).expect("strings serialise");
         let mut after: Option<(i64, String)> = None;
         loop {
             let page = sqlx::query_as::<_, TaskRow>(select_tasks!(
                 "WHERE copilot_waiting_ns IS NOT NULL AND state = 'queued' \
+                 AND task_type NOT IN (SELECT value FROM json_each(?4)) \
                  AND (?1 IS NULL OR copilot_waiting_ns > ?1 \
                       OR (copilot_waiting_ns = ?1 AND id > ?2)) \
                  ORDER BY copilot_waiting_ns, id LIMIT ?3"
@@ -575,6 +583,7 @@ impl Store {
             .bind(after.as_ref().map(|(at, _)| *at))
             .bind(after.as_ref().map(|(_, id)| id.as_str()))
             .bind(QUEUE_WINDOW)
+            .bind(&skip_types)
             .fetch_all(&self.read)
             .await?;
             let full = page.len() as i64 == QUEUE_WINDOW;

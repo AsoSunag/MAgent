@@ -341,14 +341,23 @@ impl App {
     }
 
     /// The oldest copilot request still waiting that `labels` meet: what a
-    /// worker accepting copilot requests takes next.
+    /// worker accepting copilot requests takes next. A request whose type
+    /// has as many claims as its `claim.max_concurrent` allows is passed
+    /// over, as the plain queue passes over that type.
     pub async fn next_copilot_request(
         &self,
         labels: &magent_core::Labels,
     ) -> Result<Option<TaskId>, StoreError> {
+        let policies = self.policies();
+        let mut full = Vec::new();
+        for task_type in policies.task_types() {
+            if self.at_concurrency_limit(&policies, task_type).await? {
+                full.push(task_type.to_owned());
+            }
+        }
         Ok(self
             .store()
-            .next_copilot_request(labels)
+            .next_copilot_request(labels, &full)
             .await?
             .map(|task| task.id))
     }
