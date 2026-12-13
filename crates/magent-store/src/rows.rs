@@ -124,9 +124,11 @@ pub(crate) fn time_from_ns(ns: i64) -> Result<OffsetDateTime, StoreError> {
         .map_err(|e| StoreError::corrupt("leases", e))
 }
 
-impl From<&Task> for TaskRow {
-    fn from(task: &Task) -> Self {
-        TaskRow {
+impl TryFrom<&Task> for TaskRow {
+    type Error = StoreError;
+
+    fn try_from(task: &Task) -> Result<Self, StoreError> {
+        Ok(TaskRow {
             id: task.id.to_string(),
             task_type: task.task_type.clone(),
             title: task.title.clone(),
@@ -148,8 +150,9 @@ impl From<&Task> for TaskRow {
                 .copilot
                 .as_ref()
                 .filter(|c| c.is_waiting())
-                .and_then(|c| time_to_ns(c.requested_at).ok()),
-        }
+                .map(|c| time_to_ns(c.requested_at))
+                .transpose()?,
+        })
     }
 }
 

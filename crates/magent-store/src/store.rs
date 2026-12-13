@@ -1004,7 +1004,7 @@ pub(crate) async fn insert_task(
     tx: &mut Transaction<'static, Sqlite>,
     task: &Task,
 ) -> Result<(), StoreError> {
-    let row = TaskRow::from(task);
+    let row = TaskRow::try_from(task)?;
     sqlx::query(
         "INSERT INTO tasks (id, task_type, title, inputs, deps, parent, state, priority, \
          source, idempotency_key, created_by, holder, submission, feedback, version, requires, \
@@ -1048,7 +1048,7 @@ pub(crate) async fn update_task(
     before: &Task,
     after: &Task,
 ) -> Result<(), StoreError> {
-    let row = TaskRow::from(after);
+    let row = TaskRow::try_from(after)?;
     let done = sqlx::query(
         "UPDATE tasks SET task_type = ?, title = ?, inputs = ?, deps = ?, parent = ?, \
          state = ?, priority = ?, source = ?, idempotency_key = ?, created_by = ?, \
