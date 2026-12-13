@@ -675,6 +675,58 @@ scale:
     board.replay_check();
 }
 
+/// A provider whose instance keeps the provider's stdout open, as every
+/// child on Windows does (it inherits its parent's handles), still answers
+/// at once: the scaler reads the answer when the provider exits, not when
+/// the last holder of its stdout lets go.
+#[cfg(unix)]
+#[test]
+fn an_instance_holding_the_providers_stdout_does_not_hold_up_the_scaler() {
+    let holders = DRAFTERS
+        .replace("pool: drafters", "pool: holders")
+        .replace("provider: fake", "provider: holder");
+    let board = Board::start("serve", &[("holders", &holders)], &[]);
+    let script = board.path("holder.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+request="$(cat)"
+case "$request" in
+  *'"call":"describe"'*) echo '{"name":"holder","capacity":{},"free":{},"fits":{"holders":1}}' ;;
+  *'"call":"start"'*) sleep 30 2>/dev/null & echo '{"instance":"holders-1"}' ;;
+  *'"call":"stop"'*) echo '{"stopped":true}' ;;
+  *) echo '{"instances":[]}' ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        board.path("scale.yaml"),
+        format!(
+            "providers:\n  holder:\n    command: [sh, {}]\n",
+            serde_json::to_string(&script).unwrap()
+        ),
+    )
+    .unwrap();
+    let gautier = board.register("gautier", "human", &[]);
+    let scaler = board.register("scaler", "scaler", &["holders"]);
+    board.classify(&gautier);
+    let began = Instant::now();
+    let said = board.scale_once(&scaler, &board.path("state"));
+    assert!(said.contains("holders: 0 -> 1"), "{said}");
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "the scaler waited {:?} for the instance's end of the pipe",
+        began.elapsed()
+    );
+    let answers: Vec<_> = std::fs::read_dir(board.path("state"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".answer-"))
+        .collect();
+    assert!(answers.is_empty(), "the answer files are removed");
+}
+
 /// `board up`: the board and the scaler in one process. A pool with `min:
 /// 1` runs one instance with nothing queued; Ctrl-C stops it and disables
 /// its slot before the board stops.

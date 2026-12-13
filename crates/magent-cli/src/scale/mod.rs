@@ -62,6 +62,36 @@ use protocol::{Context, Description, Instance, InstanceState, Listed, Request, R
 /// How long a provider may take to answer, beyond a stop's grace period.
 const PROVIDER_PATIENCE: Duration = Duration::from_secs(60);
 
+/// The file a provider writes its answer to, in the state folder, removed
+/// when dropped.
+struct AnswerFile(PathBuf);
+
+impl AnswerFile {
+    fn new(dir: &std::path::Path) -> anyhow::Result<AnswerFile> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(AnswerFile(
+            dir.join(format!(".answer-{}-{n}.json", std::process::id())),
+        ))
+    }
+
+    fn writer(&self) -> anyhow::Result<Stdio> {
+        let file = std::fs::File::create(&self.0)
+            .with_context(|| format!("could not create {}", self.0.display()))?;
+        Ok(Stdio::from(file))
+    }
+
+    fn read(&self) -> anyhow::Result<Vec<u8>> {
+        std::fs::read(&self.0).with_context(|| format!("could not read {}", self.0.display()))
+    }
+}
+
+impl Drop for AnswerFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// What the scaler needs to run.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -317,6 +347,14 @@ impl Scaler {
     ) -> anyhow::Result<T> {
         let command = self.settings.config.command(provider)?;
         let what = format!("{request:?}");
+        // The answer goes to a file, not a pipe. On Windows a process
+        // inherits every inheritable handle of its parent, so the instance a
+        // provider starts holds the provider's stdout too; with a pipe, its
+        // end would not come until the instance exits, and the scaler would
+        // wait for it until it gave up.
+        std::fs::create_dir_all(&self.settings.state_dir)
+            .with_context(|| format!("could not create {}", self.settings.state_dir.display()))?;
+        let answer_file = AnswerFile::new(&self.settings.state_dir)?;
         let mut child = tokio::process::Command::new(&command[0]);
         child
             .args(&command[1..])
@@ -324,7 +362,7 @@ impl Scaler {
             .env_remove("BOARD_TOKEN")
             .env_remove("BOARD_TOKEN_FILE")
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(answer_file.writer()?)
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
         let mut child = child
@@ -336,9 +374,14 @@ impl Scaler {
             stdin.shutdown().await?;
         }
         let patience = PROVIDER_PATIENCE + Duration::from_secs(self.settings.grace_seconds);
-        let output = tokio::time::timeout(patience, child.wait_with_output())
+        let status = tokio::time::timeout(patience, child.wait())
             .await
             .map_err(|_| anyhow!("provider {provider} did not answer {what} in time"))??;
+        let output = std::process::Output {
+            status,
+            stdout: answer_file.read()?,
+            stderr: Vec::new(),
+        };
         let answer: Value = serde_json::from_slice(&output.stdout).with_context(|| {
             format!("provider {provider} answered {what} with something that is not JSON")
         })?;
