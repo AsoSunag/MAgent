@@ -1392,3 +1392,55 @@ pre.diff {
 .caps-pick legend {
   margin-bottom: 6px;
 }
+
+/* Copilot mode (week 7, day 7) */
+
+.copilot textarea {
+  width: 100%;
+}
+
+.chat {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.chat-msg {
+  max-width: 85%;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.chat-msg.person {
+  align-self: flex-end;
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+}
+
+.chat-msg p {
+  margin: 4px 0 0;
+}
+
+.chat-who {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.proposal {
+  margin-bottom: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-strong);
+}
+
+.proposal h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}

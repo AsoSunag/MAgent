@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import type { BoardEvent, Task } from "../src/api";
 import { percent, resultText } from "../src/format";
 import { href, parseRoute } from "../src/router";
+import { copilotWaitNote, latestProposal } from "../src/views/copilot";
 import { changes, schemaFromFields, validTypeName } from "../src/views/ladder";
 import { progress, runTrees } from "../src/views/runs";
 import { isPerson, submissions, traceHref, unmatchedNote } from "../src/views/task";
@@ -200,5 +201,37 @@ describe("traceHref", () => {
     expect(traceHref("http://127.0.0.1:16686", null)).toBeNull();
     expect(traceHref("http://127.0.0.1:16686", "../../evil")).toBeNull();
     expect(traceHref("javascript:alert(1)", id)).toBeNull();
+  });
+});
+
+describe("copilot helpers", () => {
+  const waiting = { ahead: 0, workers: ["unreal-1"], pools: [], unmatched: false };
+
+  it("says where a request stands", () => {
+    expect(copilotWaitNote(waiting)).toBe("Waiting for a copilot: you are next.");
+    expect(copilotWaitNote({ ...waiting, ahead: 1 })).toBe("Waiting for a copilot: 1 ahead of you.");
+    expect(copilotWaitNote({ ...waiting, workers: [], pools: ["unreal"] })).toBe(
+      "Waiting for a copilot: you are next. The unreal pool is starting one.",
+    );
+    expect(copilotWaitNote({ ...waiting, pools: ["unreal"], capped_by: "max" })).toBe(
+      "Waiting for a copilot: you are next. The unreal pool is capped by max.",
+    );
+    expect(copilotWaitNote({ ...waiting, workers: [], unmatched: true })).toContain("No active worker and no pool");
+  });
+
+  it("finds the worker's latest proposal", () => {
+    const message = (seq: number, author: "person" | "worker", proposal?: unknown) => ({
+      seq,
+      lease: "01L",
+      task: "01T",
+      at: "2026-12-13T10:00:00Z",
+      author,
+      name: author === "person" ? "gautier" : "unreal-1",
+      body: "…",
+      ...(proposal === undefined ? {} : { proposal }),
+    });
+    expect(latestProposal([])).toBeNull();
+    expect(latestProposal([message(1, "worker", { a: 1 }), message(2, "person"), message(3, "worker", { a: 2 })])?.proposal).toEqual({ a: 2 });
+    expect(latestProposal([message(1, "worker", { a: 1 }), message(2, "worker")])?.seq).toBe(1);
   });
 });

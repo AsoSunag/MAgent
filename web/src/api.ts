@@ -64,6 +64,42 @@ export interface Task {
   requires?: string[];
   /** A blocked or queued task with requirements no active worker can meet. */
   unmatched?: boolean;
+  /** A person's copilot request (week 7, day 7), and the worker that took it, once one has. */
+  copilot?: { person: string; requested_at: string; worker?: string };
+}
+
+/** `GET /tasks/{id}/copilot`: where a copilot request stands (week 7, day 7). */
+export interface CopilotStatus {
+  person: string;
+  requested_at: string;
+  /** `waiting` for a worker, or `working` once one took it. */
+  state: "waiting" | "working";
+  worker?: string;
+  /** The claim the chat runs on: shown to the person who asked and to admins. */
+  lease?: string;
+  /** Requests for the same kind of worker made earlier and still waiting. */
+  ahead: number;
+  /** The active agents whose labels meet the task's requirements. */
+  workers: string[];
+  /** The pools that could start one, the scaler's first choice first. */
+  pools: string[];
+  /** The limit holding the first pool below its demand, such as `max` or `provider`. */
+  capped_by?: string;
+  /** No agent and no pool could take it: it would wait forever. */
+  unmatched: boolean;
+}
+
+/** One message of a copilot chat. */
+export interface ChatMessage {
+  seq: number;
+  lease: string;
+  task: string;
+  at: string;
+  author: "person" | "worker";
+  name: string;
+  body: string;
+  /** A result the worker proposes; the person may submit it. */
+  proposal?: unknown;
 }
 
 export interface BoardEvent {
@@ -349,6 +385,45 @@ export class Api {
   /** Send a result back to the queue with feedback, as `board reject`. */
   reject(id: string, feedback: string): Promise<unknown> {
     return this.call("POST", `/tasks/${encodeURIComponent(id)}/reject`, { feedback });
+  }
+
+  /** Where the task's copilot request stands; null when it has none. */
+  async copilot(id: string): Promise<CopilotStatus | null> {
+    const body = await this.call<{ copilot: CopilotStatus | null }>("GET", `/tasks/${encodeURIComponent(id)}/copilot`);
+    return body.copilot;
+  }
+
+  /** Ask for a worker as copilot on a queued task: it stays held for you until one takes it. */
+  requestCopilot(id: string): Promise<unknown> {
+    return this.call("POST", `/tasks/${encodeURIComponent(id)}/copilot`);
+  }
+
+  /** Withdraw a copilot request that no worker took yet. */
+  cancelCopilot(id: string): Promise<unknown> {
+    return this.call("POST", `/tasks/${encodeURIComponent(id)}/copilot/cancel`, {});
+  }
+
+  /** A copilot chat after `after`; with nothing new, the board waits up to `wait` seconds. */
+  async messages(lease: string, after: number, wait = 0): Promise<ChatMessage[]> {
+    const body = await this.call<{ messages: ChatMessage[] }>(
+      "GET",
+      `/leases/${encodeURIComponent(lease)}/messages?after=${after}&wait=${wait}`,
+    );
+    return body.messages;
+  }
+
+  say(lease: string, body: string): Promise<ChatMessage> {
+    return this.call("POST", `/leases/${encodeURIComponent(lease)}/messages`, { body });
+  }
+
+  /** Submit a copilot's proposal, with the chat attached as the claim's transcript. */
+  submitChat(lease: string, result: unknown): Promise<unknown> {
+    return this.call("POST", `/leases/${encodeURIComponent(lease)}/submit`, { result, chat: true });
+  }
+
+  /** End a copilot session: the task goes back to the queue. */
+  release(lease: string): Promise<unknown> {
+    return this.call("POST", `/leases/${encodeURIComponent(lease)}/release`);
   }
 
   ladder(): Promise<Metrics> {
