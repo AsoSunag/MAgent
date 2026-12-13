@@ -215,6 +215,9 @@ impl App {
                     ));
                     return self.refuse_pool(&actor, &command, refusal, now).await;
                 }
+                // Held until the change is recorded: two overlapping reports
+                // must not both read the same last limit, then both append.
+                let _reporting = self.capacity_report_lock().await;
                 self.capacities().report(
                     name,
                     ProviderRoom {

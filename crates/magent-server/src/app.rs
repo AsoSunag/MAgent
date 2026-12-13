@@ -248,6 +248,10 @@ pub struct App {
     /// the pool's budget, then registers or enables its worker, and no
     /// other start may count in between (week 7, day 6).
     slot_starts: Arc<tokio::sync::Mutex<()>>,
+    /// Capacity reports run one at a time: each reads the limit last
+    /// recorded for its pool, then appends `pool_capped` or
+    /// `pool_uncapped`, and no other report may read in between.
+    capacity_reports: Arc<tokio::sync::Mutex<()>>,
     /// What each pool's provider last said it has room for, as its scaler
     /// reported it: a fact about a machine, kept in memory only.
     capacities: Arc<crate::pools::Capacities>,
@@ -417,6 +421,7 @@ impl App {
             presence: Arc::new(Presence::default()),
             max_scaled: None,
             slot_starts: Arc::new(tokio::sync::Mutex::new(())),
+            capacity_reports: Arc::new(tokio::sync::Mutex::new(())),
             capacities: Arc::new(crate::pools::Capacities::default()),
             tracer: None,
             trace_roots: Arc::new(tokio::sync::Mutex::new(())),
@@ -551,6 +556,12 @@ impl App {
     /// still hold when they register.
     pub(crate) async fn slot_start_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.slot_starts.lock().await
+    }
+
+    /// Serialise capacity reports, so each pool's `pool_capped` or
+    /// `pool_uncapped` is recorded once.
+    pub(crate) async fn capacity_report_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.capacity_reports.lock().await
     }
 
     /// Serialise policy commands.
