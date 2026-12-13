@@ -39,6 +39,8 @@ The board also serves a web UI at <http://127.0.0.1:7700/ui>: the inbox, approva
 
 ![The web UI: a person rejects a release-notes draft with feedback, approves the resubmission from its diff, follows the run to done and opens its trace in Jaeger](docs/web-ui.gif)
 
+Without Docker, `board up` runs the board and its autoscaler in one process: [Run it on a laptop](docs/laptop.md) builds the `board` binary and the reference worker, then shows a pool of workers grow from zero to two as tasks arrive and stop again when the queue is empty. Under Compose, `--profile scale` does the same with one container per worker ([docs/scaling.md](docs/scaling.md)).
+
 To have Claude Code work the board as your copilot, install the `magent` plugin from this repository and follow [Use MAgent from Claude](docs/claude-quickstart.md): from a clean clone to a chore Claude did and a person approves.
 
 ## Demo walkthrough
@@ -113,11 +115,14 @@ flowchart LR
     A -->|claim, heartbeat, submit| API
     H -->|claim, submit, approve| API
     C -->|claim, submit, plan| API
+    S["Scaler<br/>(board scale)"] -->|demand, slots| API
+    S -->|start, stop| P["Providers<br/>(process, docker, yours)"]
+    P -.->|runs| A
     Board -.->|spans, OTLP| J["Jaeger<br/>(optional)"]
     GH -.->|status comment, label| Issues["GitHub issues"]
 ```
 
-Workers never write to the board directly: every command goes through the HTTP API and the policy layer, and the approval gate is the only thing that applies a result. Every change, refusals included, is an event in an append-only log; the tasks and workers tables are projections that `board replay` rebuilds exactly. The core is a Rust workspace (`crates/`): pure types and the state machine in `magent-core`, policies in `magent-policy`, the SQLite event store in `magent-store`, the HTTP server in `magent-server` and the `board` binary in `magent-cli`. The web UI (`web/`, TypeScript with no framework) is built into the `board` binary and served at `/ui`. The reference worker (`workers/release-notes-agent`), the GitHub intake (`connectors/github-intake`) and the MCP server for Claude (`connectors/mcp`, with its Claude Code plugin in `plugins/magent`) are TypeScript, and reach the board only over HTTP.
+Workers never write to the board directly: every command goes through the HTTP API and the policy layer, and the approval gate is the only thing that applies a result. Every change, refusals included, is an event in an append-only log; the tasks and workers tables are projections that `board replay` rebuilds exactly. The core is a Rust workspace (`crates/`): pure types and the state machine in `magent-core`, policies in `magent-policy`, the SQLite event store in `magent-store`, the HTTP server in `magent-server` and the `board` binary in `magent-cli`. The web UI (`web/`, TypeScript with no framework) is built into the `board` binary and served at `/ui`. The scaler (`board scale`, or `board up` beside the board) is a client of the API with its own narrow token: it reads demand and starts and stops agent workers for the pools people set, through providers ([docs/providers.md](docs/providers.md)), and never hands out a task. The reference worker (`workers/release-notes-agent`), the GitHub intake (`connectors/github-intake`) and the MCP server for Claude (`connectors/mcp`, with its Claude Code plugin in `plugins/magent`) are TypeScript, and reach the board only over HTTP.
 
 ## Design decisions
 
@@ -138,12 +143,15 @@ Workers never write to the board directly: every command goes through the HTTP A
 15. A plan made with Claude becomes a run on the board.
 16. Task types and rungs change through events, and only people change them.
 17. A worker on another machine joins with a one-time code, over TLS.
+18. Workers carry labels, tasks require them, and only admins set labels.
+19. An autoscaler starts workers from pools that people set, within limits where the lowest wins.
+20. A person can claim a worker as copilot and chat with it, and only the person submits.
 
 [docs/design-decisions.md](docs/design-decisions.md) gives each one with what it rules out, where the code enforces it and the tests that prove it, including the GDPR and works-council points for transcripts.
 
 ## Writing a worker
 
-A worker is anything that speaks the board's HTTP API with its own token. An admin registers it and gets the token once:
+A worker is anything that speaks the board's HTTP API with its own token. An admin registers it and gets the token once, or a scaler starts it from a pool, with a token of its own ([docs/laptop.md](docs/laptop.md)):
 
 ```sh
 board worker register --id my-agent --kind agent --owner alice --can summarise-pr
@@ -218,6 +226,7 @@ Moving the type up the ladder is a person's decision, made when `board metrics` 
 - **Untrusted input.** An issue's text reaches a worker as data in its inputs; it can never set a task's type, autonomy or policy. Webhooks are verified before they are parsed.
 - **Web UI.** Only people sign in, with their own worker's token, which the board swaps for an HttpOnly, SameSite=Strict session cookie; every write needs a CSRF token, and other people's text renders as text under a strict Content Security Policy.
 - **Remote workers.** A worker on another machine joins over HTTPS with a one-time code the admin hands out, so its token never crosses a chat or a terminal; clients refuse plain HTTP beyond loopback, and the board slows down guessed codes and tokens ([remote-workers.md](docs/remote-workers.md)).
+- **Scaled workers and labels.** Only admins set a worker's labels, and a task's requirements can only narrow who claims it. The scaler's token reads demand and starts and stops its own pools' slots, nothing else; each instance trades a one-time code for its own token, so the scaler never holds one, and a stopped slot's token is revoked. Under Compose the scaler reaches Docker only through a socket proxy that allows four calls ([docs/scaling.md](docs/scaling.md)).
 - **Transcripts.** Redacted on the person's machine before upload, attached only when the person confirms, kept for a set number of days and readable only by the people the policy names.
 
 ## Status and roadmap
@@ -225,12 +234,13 @@ Moving the type up the ladder is a person's decision, made when `board metrics` 
 MAgent v1 is a working, tested single-node system, not a hosted product. Be aware of what it does not do yet:
 
 - **One board, on SQLite.** No Postgres, no replication, no distributed scheduling.
-- **Sign-in by token.** People sign in to the web UI with their worker's token; no SSO, OAuth or fine-grained roles beyond admin, admin people, worker and connector yet.
+- **Sign-in by token.** People sign in to the web UI with their worker's token; no SSO, OAuth or fine-grained roles beyond admin, admin people, worker, connector and scaler yet.
 - **One tracker.** GitHub Issues only; GitLab and then Jira follow the same adapter interface.
 - **Little live data.** The metrics above come from five live runs with real models. They show the mechanism; no task type has the record to earn a promotion yet. `classify-task` scored 20 of 20 hand-labelled plan steps with a real model, a small set.
 - **Tools per claim.** Tool limits live in the reference worker; policies do not declare them yet.
+- **Limits per pool and type, not per person.** Pools, budgets in worker-hours and type concurrency are capped; per-owner quotas wait for accounts, and model spend is not counted yet.
 
-Since v1: the MCP server and Claude Code plugin (v1.1.0); the web UI, task types and rungs as events, `classify-task` and `create_plan`, OpenTelemetry traces, and remote workers (v1.2.0). Next: OAuth sign-in for people and the claude.ai connector on top of it, then the GitLab adapter.
+Since v1: the MCP server and Claude Code plugin (v1.1.0); the web UI, task types and rungs as events, `classify-task` and `create_plan`, OpenTelemetry traces, and remote workers (v1.2.0); worker labels and task requirements, pools and an autoscaler with layered limits, the `process` and `docker` providers, and copilot mode (v1.3.0). Next: OAuth sign-in for people, an admin section and per-owner quotas, and the claude.ai connector on top of it, then the GitLab adapter.
 
 ## Related
 

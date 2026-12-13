@@ -5,7 +5,8 @@
 #
 # 1. gitleaks over every commit of the full history (.gitleaks.toml).
 # 2. No local-state file was ever committed: .magent/, *.sqlite (but the
-#    store's test fixtures), *.token, .env, board.data/, the intake's state.
+#    store's test fixtures), *.token, .env, board.data/, a scaler's state
+#    folder (board.scale/, which holds instances' tokens), the intake's state.
 # 3. No workflow runs on pull_request_target.
 # 4. With -Terms (one term per line, kept outside the repository): no blob of
 #    any commit, commit message or author holds one of the terms,
@@ -30,7 +31,7 @@ gitleaks git --no-banner --redact --config .gitleaks.toml .
 if ($LASTEXITCODE) { $failed = $true }
 
 Write-Host '== 2. local-state files in any commit'
-$pattern = '(^|/)\.magent/|\.sqlite(-shm|-wal)?$|\.token$|(^|/)\.env$|\.env$|(^|/)board\.data/|\.github-intake-(state|deliveries)\.json$'
+$pattern = '(^|/)\.magent/|\.sqlite(-shm|-wal)?$|\.token$|(^|/)\.env$|\.env$|(^|/)board\.data/|\.scale/|\.github-intake-(state|deliveries)\.json$'
 $fixture = '^crates/magent-store/tests/fixtures/[^/]+\.sqlite$'
 $forbidden = @(git log --all --format= --name-only | Sort-Object -Unique |
     Where-Object { $_ -match $pattern -and $_ -notmatch $fixture })

@@ -36,7 +36,7 @@ name: magent
 
 services:
   board:
-    image: ghcr.io/asosunag/magent-board:${MAGENT_TAG:-1.2.1}
+    image: ghcr.io/asosunag/magent-board:${MAGENT_TAG:-1.3.0}
     # Pulled if missing; built from the Dockerfile if the pull fails.
     pull_policy: missing
     build:
@@ -90,7 +90,7 @@ services:
     restart: unless-stopped
 
   demo:
-    image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.2.1}
+    image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.3.0}
     pull_policy: missing
     build:
       context: .
@@ -137,7 +137,7 @@ services:
   # Only `--profile mcp` starts it. It holds no token: each client sends its
   # own copilot worker's token, so the board's rules apply to each person.
   mcp:
-    image: ghcr.io/asosunag/magent-mcp:${MAGENT_TAG:-1.2.1}
+    image: ghcr.io/asosunag/magent-mcp:${MAGENT_TAG:-1.3.0}
     pull_policy: missing
     build:
       context: .
@@ -174,7 +174,7 @@ services:
   # gets ANTHROPIC_API_KEY from .env if the pool passes it (classifiers
   # does). `docker compose stop` or `down` stops the instances first.
   scaler:
-    image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.2.1}
+    image: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.3.0}
     pull_policy: missing
     build:
       context: .
@@ -199,7 +199,7 @@ services:
       # The instances' image: the demo image of this release, which the
       # scaler runs on too, so it is on this machine already (the provider
       # never pulls).
-      MAGENT_DOCKER_IMAGE: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.2.1}
+      MAGENT_DOCKER_IMAGE: ghcr.io/asosunag/magent-demo:${MAGENT_TAG:-1.3.0}
       MAGENT_DOCKER_NETWORK: magent-workers
       MAGENT_DOCKER_SCOPE: magent
     volumes:

@@ -5,7 +5,8 @@
 #
 # 1. gitleaks over every commit of the full history (.gitleaks.toml).
 # 2. No local-state file was ever committed: .magent/, *.sqlite (but the
-#    store's test fixtures), *.token, .env, board.data/, the intake's state.
+#    store's test fixtures), *.token, .env, board.data/, a scaler's state
+#    folder (board.scale/, which holds instances' tokens), the intake's state.
 # 3. No workflow runs on pull_request_target, which hands a fork's pull
 #    request the repository's secrets.
 # 4. With TERMS_FILE (one term per line, kept outside the repository): no
@@ -30,7 +31,7 @@ fi
 
 echo "== 2. local-state files in any commit"
 forbidden=$(git log --all --format= --name-only | sort -u | grep -E \
-  '(^|/)\.magent/|\.sqlite(-shm|-wal)?$|\.token$|(^|/)\.env$|\.env$|(^|/)board\.data/|\.github-intake-(state|deliveries)\.json$' \
+  '(^|/)\.magent/|\.sqlite(-shm|-wal)?$|\.token$|(^|/)\.env$|\.env$|(^|/)board\.data/|\.scale/|\.github-intake-(state|deliveries)\.json$' \
   | grep -v -E '^crates/magent-store/tests/fixtures/[^/]+\.sqlite$' || true)
 if [ -n "$forbidden" ]; then
   echo "$forbidden" | sed 's/^/  committed: /'

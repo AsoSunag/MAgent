@@ -1,0 +1,24 @@
+# The pool of docs/laptop.md: classify-task workers that `board up` starts
+# on this machine with the process provider when tasks are queued, and
+# stops when they have been idle for 30 seconds. Run from the clone's root:
+#
+#   board up --pools examples/laptop/pools
+pool: classifiers
+description: Suggests a task type for each plan step.
+provider: process
+start:
+  # The reference worker, built with `npm run build` in its folder.
+  command: [node, workers/release-notes-agent/dist/main.js, --role, classifier]
+  # Fake models: nothing billed. Remove this line, and set ANTHROPIC_API_KEY
+  # where you run `board up`, to use Claude.
+  env: { MAGENT_FAKE_MODELS: "1" }
+worker:
+  kind: agent
+  owner: me
+  capabilities: [classify-task]
+resources: { cpus: 0.5, memory: 512M }
+scale:
+  min: 0
+  max: 2
+  idle_seconds: 30
+  cooldown_seconds: 5

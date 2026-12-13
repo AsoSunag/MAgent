@@ -161,10 +161,12 @@ jobs:
             Pop-Location
           }
       - run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\demo-ci.ps1; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      # Week 7 day 8: docs\laptop.md, the pool that grows and shrinks with board up.
+      - run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\laptop-ci.ps1; if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: the demo's logs
         if: always()
         # Through `board redact`: serve.log holds the admin token.
-        run: $OutputEncoding = New-Object System.Text.UTF8Encoding $false; Get-ChildItem .magent\demo\*.log, .magent\demo-ci\*.log -ErrorAction SilentlyContinue | ForEach-Object { "=== $($_.Name)"; Get-Content $_.FullName -Raw -Encoding UTF8 | & .\target\debug\board.exe redact }
+        run: $OutputEncoding = New-Object System.Text.UTF8Encoding $false; Get-ChildItem .magent\demo\*.log, .magent\demo-ci\*.log, .magent\laptop-ci\up.log -ErrorAction SilentlyContinue | ForEach-Object { "=== $($_.Name)"; Get-Content $_.FullName -Raw -Encoding UTF8 | & .\target\debug\board.exe redact }
 
   # The same run with scripts/demo.sh on Ubuntu.
   demo-sh:
@@ -185,10 +187,12 @@ jobs:
       - run: npm ci && npm run build
         working-directory: workers/release-notes-agent
       - run: scripts/demo-ci.sh
+      # Week 7 day 8: docs/laptop.md, the pool that grows and shrinks with board up.
+      - run: scripts/laptop-ci.sh
       - name: the demo's logs
         if: always()
         # Through `board redact`: serve.log holds the admin token.
-        run: for f in .magent/demo/*.log .magent/demo-ci/*.log; do [ -f "$f" ] && { echo "=== $f"; target/debug/board redact <"$f"; }; done; true
+        run: for f in .magent/demo/*.log .magent/demo-ci/*.log .magent/laptop-ci/up.log; do [ -f "$f" ] && { echo "=== $f"; target/debug/board redact <"$f"; }; done; true
 
   # T4.4: the Compose Quickstart from a clean clone, timed. The images are
   # built first, off the clock: until a version tag publishes them to GHCR

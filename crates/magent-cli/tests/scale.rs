@@ -572,6 +572,161 @@ scale:
     board.replay_check();
 }
 
+/// The example in docs/providers.md, `examples/providers/magent-provider-local.py`,
+/// is a provider the scaler drives like a built-in one: named by
+/// `providers.local.command` in scale.yaml, it starts a slot's instance
+/// with its own token, honours its `max_instances`, and stops it when idle.
+/// Skipped where there is no python3.
+#[cfg(unix)]
+#[test]
+fn the_example_provider_in_the_guide_scales_a_pool() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("no python3: skipped");
+        return;
+    }
+    let locals = "\
+pool: locals
+provider: local
+start:
+  command: [sleep, \"60\"]
+worker:
+  kind: agent
+  owner: gautier
+  capabilities: [classify-task]
+  labels: { net: internal }
+scale:
+  max: 3
+  idle_seconds: 1
+  cooldown_seconds: 0
+";
+    let board = Board::start("serve", &[("locals", locals)], &[]);
+    let example = repo("examples/providers/magent-provider-local.py");
+    std::fs::write(
+        board.path("scale.yaml"),
+        format!(
+            "providers:\n  local:\n    command: [python3, {}]\n    max_instances: 1\n",
+            serde_json::to_string(&example).unwrap()
+        ),
+    )
+    .unwrap();
+    let state = board.path("state");
+    let gautier = board.register("gautier", "human", &[]);
+    let scaler = board.register("scaler", "scaler", &["locals"]);
+    // The example joins with `board worker join`, so `board` is on its path.
+    let bin = Path::new(BOARD).parent().unwrap().to_owned();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let scale_once = || {
+        let out = assert_cmd::Command::new(BOARD)
+            .args(["scale", "--once", "--scale-config"])
+            .arg(board.path("scale.yaml"))
+            .arg("--state-dir")
+            .arg(&state)
+            .env("BOARD_URL", &board.url)
+            .env("BOARD_TOKEN", &scaler)
+            .env("PATH", &path)
+            .timeout(PATIENCE)
+            .assert()
+            .success();
+        let said = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        eprintln!("[scale] {said}");
+        said
+    };
+
+    let first = board.classify(&gautier);
+    let second = board.classify(&gautier);
+    let said = scale_once();
+    assert!(said.contains("locals: 0 -> 1"), "{said}");
+    assert!(said.contains("capped by provider capacity at 1"), "{said}");
+    let home = state.join("local");
+    let pid: u64 = std::fs::read_to_string(home.join("locals-1.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(alive(pid), "the instance runs");
+    let token = std::fs::read_to_string(home.join("locals-1.token")).unwrap();
+    let (status, _) = board.http("GET", "/inbox", Some(&token), None);
+    assert_eq!(status, 200, "the instance joined with its own token");
+    assert_eq!(status_of(&board.slots("locals")), ["active", "-", "-"]);
+
+    for task in [&first, &second] {
+        let (status, _) = board.http(
+            "POST",
+            &format!("/tasks/{task}/cancel"),
+            Some(&gautier),
+            None,
+        );
+        assert_eq!(status, 200);
+    }
+    thread::sleep(Duration::from_millis(1200));
+    let said = scale_once();
+    assert!(said.contains("locals: 1 -> 0"), "{said}");
+    let deadline = Instant::now() + PATIENCE;
+    while alive(pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!alive(pid), "the instance stopped");
+    assert!(!home.join("locals-1.token").exists());
+    let (status, _) = board.http("GET", "/inbox", Some(&token), None);
+    assert_eq!(status, 401, "its slot is disabled");
+    board.replay_check();
+}
+
+/// A provider whose instance keeps the provider's stdout open, as every
+/// child on Windows does (it inherits its parent's handles), still answers
+/// at once: the scaler reads the answer when the provider exits, not when
+/// the last holder of its stdout lets go.
+#[cfg(unix)]
+#[test]
+fn an_instance_holding_the_providers_stdout_does_not_hold_up_the_scaler() {
+    let holders = DRAFTERS
+        .replace("pool: drafters", "pool: holders")
+        .replace("provider: fake", "provider: holder");
+    let board = Board::start("serve", &[("holders", &holders)], &[]);
+    let script = board.path("holder.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+request="$(cat)"
+case "$request" in
+  *'"call":"describe"'*) echo '{"name":"holder","capacity":{},"free":{},"fits":{"holders":1}}' ;;
+  *'"call":"start"'*) sleep 30 2>/dev/null & echo '{"instance":"holders-1"}' ;;
+  *'"call":"stop"'*) echo '{"stopped":true}' ;;
+  *) echo '{"instances":[]}' ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        board.path("scale.yaml"),
+        format!(
+            "providers:\n  holder:\n    command: [sh, {}]\n",
+            serde_json::to_string(&script).unwrap()
+        ),
+    )
+    .unwrap();
+    let gautier = board.register("gautier", "human", &[]);
+    let scaler = board.register("scaler", "scaler", &["holders"]);
+    board.classify(&gautier);
+    let began = Instant::now();
+    let said = board.scale_once(&scaler, &board.path("state"));
+    assert!(said.contains("holders: 0 -> 1"), "{said}");
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "the scaler waited {:?} for the instance's end of the pipe",
+        began.elapsed()
+    );
+    let answers: Vec<_> = std::fs::read_dir(board.path("state"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".answer-"))
+        .collect();
+    assert!(answers.is_empty(), "the answer files are removed");
+}
+
 /// `board up`: the board and the scaler in one process. A pool with `min:
 /// 1` runs one instance with nothing queued; Ctrl-C stops it and disables
 /// its slot before the board stops.
